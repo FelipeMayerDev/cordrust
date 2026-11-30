@@ -122,7 +122,7 @@ gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/
   (see [Backup & Restore](#backup--restore)).
 
 **Credit:** the behaviour of each port was read from the Vencord and Equicord sources (GPL-3.0-or-later, the same
-licence as gravecord), plus one user plugin. Each port names the original file it follows. Thanks to their authors
+licence as gravecord), plus two user plugins. Each port names the original file it follows. Thanks to their authors
 and contributors.
 
 **Coverage:** 96 plugins are ported. 12 more are things gravecord already does without a plugin, and 239 are
@@ -166,6 +166,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | FavoriteEmojiFirst | Vencord | Puts your favourite emoji first in emoji autocomplete. |
 | FixImagesQuality | Vencord | Loads attachment pictures at their original resolution. |
 | FixYoutubeEmbeds | Vencord | Shows a YouTube embed's description, folded until clicked. |
+| FockyTV | User plugin | Mirrors your Go Live to the FockyTV server over WHIP, and has its bot post in the voice channel. |
 | FriendInvites | Vencord | Slash commands to create, view and revoke friend invite links. |
 | FullSearchContext | Vencord | Right-click a search result for the full message menu instead of the short one. |
 | FullVCPFP | Equicord | Makes avatars fill the whole call tile. |

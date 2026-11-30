@@ -1,7 +1,7 @@
-diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+diff --git c/crates/gpui/src/app.rs w/crates/gpui/src/app.rs
 index 75da2eb..b21824c 100644
---- a/crates/gpui/src/app.rs
-+++ b/crates/gpui/src/app.rs
+--- c/crates/gpui/src/app.rs
++++ w/crates/gpui/src/app.rs
 @@ -983,6 +983,8 @@ pub struct App {
      pub(crate) accessibility_force_disabled: bool,
      pending_updates: usize,
@@ -158,10 +158,10 @@ index 75da2eb..b21824c 100644
 +    }
 +    true
 +}
-diff --git a/crates/gpui/src/assets.rs b/crates/gpui/src/assets.rs
+diff --git c/crates/gpui/src/assets.rs w/crates/gpui/src/assets.rs
 index cb8b47e..b0ab08d 100644
---- a/crates/gpui/src/assets.rs
-+++ b/crates/gpui/src/assets.rs
+--- c/crates/gpui/src/assets.rs
++++ w/crates/gpui/src/assets.rs
 @@ -37,6 +37,8 @@ pub struct ImageId(pub usize);
  pub struct RenderImageParams {
      pub image_id: ImageId,
@@ -199,10 +199,10 @@ index cb8b47e..b0ab08d 100644
      /// Convert this image into a byte slice.
      pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
          self.data
-diff --git a/crates/gpui/src/element.rs b/crates/gpui/src/element.rs
+diff --git c/crates/gpui/src/element.rs w/crates/gpui/src/element.rs
 index 8f980bd..f6040e9 100644
---- a/crates/gpui/src/element.rs
-+++ b/crates/gpui/src/element.rs
+--- c/crates/gpui/src/element.rs
++++ w/crates/gpui/src/element.rs
 @@ -250,6 +250,11 @@ impl GlobalElementId {
          }
      }
@@ -247,10 +247,10 @@ index 8f980bd..f6040e9 100644
      pub(crate) fn new<E>(element: E) -> Self
      where
          E: 'static + Element,
-diff --git a/crates/gpui/src/elements/anchored.rs b/crates/gpui/src/elements/anchored.rs
+diff --git c/crates/gpui/src/elements/anchored.rs w/crates/gpui/src/elements/anchored.rs
 index 12f3f08..90e35f9 100644
---- a/crates/gpui/src/elements/anchored.rs
-+++ b/crates/gpui/src/elements/anchored.rs
+--- c/crates/gpui/src/elements/anchored.rs
++++ w/crates/gpui/src/elements/anchored.rs
 @@ -96,6 +96,12 @@ impl Anchored {
          self
      }
@@ -302,10 +302,10 @@ index 12f3f08..90e35f9 100644
      /// Switch which corner anchor this anchored element is attached to.
      SwitchAnchor,
  }
-diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+diff --git c/crates/gpui/src/elements/div.rs w/crates/gpui/src/elements/div.rs
 index 9b34aa2..4216b3b 100644
---- a/crates/gpui/src/elements/div.rs
-+++ b/crates/gpui/src/elements/div.rs
+--- c/crates/gpui/src/elements/div.rs
++++ w/crates/gpui/src/elements/div.rs
 @@ -799,6 +799,35 @@ pub trait InteractiveElement: Sized {
          self
      }
@@ -406,10 +406,10 @@ index 9b34aa2..4216b3b 100644
  
                  ((), element_state)
              },
-diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
+diff --git c/crates/gpui/src/elements/img.rs w/crates/gpui/src/elements/img.rs
 index a9878f4..3695099 100644
---- a/crates/gpui/src/elements/img.rs
-+++ b/crates/gpui/src/elements/img.rs
+--- c/crates/gpui/src/elements/img.rs
++++ w/crates/gpui/src/elements/img.rs
 @@ -24,6 +24,37 @@ use thiserror::Error;
  
  use super::{Stateful, StatefulInteractiveElement};
@@ -458,10 +458,10 @@ index a9878f4..3695099 100644
                      let new_bounds = self
                          .style
                          .object_fit
-diff --git a/crates/gpui/src/elements/list.rs b/crates/gpui/src/elements/list.rs
+diff --git c/crates/gpui/src/elements/list.rs w/crates/gpui/src/elements/list.rs
 index 4268774..b25dd8f 100644
---- a/crates/gpui/src/elements/list.rs
-+++ b/crates/gpui/src/elements/list.rs
+--- c/crates/gpui/src/elements/list.rs
++++ w/crates/gpui/src/elements/list.rs
 @@ -557,7 +557,7 @@ impl ListState {
              return;
          }
@@ -552,10 +552,10 @@ index 4268774..b25dd8f 100644
      #[gpui::test]
      fn test_scroll_by_positive_and_negative_distance(cx: &mut TestAppContext) {
          let cx = cx.add_empty_window();
-diff --git a/crates/gpui/src/elements/svg.rs b/crates/gpui/src/elements/svg.rs
+diff --git c/crates/gpui/src/elements/svg.rs w/crates/gpui/src/elements/svg.rs
 index 176072f..caf1731 100644
---- a/crates/gpui/src/elements/svg.rs
-+++ b/crates/gpui/src/elements/svg.rs
+--- c/crates/gpui/src/elements/svg.rs
++++ w/crates/gpui/src/elements/svg.rs
 @@ -138,6 +138,9 @@ impl Element for Svg {
              window,
              cx,
@@ -595,10 +595,10 @@ index 176072f..caf1731 100644
                      window
                          .paint_svg(bounds, path.clone(), None, transformation, color, cx)
                          .log_err();
-diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+diff --git c/crates/gpui/src/platform.rs w/crates/gpui/src/platform.rs
 index b84bcc5..2e58cab 100644
---- a/crates/gpui/src/platform.rs
-+++ b/crates/gpui/src/platform.rs
+--- c/crates/gpui/src/platform.rs
++++ w/crates/gpui/src/platform.rs
 @@ -3095,6 +3095,42 @@ pub enum CursorStyle {
      /// A cursor indicating that the operation will result in a context menu
      /// corresponds to the CSS cursor value `context-menu`
@@ -650,10 +650,10 @@ index b84bcc5..2e58cab 100644
          })
      }
  
-diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+diff --git c/crates/gpui/src/scene.rs w/crates/gpui/src/scene.rs
 index a4116aa..363393f 100644
---- a/crates/gpui/src/scene.rs
-+++ b/crates/gpui/src/scene.rs
+--- c/crates/gpui/src/scene.rs
++++ w/crates/gpui/src/scene.rs
 @@ -43,6 +43,7 @@ pub struct Scene {
      primitive_bounds: BoundsTree<ScaledPixels>,
      layer_stack: Vec<DrawOrder>,
@@ -967,10 +967,10 @@ index a4116aa..363393f 100644
      /// Scale this path by the given factor.
      pub fn scale(&self, factor: f32) -> Path<ScaledPixels> {
          Path {
-diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
+diff --git c/crates/gpui/src/style.rs w/crates/gpui/src/style.rs
 index 323c79e..874abf6 100644
---- a/crates/gpui/src/style.rs
-+++ b/crates/gpui/src/style.rs
+--- c/crates/gpui/src/style.rs
++++ w/crates/gpui/src/style.rs
 @@ -291,6 +291,9 @@ pub struct Style {
      /// Box shadow of the element
      pub box_shadow: Vec<BoxShadow>,
@@ -1003,10 +1003,10 @@ index 323c79e..874abf6 100644
              text: TextStyleRefinement::default(),
              mouse_cursor: None,
              opacity: None,
-diff --git a/crates/gpui/src/styled.rs b/crates/gpui/src/styled.rs
+diff --git c/crates/gpui/src/styled.rs w/crates/gpui/src/styled.rs
 index aa77a20..e19089e 100644
---- a/crates/gpui/src/styled.rs
-+++ b/crates/gpui/src/styled.rs
+--- c/crates/gpui/src/styled.rs
++++ w/crates/gpui/src/styled.rs
 @@ -888,6 +888,12 @@ pub trait Styled: Sized {
          self
      }
@@ -1020,10 +1020,10 @@ index aa77a20..e19089e 100644
      /// Draws a debug border around this element.
      #[cfg(debug_assertions)]
      fn debug(mut self) -> Self {
-diff --git a/crates/gpui/src/taffy.rs b/crates/gpui/src/taffy.rs
+diff --git c/crates/gpui/src/taffy.rs w/crates/gpui/src/taffy.rs
 index 7c12b5c..937cfe0 100644
---- a/crates/gpui/src/taffy.rs
-+++ b/crates/gpui/src/taffy.rs
+--- c/crates/gpui/src/taffy.rs
++++ w/crates/gpui/src/taffy.rs
 @@ -34,6 +34,12 @@ pub struct TaffyLayoutEngine {
      /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
      absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
@@ -1085,7 +1085,7 @@ index 7c12b5c..937cfe0 100644
 +                Point::from(layout_location)
 +                    + self.root_origins.get(&id).copied().unwrap_or_default()
 +            }
-+        };
+         };
 +        let base = match parent {
 +            Some(parent_id) => self
 +                .snap_bases
@@ -1097,7 +1097,7 @@ index 7c12b5c..937cfe0 100644
 +                .get(&id)
 +                .map(|origin| origin.map(round_half_toward_zero))
 +                .unwrap_or_default(),
-         };
++        };
 +        self.snap_bases.insert(id, base);
          self.absolute_outer_origins
              .insert(id, absolute_outer_origin);
@@ -1136,10 +1136,10 @@ index 7c12b5c..937cfe0 100644
 +        Size::from(size)
 +    }
 +}
-diff --git a/crates/gpui/src/text_system/line.rs b/crates/gpui/src/text_system/line.rs
+diff --git c/crates/gpui/src/text_system/line.rs w/crates/gpui/src/text_system/line.rs
 index 5691782..fbeb952 100644
---- a/crates/gpui/src/text_system/line.rs
-+++ b/crates/gpui/src/text_system/line.rs
+--- c/crates/gpui/src/text_system/line.rs
++++ w/crates/gpui/src/text_system/line.rs
 @@ -142,6 +142,7 @@ impl ShapedLine {
              &mut Window,
          ),
@@ -1190,10 +1190,10 @@ index 5691782..fbeb952 100644
                      let vertical_offset = point(px(0.0), glyph.position.y);
                      if glyph.is_emoji {
                          window.paint_emoji(
-diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
+diff --git c/crates/gpui/src/text_system/line_layout.rs w/crates/gpui/src/text_system/line_layout.rs
 index bfccb8b..06149c1 100644
---- a/crates/gpui/src/text_system/line_layout.rs
-+++ b/crates/gpui/src/text_system/line_layout.rs
+--- c/crates/gpui/src/text_system/line_layout.rs
++++ w/crates/gpui/src/text_system/line_layout.rs
 @@ -269,7 +269,12 @@ impl LineLayout {
              let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
              let width = next_x - last_boundary_x;
@@ -1255,10 +1255,10 @@ index bfccb8b..06149c1 100644
      #[test]
      fn test_wrap_right_to_left_text() {
          for (text, indices, expected_boundaries) in [
-diff --git a/crates/gpui/src/text_system/line_wrapper.rs b/crates/gpui/src/text_system/line_wrapper.rs
+diff --git c/crates/gpui/src/text_system/line_wrapper.rs w/crates/gpui/src/text_system/line_wrapper.rs
 index fea2c79..8b8f15c 100644
---- a/crates/gpui/src/text_system/line_wrapper.rs
-+++ b/crates/gpui/src/text_system/line_wrapper.rs
+--- c/crates/gpui/src/text_system/line_wrapper.rs
++++ w/crates/gpui/src/text_system/line_wrapper.rs
 @@ -165,7 +165,15 @@ impl LineWrapper {
                  };
  
@@ -1316,10 +1316,10 @@ index fea2c79..8b8f15c 100644
      #[test]
      fn test_wrap_line_break_opportunities() {
          let mut wrapper = build_wrapper();
-diff --git a/crates/gpui/src/view.rs b/crates/gpui/src/view.rs
+diff --git c/crates/gpui/src/view.rs w/crates/gpui/src/view.rs
 index 3741851..b68f3d9 100644
---- a/crates/gpui/src/view.rs
-+++ b/crates/gpui/src/view.rs
+--- c/crates/gpui/src/view.rs
++++ w/crates/gpui/src/view.rs
 @@ -533,6 +533,8 @@ fn prepaint_view(
      cx: &mut App,
      render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
@@ -1340,10 +1340,10 @@ index 3741851..b68f3d9 100644
                      element.prepaint_at(bounds.origin, window, cx);
                      element
                  });
-diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+diff --git c/crates/gpui/src/window.rs w/crates/gpui/src/window.rs
 index 4e2e1a7..f832f76 100644
---- a/crates/gpui/src/window.rs
-+++ b/crates/gpui/src/window.rs
+--- c/crates/gpui/src/window.rs
++++ w/crates/gpui/src/window.rs
 @@ -8,8 +8,8 @@ use crate::subscription::SingleSubscriberSet;
  use crate::taffy::TaffyLayoutEngine;
  use crate::{
@@ -2767,10 +2767,10 @@ index 4e2e1a7..f832f76 100644
 +        }
 +    }
  }
-diff --git a/crates/gpui_apple/src/metal_atlas.rs b/crates/gpui_apple/src/metal_atlas.rs
+diff --git c/crates/gpui_apple/src/metal_atlas.rs w/crates/gpui_apple/src/metal_atlas.rs
 index 8bb14d6..5e98288 100644
---- a/crates/gpui_apple/src/metal_atlas.rs
-+++ b/crates/gpui_apple/src/metal_atlas.rs
+--- c/crates/gpui_apple/src/metal_atlas.rs
++++ w/crates/gpui_apple/src/metal_atlas.rs
 @@ -557,6 +557,7 @@ mod tests {
          AtlasKey::Image(gpui::RenderImageParams {
              image_id: gpui::ImageId(image_id),
@@ -2779,10 +2779,10 @@ index 8bb14d6..5e98288 100644
          })
      }
  
-diff --git a/crates/gpui_apple/src/metal_renderer.rs b/crates/gpui_apple/src/metal_renderer.rs
+diff --git c/crates/gpui_apple/src/metal_renderer.rs w/crates/gpui_apple/src/metal_renderer.rs
 index 9b98a23..98c1440 100644
---- a/crates/gpui_apple/src/metal_renderer.rs
-+++ b/crates/gpui_apple/src/metal_renderer.rs
+--- c/crates/gpui_apple/src/metal_renderer.rs
++++ w/crates/gpui_apple/src/metal_renderer.rs
 @@ -873,6 +873,7 @@ impl MetalRenderer {
                  PrimitiveBatch::Shadows(range) => {
                      self.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
@@ -2791,10 +2791,10 @@ index 9b98a23..98c1440 100644
                  PrimitiveBatch::Quads(range) => {
                      self.draw_quads(range, instance_bindings, viewport_size, &command_encoder)
                  }
-diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
+diff --git c/crates/gpui_linux/src/linux/platform.rs w/crates/gpui_linux/src/linux/platform.rs
 index b24300b..a8ff6de 100644
---- a/crates/gpui_linux/src/linux/platform.rs
-+++ b/crates/gpui_linux/src/linux/platform.rs
+--- c/crates/gpui_linux/src/linux/platform.rs
++++ w/crates/gpui_linux/src/linux/platform.rs
 @@ -1386,6 +1386,17 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
          CursorStyle::DragLink => &["alias"],
          CursorStyle::DragCopy => &["copy"],
@@ -2813,10 +2813,10 @@ index b24300b..a8ff6de 100644
      }
  }
  
-diff --git a/crates/gpui_linux/src/linux/wayland.rs b/crates/gpui_linux/src/linux/wayland.rs
+diff --git c/crates/gpui_linux/src/linux/wayland.rs w/crates/gpui_linux/src/linux/wayland.rs
 index cbc962b..ba36bd6 100644
---- a/crates/gpui_linux/src/linux/wayland.rs
-+++ b/crates/gpui_linux/src/linux/wayland.rs
+--- c/crates/gpui_linux/src/linux/wayland.rs
++++ w/crates/gpui_linux/src/linux/wayland.rs
 @@ -38,5 +38,16 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
          CursorStyle::DragLink => Shape::Alias,
          CursorStyle::DragCopy => Shape::Copy,
@@ -2834,10 +2834,95 @@ index cbc962b..ba36bd6 100644
 +        CursorStyle::PanSouthWest => Shape::SwResize,
      }
  }
-diff --git a/crates/gpui_macos/src/window.rs b/crates/gpui_macos/src/window.rs
+diff --git c/crates/gpui_linux/src/linux/wayland/window.rs w/crates/gpui_linux/src/linux/wayland/window.rs
+index 6647a8e..e2e2804 100644
+--- c/crates/gpui_linux/src/linux/wayland/window.rs
++++ w/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -36,6 +36,7 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+ use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+ use gpui::{
+     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
++    MouseButton,
+     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+@@ -59,6 +60,7 @@ pub(crate) struct Callbacks {
+     display_changed: Option<Box<dyn FnMut()>>,
+     should_close: Option<Box<dyn FnMut() -> bool>>,
+     close: Option<Box<dyn FnOnce()>>,
++    hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+     appearance_changed: Option<Box<dyn FnMut()>>,
+     button_layout_changed: Option<Box<dyn FnMut()>>,
+ }
+@@ -1585,6 +1587,54 @@ impl WaylandWindowStatePtr {
+         if self.is_blocked() {
+             return;
+         }
++        // The window's own controls (the app marks their regions with `window_control_area`): a
++        // primary press over one of them is the platform's business and does not reach the
++        // elements, which carry no click handlers for it.
++        if let PlatformInput::MouseDown(mouse) = &input
++            && mouse.button == MouseButton::Left
++            && let Some(area) = self
++                .callbacks
++                .borrow_mut()
++                .hit_test_window_control
++                .as_mut()
++                .and_then(|test| test())
++        {
++            match area {
++                WindowControlArea::Close => {
++                    let mut callbacks = self.callbacks.borrow_mut();
++                    let should_close = callbacks.should_close.take();
++                    drop(callbacks);
++                    let closes = match should_close {
++                        Some(mut should_close) => {
++                            let closes = (should_close)();
++                            self.callbacks.borrow_mut().should_close = Some(should_close);
++                            closes
++                        }
++                        None => true,
++                    };
++                    if closes {
++                        self.close();
++                    }
++                }
++                WindowControlArea::Min => {
++                    if let Some(toplevel) = self.toplevel() {
++                        toplevel.set_minimized();
++                    }
++                }
++                WindowControlArea::Max => {
++                    let state = self.state.borrow();
++                    if let Some(toplevel) = state.surface_state.toplevel() {
++                        if state.maximized {
++                            toplevel.unset_maximized();
++                        } else {
++                            toplevel.set_maximized();
++                        }
++                    }
++                }
++                _ => {}
++            }
++            return;
++        }
+         let callback = self.callbacks.borrow_mut().input.take();
+         if let Some(mut fun) = callback {
+             let result = fun(input.clone());
+@@ -2010,7 +2060,8 @@ impl PlatformWindow for WaylandWindow {
+         self.0.callbacks.borrow_mut().close = Some(callback);
+     }
+ 
+-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++        self.0.callbacks.borrow_mut().hit_test_window_control = Some(callback);
+     }
+ 
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+diff --git c/crates/gpui_macos/src/window.rs w/crates/gpui_macos/src/window.rs
 index 32a6a54..b0addd5 100644
---- a/crates/gpui_macos/src/window.rs
-+++ b/crates/gpui_macos/src/window.rs
+--- c/crates/gpui_macos/src/window.rs
++++ w/crates/gpui_macos/src/window.rs
 @@ -2609,6 +2609,18 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
              CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
              CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
@@ -2857,10 +2942,10 @@ index 32a6a54..b0addd5 100644
          };
  
          let bounds: NSRect = msg_send![this, bounds];
-diff --git a/crates/gpui_platform/benches/atlas_upload.rs b/crates/gpui_platform/benches/atlas_upload.rs
+diff --git c/crates/gpui_platform/benches/atlas_upload.rs w/crates/gpui_platform/benches/atlas_upload.rs
 index 8ede1a5..44b256d 100644
---- a/crates/gpui_platform/benches/atlas_upload.rs
-+++ b/crates/gpui_platform/benches/atlas_upload.rs
+--- c/crates/gpui_platform/benches/atlas_upload.rs
++++ w/crates/gpui_platform/benches/atlas_upload.rs
 @@ -189,6 +189,7 @@ fn make_entry(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, index: usi
          AtlasTextureKind::Polychrome => AtlasKey::Image(RenderImageParams {
              image_id: ImageId(index),
@@ -2869,10 +2954,10 @@ index 8ede1a5..44b256d 100644
          }),
          AtlasTextureKind::Subpixel => unreachable!(),
      };
-diff --git a/crates/gpui_web/src/platform.rs b/crates/gpui_web/src/platform.rs
+diff --git c/crates/gpui_web/src/platform.rs w/crates/gpui_web/src/platform.rs
 index b496aa4..30f7757 100644
---- a/crates/gpui_web/src/platform.rs
-+++ b/crates/gpui_web/src/platform.rs
+--- c/crates/gpui_web/src/platform.rs
++++ w/crates/gpui_web/src/platform.rs
 @@ -590,6 +590,17 @@ impl Platform for WebPlatform {
              CursorStyle::DragLink => "alias",
              CursorStyle::DragCopy => "copy",
@@ -2891,10 +2976,10 @@ index b496aa4..30f7757 100644
          };
  
          self.last_cursor_css.set(css_cursor);
-diff --git a/crates/gpui_wgpu/src/wgpu_atlas.rs b/crates/gpui_wgpu/src/wgpu_atlas.rs
+diff --git c/crates/gpui_wgpu/src/wgpu_atlas.rs w/crates/gpui_wgpu/src/wgpu_atlas.rs
 index b2a7bfe..7c81842 100644
---- a/crates/gpui_wgpu/src/wgpu_atlas.rs
-+++ b/crates/gpui_wgpu/src/wgpu_atlas.rs
+--- c/crates/gpui_wgpu/src/wgpu_atlas.rs
++++ w/crates/gpui_wgpu/src/wgpu_atlas.rs
 @@ -442,6 +442,7 @@ mod tests {
          let key = AtlasKey::Image(RenderImageParams {
              image_id: ImageId(1),
@@ -2919,10 +3004,10 @@ index b2a7bfe..7c81842 100644
              })
          };
          let insert = |key: AtlasKey| {
-diff --git a/crates/gpui_wgpu/src/wgpu_renderer.rs b/crates/gpui_wgpu/src/wgpu_renderer.rs
+diff --git c/crates/gpui_wgpu/src/wgpu_renderer.rs w/crates/gpui_wgpu/src/wgpu_renderer.rs
 index 46f9ffd..ce3a553 100644
---- a/crates/gpui_wgpu/src/wgpu_renderer.rs
-+++ b/crates/gpui_wgpu/src/wgpu_renderer.rs
+--- c/crates/gpui_wgpu/src/wgpu_renderer.rs
++++ w/crates/gpui_wgpu/src/wgpu_renderer.rs
 @@ -1559,6 +1559,7 @@ impl WgpuRendererCore {
                          instance_range(range),
                          &mut pass,
@@ -2931,10 +3016,10 @@ index 46f9ffd..ce3a553 100644
                      PrimitiveBatch::Paths(range) => {
                          let paths = &scene.paths[range];
                          if paths.is_empty() {
-diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
+diff --git c/crates/gpui_windows/build.rs w/crates/gpui_windows/build.rs
 index a544f6c..a9ebcee 100644
---- a/crates/gpui_windows/build.rs
-+++ b/crates/gpui_windows/build.rs
+--- c/crates/gpui_windows/build.rs
++++ w/crates/gpui_windows/build.rs
 @@ -34,6 +34,7 @@ mod shader_compilation {
          let modules = [
              "quad",
@@ -2943,10 +3028,10 @@ index a544f6c..a9ebcee 100644
              "path_rasterization",
              "path_sprite",
              "underline",
-diff --git a/crates/gpui_windows/src/clipboard.rs b/crates/gpui_windows/src/clipboard.rs
+diff --git c/crates/gpui_windows/src/clipboard.rs w/crates/gpui_windows/src/clipboard.rs
 index 11eb2a8..07bcaf3 100644
---- a/crates/gpui_windows/src/clipboard.rs
-+++ b/crates/gpui_windows/src/clipboard.rs
+--- c/crates/gpui_windows/src/clipboard.rs
++++ w/crates/gpui_windows/src/clipboard.rs
 @@ -4,7 +4,7 @@ use anyhow::Result;
  use collections::FxHashMap;
  use itertools::Itertools;
@@ -3062,10 +3147,10 @@ index 11eb2a8..07bcaf3 100644
      }
  }
  
-diff --git a/crates/gpui_windows/src/direct_manipulation.rs b/crates/gpui_windows/src/direct_manipulation.rs
+diff --git c/crates/gpui_windows/src/direct_manipulation.rs w/crates/gpui_windows/src/direct_manipulation.rs
 index 4ad4cc7..1546543 100644
---- a/crates/gpui_windows/src/direct_manipulation.rs
-+++ b/crates/gpui_windows/src/direct_manipulation.rs
+--- c/crates/gpui_windows/src/direct_manipulation.rs
++++ w/crates/gpui_windows/src/direct_manipulation.rs
 @@ -26,8 +26,15 @@ pub(crate) struct DirectManipulationHandler {
      window: HWND,
      scale_factor: Rc<Cell<f32>>,
@@ -3161,10 +3246,10 @@ index 4ad4cc7..1546543 100644
  
          // A new gesture interrupted inertia, so end the old sequence.
          if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
-diff --git a/crates/gpui_windows/src/direct_write.rs b/crates/gpui_windows/src/direct_write.rs
+diff --git c/crates/gpui_windows/src/direct_write.rs w/crates/gpui_windows/src/direct_write.rs
 index 82ff963..1ba6feb 100644
---- a/crates/gpui_windows/src/direct_write.rs
-+++ b/crates/gpui_windows/src/direct_write.rs
+--- c/crates/gpui_windows/src/direct_write.rs
++++ w/crates/gpui_windows/src/direct_write.rs
 @@ -1631,23 +1631,28 @@ fn apply_font_features(
  ) -> Result<()> {
      let tag_values = features.tag_value_list();
@@ -3209,10 +3294,10 @@ index 82ff963..1ba6feb 100644
      }
  
      Ok(())
-diff --git a/crates/gpui_windows/src/directx_atlas.rs b/crates/gpui_windows/src/directx_atlas.rs
+diff --git c/crates/gpui_windows/src/directx_atlas.rs w/crates/gpui_windows/src/directx_atlas.rs
 index 622c1cb..8ae6180 100644
---- a/crates/gpui_windows/src/directx_atlas.rs
-+++ b/crates/gpui_windows/src/directx_atlas.rs
+--- c/crates/gpui_windows/src/directx_atlas.rs
++++ w/crates/gpui_windows/src/directx_atlas.rs
 @@ -376,6 +376,7 @@ mod tests {
          AtlasKey::Image(RenderImageParams {
              image_id: ImageId(image_id),
@@ -3221,6 +3306,1048 @@ index 622c1cb..8ae6180 100644
          })
      }
  
+diff --git c/crates/gpui_windows/src/dispatcher.rs w/crates/gpui_windows/src/dispatcher.rs
+index 55f18b5..9fe3928 100644
+--- c/crates/gpui_windows/src/dispatcher.rs
++++ w/crates/gpui_windows/src/dispatcher.rs
+@@ -93,6 +93,7 @@ impl WindowsDispatcher {
+         let location = runnable.metadata().location;
+         let spawned = runnable.metadata().spawned;
+         gpui::profiler::update_running_task(spawned, location);
++        let _task_timer = gpui::TickTimer::new(13);
+         runnable.run();
+         gpui::profiler::save_task_timing();
+     }
+diff --git c/crates/gpui_windows/src/events.rs w/crates/gpui_windows/src/events.rs
+index 4dd0c38..355cee5 100644
+--- c/crates/gpui_windows/src/events.rs
++++ w/crates/gpui_windows/src/events.rs
+@@ -1346,6 +1346,8 @@ impl WindowsWindowInner {
+ 
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+         self.state.direct_manipulation.on_pointer_hit_test(wparam);
++        // The gesture is read by the frames that follow.
++        self.state.frame_demand.wake();
+         None
+     }
+ 
+@@ -1358,16 +1360,21 @@ impl WindowsWindowInner {
+             }
+             // Validate the region so a nested message pump doesn't keep
+             // re-dispatching WM_PAINT for the still-invalid region in a busy
+-            // loop until the in-progress draw unwinds. The vsync thread
+-            // re-invalidates every window on each vsync (see
+-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
+-            // at most one vsync late.
++            // loop until the in-progress draw unwinds. The window asks the
++            // vsync thread for another frame (see `begin_vsync_thread`), so the
++            // deferred frame still gets drawn, at most one vsync late.
++            self.state.frame_demand.wake();
+             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+             return Some(0);
+         };
+         let mut request_frame = self.state.callbacks.request_frame.take()?;
++        self.state.frame_demand.begin_frame();
+ 
+         self.state.direct_manipulation.update();
++        // A touchpad gesture is followed by calling `update` every frame while it runs.
++        if self.state.direct_manipulation.wants_frames() {
++            self.state.frame_demand.wake();
++        }
+ 
+         let events = self.state.direct_manipulation.drain_events();
+         if !events.is_empty() {
+@@ -1397,6 +1404,7 @@ impl WindowsWindowInner {
+         });
+ 
+         self.state.callbacks.request_frame.set(Some(request_frame));
++        self.state.frame_demand.end_frame();
+         self.update_ime_enabled(handle);
+         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+ 
+diff --git c/crates/gpui_windows/src/frame_demand.rs w/crates/gpui_windows/src/frame_demand.rs
+new file mode 100644
+index 0000000..d2ce00c
+--- /dev/null
++++ w/crates/gpui_windows/src/frame_demand.rs
+@@ -0,0 +1,186 @@
++//! Which windows the vsync thread invalidates.
++//!
++//! The vsync thread used to invalidate every window on every vsync, so an idle window still took a `WM_PAINT` and a
++//! frame request at the display's rate, and a minimized one its message round trip. Now each window has a
++//! [`FrameDemand`], the same model as the paused display link of macOS (`gpui_macos::display_link`): a window wants
++//! frames from a wake (it became dirty, it asked for a next-frame callback, it needs a present) until a frame passes
++//! that neither drew nor was woken again. While no shown window wants frames, the vsync thread sleeps on the
++//! [`VsyncGate`] instead of waiting for vblanks.
++
++use std::{
++    sync::{
++        Condvar, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::Duration,
++};
++
++/// How long the vsync thread sleeps before it looks again by itself. It then invalidates every shown window once,
++/// so a window that stayed dirty without a wake (a frame skipped while it was being resized, say) is drawn within
++/// this time.
++pub(crate) const IDLE_SWEEP: Duration = Duration::from_secs(1);
++
++/// Wakes the vsync thread when a window starts wanting frames.
++pub(crate) struct VsyncGate {
++    woken: Mutex<bool>,
++    condvar: Condvar,
++}
++
++impl VsyncGate {
++    pub(crate) const fn new() -> Self {
++        Self {
++            woken: Mutex::new(false),
++            condvar: Condvar::new(),
++        }
++    }
++
++    pub(crate) fn notify(&self) {
++        if let Ok(mut woken) = self.woken.lock() {
++            *woken = true;
++        }
++        self.condvar.notify_all();
++    }
++
++    /// Sleeps until [`Self::notify`] or `timeout`. Whether it was notified.
++    pub(crate) fn wait(&self, timeout: Duration) -> bool {
++        let Ok(woken) = self.woken.lock() else {
++            return false;
++        };
++        let Ok((mut woken, _)) = self
++            .condvar
++            .wait_timeout_while(woken, timeout, |woken| !*woken)
++        else {
++            return false;
++        };
++        std::mem::replace(&mut *woken, false)
++    }
++}
++
++/// The one vsync thread's gate (a process has one Windows platform).
++pub(crate) static VSYNC_GATE: VsyncGate = VsyncGate::new();
++
++/// Whether one window wants frames from the vsync thread.
++pub(crate) struct FrameDemand {
++    wanted: AtomicBool,
++    woken: AtomicBool,
++    drew: AtomicBool,
++    gate: &'static VsyncGate,
++}
++
++impl FrameDemand {
++    /// A new window wants its first frames.
++    pub(crate) fn new() -> Self {
++        Self::with_gate(&VSYNC_GATE)
++    }
++
++    pub(crate) fn with_gate(gate: &'static VsyncGate) -> Self {
++        Self {
++            wanted: AtomicBool::new(true),
++            woken: AtomicBool::new(false),
++            drew: AtomicBool::new(false),
++            gate,
++        }
++    }
++
++    /// Something changed or asked for a frame: the window wants frames again.
++    pub(crate) fn wake(&self) {
++        self.woken.store(true, Ordering::Release);
++        if !self.wanted.swap(true, Ordering::AcqRel) {
++            self.gate.notify();
++        }
++    }
++
++    /// Whether the vsync thread invalidates the window at the next vsync.
++    pub(crate) fn wanted(&self) -> bool {
++        self.wanted.load(Ordering::Acquire)
++    }
++
++    /// A frame request begins: wakes from here on are for the next frame.
++    pub(crate) fn begin_frame(&self) {
++        self.woken.store(false, Ordering::Release);
++        self.drew.store(false, Ordering::Release);
++    }
++
++    /// The frame drew a scene.
++    pub(crate) fn drew(&self) {
++        self.drew.store(true, Ordering::Release);
++    }
++
++    /// The frame request ended. A frame that drew nothing and asked for nothing ends the demand; one that drew keeps
++    /// it for one more frame (a drawn frame often leaves work for the next), as the macOS link does. Whether the
++    /// window still wants frames.
++    pub(crate) fn end_frame(&self) -> bool {
++        let keep = self.drew.load(Ordering::Acquire) || self.woken.load(Ordering::Acquire);
++        if keep {
++            if !self.wanted.swap(true, Ordering::AcqRel) {
++                self.gate.notify();
++            }
++        } else {
++            self.wanted.store(false, Ordering::Release);
++            // A wake that raced with the store above must not be lost.
++            if self.woken.load(Ordering::Acquire) {
++                self.wake();
++            }
++        }
++        keep
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn demand() -> FrameDemand {
++        static GATE: VsyncGate = VsyncGate::new();
++        FrameDemand::with_gate(&GATE)
++    }
++
++    #[test]
++    fn an_idle_window_stops_wanting_frames_after_one_empty_frame() {
++        let demand = demand();
++        assert!(demand.wanted(), "a new window wants its first frames");
++        demand.begin_frame();
++        demand.drew();
++        assert!(
++            demand.end_frame(),
++            "a drawn frame keeps the demand one more frame"
++        );
++        demand.begin_frame();
++        assert!(!demand.end_frame(), "an empty frame ends it");
++        assert!(!demand.wanted());
++    }
++
++    #[test]
++    fn a_wake_brings_the_frames_back_and_an_animation_keeps_them() {
++        let demand = demand();
++        demand.begin_frame();
++        demand.end_frame();
++        assert!(!demand.wanted());
++        demand.wake();
++        assert!(demand.wanted());
++        for _ in 0..3 {
++            demand.begin_frame();
++            // The animation asks for its next frame during this one.
++            demand.wake();
++            assert!(demand.end_frame());
++        }
++        demand.begin_frame();
++        demand.drew();
++        assert!(demand.end_frame());
++        demand.begin_frame();
++        assert!(!demand.end_frame());
++    }
++
++    #[test]
++    fn the_gate_wakes_a_sleeping_thread_and_times_out_otherwise() {
++        static GATE: VsyncGate = VsyncGate::new();
++        assert!(!GATE.wait(Duration::from_millis(1)));
++        let waiter = std::thread::spawn(|| GATE.wait(Duration::from_secs(10)));
++        std::thread::sleep(Duration::from_millis(20));
++        let demand = FrameDemand::with_gate(&GATE);
++        demand.begin_frame();
++        demand.end_frame();
++        demand.wake();
++        assert!(waiter.join().unwrap());
++    }
++}
+diff --git c/crates/gpui_windows/src/gpui_windows.rs w/crates/gpui_windows/src/gpui_windows.rs
+index e7a45a0..9106f52 100644
+--- c/crates/gpui_windows/src/gpui_windows.rs
++++ w/crates/gpui_windows/src/gpui_windows.rs
+@@ -11,6 +11,7 @@ mod directx_renderer;
+ mod dispatcher;
+ mod display;
+ mod events;
++mod frame_demand;
+ mod keyboard;
+ mod platform;
+ mod system_notifications;
+@@ -29,6 +30,7 @@ pub(crate) use directx_renderer::*;
+ pub(crate) use dispatcher::*;
+ pub(crate) use display::*;
+ pub(crate) use events::*;
++pub(crate) use frame_demand::*;
+ pub(crate) use keyboard::*;
+ pub(crate) use platform::*;
+ pub(crate) use system_notifications::*;
+diff --git c/crates/gpui_windows/src/platform.rs w/crates/gpui_windows/src/platform.rs
+index 4cf4b6b..9cc3ae3 100644
+--- c/crates/gpui_windows/src/platform.rs
++++ w/crates/gpui_windows/src/platform.rs
+@@ -42,9 +42,15 @@ use gpui::*;
+ struct TrackedWindow {
+     handle: SafeHwnd,
+     frame_signal: Arc<PlatformFrameSignal>,
++    frame_demand: Arc<FrameDemand>,
+ }
+ 
+ impl TrackedWindow {
++    /// Shown and not minimized: a window that can draw.
++    fn is_shown(&self) -> bool {
++        unsafe { IsWindowVisible(self.as_raw()).as_bool() && !IsIconic(self.as_raw()).as_bool() }
++    }
++
+     fn as_raw(&self) -> HWND {
+         self.handle.as_raw()
+     }
+@@ -443,6 +449,27 @@ impl WindowsPlatform {
+             .spawn(move || {
+                 let vsync_provider = VSyncProvider::new();
+                 loop {
++                    // While no shown window wants frames, sleep instead of waiting for vblanks. Every
++                    // `IDLE_SWEEP` without a wake, every shown window is invalidated once all the same.
++                    let sweep = loop {
++                        if stop.load(Ordering::Acquire) {
++                            break false;
++                        }
++                        let Some(windows) = all_windows.upgrade() else {
++                            break false;
++                        };
++                        let wanted = windows
++                            .read()
++                            .iter()
++                            .any(|window| window.frame_demand.wanted() && window.is_shown());
++                        drop(windows);
++                        if wanted {
++                            break false;
++                        }
++                        if !VSYNC_GATE.wait(IDLE_SWEEP) {
++                            break true;
++                        }
++                    };
+                     let signal_source = vsync_provider.wait_for_vsync();
+                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                     if stop.load(Ordering::Acquire) {
+@@ -464,17 +491,20 @@ impl WindowsPlatform {
+                         break;
+                     };
+                     for hwnd in all_windows.read().iter() {
++                        // A hidden or minimized window is not invalidated: it is drawn by the paint that
++                        // shows it again. A shown one is invalidated only while it wants frames.
++                        if !hwnd.is_shown() {
++                            // Hidden windows may not consume WM_PAINT until shown again.
++                            hwnd.frame_signal.take();
++                            continue;
++                        }
++                        if !sweep && !hwnd.frame_demand.wanted() {
++                            continue;
++                        }
++                        if let Some(signal_at) = signal_at {
++                            hwnd.frame_signal.record(signal_at, signal_source);
++                        }
+                         unsafe {
+-                            if let Some(signal_at) = signal_at {
+-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
+-                                    && !IsIconic(hwnd.as_raw()).as_bool()
+-                                {
+-                                    hwnd.frame_signal.record(signal_at, signal_source);
+-                                } else {
+-                                    // Hidden windows may not consume WM_PAINT until shown again.
+-                                    hwnd.frame_signal.take();
+-                                }
+-                            }
+                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                 .ok()
+                                 .log_err();
+@@ -752,6 +782,7 @@ impl Platform for WindowsPlatform {
+         self.raw_window_handles.write().push(TrackedWindow {
+             handle: handle.into(),
+             frame_signal: window.state.frame_signal.clone(),
++            frame_demand: window.state.frame_demand.clone(),
+         });
+ 
+         Ok(Box::new(window))
+diff --git c/crates/gpui_windows/src/shaders.hlsl w/crates/gpui_windows/src/shaders.hlsl
+index 2f9a00c..8da2613 100644
+--- c/crates/gpui_windows/src/shaders.hlsl
++++ w/crates/gpui_windows/src/shaders.hlsl
+@@ -1266,3 +1266,96 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
+     color.a *= sprite.opacity * saturate(0.5 - distance);
+     return color;
+ }
++
++/*
++**
++**              Backdrop blur
++**
++*/
++
++struct BackdropBlurInstance {
++    Bounds draw_bounds;
++    Bounds element_bounds;
++    Corners corner_radii;
++    Bounds content_mask;
++    float2 uv_min;
++    float2 uv_max;
++    float sigma;
++    float opacity;
++    float fade_top;
++    uint direction;
++};
++
++struct BackdropBlurVertexOutput {
++    nointerpolation uint instance_id: TEXCOORD0;
++    float4 position: SV_Position;
++    float4 clip_distance: SV_ClipDistance;
++};
++
++struct BackdropBlurFragmentInput {
++    nointerpolation uint instance_id: TEXCOORD0;
++    float4 position: SV_Position;
++};
++
++StructuredBuffer<BackdropBlurInstance> backdrop_blurs: register(t1);
++Texture2D<float4> t_backdrop_orig: register(t2);
++
++BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
++    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
++    uint idx = batch_start_index + instance_id;
++    BackdropBlurInstance blur = backdrop_blurs[idx];
++
++    BackdropBlurVertexOutput output;
++    output.position = to_device_position(unit_vertex, blur.draw_bounds);
++    output.instance_id = idx;
++    output.clip_distance = distance_from_clip_rect(unit_vertex, blur.draw_bounds, blur.content_mask);
++    return output;
++}
++
++float4 backdrop_blur_fragment(BackdropBlurFragmentInput input): SV_Target {
++    BackdropBlurInstance blur = backdrop_blurs[input.instance_id];
++    float2 inv_viewport = 1.0 / global_viewport_size;
++    float2 axis = (blur.direction == 0u) ? float2(1.0, 0.0) : float2(0.0, 1.0);
++
++    float sigma = max(blur.sigma, 0.001);
++    float inv_two_sigma_sq = 0.5 / (sigma * sigma);
++    int radius = min(int(ceil(sigma * 3.0)), 192);
++
++    float2 center_px = clamp(input.position.xy, blur.uv_min, blur.uv_max);
++    float4 acc = t_sprite.SampleLevel(s_sprite, center_px * inv_viewport, 0.0);
++    float weight_sum = 1.0;
++
++    [loop]
++    for (int k = 1; k <= radius; k += 2) {
++        float k0 = float(k);
++        float w0 = exp(-(k0 * k0) * inv_two_sigma_sq);
++        float k1 = float(k + 1);
++        float w1 = (k + 1 <= radius) ? exp(-(k1 * k1) * inv_two_sigma_sq) : 0.0;
++        float w = w0 + w1;
++        float offset = k0 + (w1 / max(w, 1e-6));
++
++        float2 pos_px = clamp(input.position.xy + axis * offset, blur.uv_min, blur.uv_max);
++        float2 neg_px = clamp(input.position.xy - axis * offset, blur.uv_min, blur.uv_max);
++
++        acc += (
++            t_sprite.SampleLevel(s_sprite, pos_px * inv_viewport, 0.0) +
++            t_sprite.SampleLevel(s_sprite, neg_px * inv_viewport, 0.0)
++        ) * w;
++        weight_sum += 2.0 * w;
++    }
++
++    float4 color = acc / weight_sum;
++    if (blur.direction == 0u) {
++        return color;
++    }
++
++    float distance = quad_sdf(input.position.xy, blur.element_bounds, blur.corner_radii);
++    float alpha = blur.opacity * saturate(0.5 - distance);
++    if (blur.fade_top > 0.0) {
++        float t = saturate((input.position.y - blur.element_bounds.origin.y) / blur.fade_top);
++        float inv_t = 1.0 - t;
++        alpha *= 1.0 - pow(inv_t, 2.2);
++    }
++    float4 unblurred = t_backdrop_orig.Load(int3(int2(input.position.xy), 0));
++    return lerp(unblurred, color, alpha);
++}
+diff --git c/crates/gpui_windows/src/util.rs w/crates/gpui_windows/src/util.rs
+index b3badd8..f3f9621 100644
+--- c/crates/gpui_windows/src/util.rs
++++ w/crates/gpui_windows/src/util.rs
+@@ -90,7 +90,93 @@ pub(crate) fn windows_credentials_target_name(url: &str) -> String {
+     format!("zed:url={}", url)
+ }
+ 
++/// One of Chromium's panning cursors, which Blink shows during middle-button autoscroll and which Chromium loads on
++/// Windows from its own resources (`ui/resources/cursors/pan_*.cur`), copied here pixel for pixel: 32 x 32, hot spot
++/// at 16,16, rows top first, `.` transparent and any other symbol the `palette` entry (ARGB, straight alpha) at that
++/// symbol's place in `PAN_SYMBOLS`.
++struct PanCursor {
++    palette: &'static [u32],
++    rows: [&'static str; 32],
++}
++
++const PAN_SYMBOLS: &str = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ";
++
++/// The cursor as `CreateIconFromResourceEx` reads a cursor resource: the hot spot, then a 32-bit DIB whose height
++/// counts the colour image and the AND mask, both bottom row first.
++fn pan_cursor_resource(cursor: &PanCursor) -> Vec<u8> {
++    const SIZE: u32 = 32;
++    let mut bytes = Vec::with_capacity(4 + 40 + 4 * 32 * 32 + 4 * 32);
++    bytes.extend_from_slice(&16u16.to_le_bytes());
++    bytes.extend_from_slice(&16u16.to_le_bytes());
++    for field in [40, SIZE, SIZE * 2] {
++        bytes.extend_from_slice(&field.to_le_bytes());
++    }
++    bytes.extend_from_slice(&1u16.to_le_bytes());
++    bytes.extend_from_slice(&32u16.to_le_bytes());
++    for field in [0u32, 4 * SIZE * SIZE + 4 * SIZE, 0, 0, 0, 0] {
++        bytes.extend_from_slice(&field.to_le_bytes());
++    }
++    for row in cursor.rows.iter().rev() {
++        for symbol in row.chars() {
++            let argb = PAN_SYMBOLS
++                .find(symbol)
++                .and_then(|index| cursor.palette.get(index))
++                .copied()
++                .unwrap_or(0);
++            let [a, r, g, b] = argb.to_be_bytes();
++            bytes.extend_from_slice(&[b, g, r, a]);
++        }
++    }
++    for row in cursor.rows.iter().rev() {
++        let mut mask = 0u32;
++        for (column, symbol) in row.chars().enumerate() {
++            if symbol == '.' {
++                mask |= 1 << (31 - column);
++            }
++        }
++        bytes.extend_from_slice(&mask.to_be_bytes());
++    }
++    bytes
++}
++
++fn load_pan_cursor(lock: &OnceLock<SafeCursor>, cursor: &PanCursor) -> Option<HCURSOR> {
++    Some(
++        *(*lock.get_or_init(|| {
++            // Version 0x00030000 is the one every resource since Windows 3 uses; 0 x 0 with LR_DEFAULTSIZE takes the
++            // system cursor size, as Chromium's `LoadCursor` of the same resource does.
++            let resource = pan_cursor_resource(cursor);
++            HCURSOR(
++                unsafe {
++                    CreateIconFromResourceEx(&resource, false, 0x0003_0000, 0, 0, LR_DEFAULTSIZE)
++                }
++                .log_err()
++                .unwrap_or_default()
++                .0,
++            )
++            .into()
++        })),
++    )
++}
++
+ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
++    static PAN: [OnceLock<SafeCursor>; 11] = [const { OnceLock::new() }; 11];
++    let pan = match style {
++        CursorStyle::PanMiddle => Some((0, &PAN_MIDDLE)),
++        CursorStyle::PanMiddleVertical => Some((1, &PAN_MIDDLE_VERTICAL)),
++        CursorStyle::PanMiddleHorizontal => Some((2, &PAN_MIDDLE_HORIZONTAL)),
++        CursorStyle::PanNorth => Some((3, &PAN_NORTH)),
++        CursorStyle::PanSouth => Some((4, &PAN_SOUTH)),
++        CursorStyle::PanEast => Some((5, &PAN_EAST)),
++        CursorStyle::PanWest => Some((6, &PAN_WEST)),
++        CursorStyle::PanNorthEast => Some((7, &PAN_NORTH_EAST)),
++        CursorStyle::PanNorthWest => Some((8, &PAN_NORTH_WEST)),
++        CursorStyle::PanSouthEast => Some((9, &PAN_SOUTH_EAST)),
++        CursorStyle::PanSouthWest => Some((10, &PAN_SOUTH_WEST)),
++        _ => None,
++    };
++    if let Some((index, cursor)) = pan {
++        return load_pan_cursor(&PAN[index], cursor);
++    }
+     static ARROW: OnceLock<SafeCursor> = OnceLock::new();
+     static IBEAM: OnceLock<SafeCursor> = OnceLock::new();
+     static CROSS: OnceLock<SafeCursor> = OnceLock::new();
+@@ -189,3 +275,438 @@ where
+     }
+     result
+ }
++
++/// `pan_middle.cur`.
++const PAN_MIDDLE: PanCursor = PanCursor {
++    palette: &[
++        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
++        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
++        0xffededed, 0xff000000, 0xff464646,
++    ],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "...........#ABCDDCBA#...........",
++        "..........EDFGHIIHGFDE..........",
++        "........JKFHIIIIIIIIHFKJ........",
++        ".......JCLIIIIIMMIIIIILCJ.......",
++        ".......KLIIIIIMMMMIIIIILK.......",
++        "......EFIIIIIMMMMMMIIIIIFE......",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....BGIIIMIINIIIIIIIMIIIGB.....",
++        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
++        ".....DIIMMMIIIOOOOIIIMMMIID.....",
++        ".....DIIMMMIIIOOOOIIIMMMIID.....",
++        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
++        ".....BGIIIMIIIIIIIIIIMIIIGB.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        "......EFIIIIIMMMMMMIIIIIFE......",
++        ".......PLIIIIIMMMMIIIIILK.......",
++        ".......JCLIIIIIMMIIIIILCJ.......",
++        "........JKFHIIIIIIIIHFKJ........",
++        "..........EDFGHIIHGFDE..........",
++        "...........#ABCDDCBA#...........",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_middle_vertical.cur`.
++const PAN_MIDDLE_VERTICAL: PanCursor = PanCursor {
++    palette: &[
++        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
++        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
++        0xffededed, 0xff000000, 0xff464646,
++    ],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "...........#ABCDDCBA#...........",
++        "..........EDFGHIIHGFDE..........",
++        "........JKFHIIIIIIIIHFKJ........",
++        ".......JCLIIIIIMMIIIIILCJ.......",
++        ".......KLIIIIIMMMMIIIIILK.......",
++        "......EFIIIIIMMMMMMIIIIIFE......",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....BGIIIIIINIIIIIIIIIIIGB.....",
++        ".....CHIIIIIIIIOOIIIIIIIIHC.....",
++        ".....DIIIIIIIIOOOOIIIIIIIID.....",
++        ".....DIIIIIIIIOOOOIIIIIIIID.....",
++        ".....CHIIIIIIIIOOIIIIIIIIHC.....",
++        ".....BGIIIIIIIIIIIIIIIIIIGB.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        "......EFIIIIIMMMMMMIIIIIFE......",
++        ".......PLIIIIIMMMMIIIIILK.......",
++        ".......JCLIIIIIMMIIIIILCJ.......",
++        "........JKFHIIIIIIIIHFKJ........",
++        "..........EDFGHIIHGFDE..........",
++        "...........#ABCDDCBA#...........",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_middle_horizontal.cur`.
++const PAN_MIDDLE_HORIZONTAL: PanCursor = PanCursor {
++    palette: &[
++        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
++        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
++        0xffededed, 0xff000000, 0xff464646,
++    ],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "...........#ABCDDCBA#...........",
++        "..........EDFGHIIHGFDE..........",
++        "........JKFHIIIIIIIIHFKJ........",
++        ".......JCLIIIIIIIIIIIILCJ.......",
++        ".......KLIIIIIIIIIIIIIILK.......",
++        "......EFIIIIIIIIIIIIIIIIFE......",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....BGIIIMIINIIIIIIIMIIIGB.....",
++        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
++        ".....DIIMMMIIIOOOOIIIMMMIID.....",
++        ".....DIIMMMIIIOOOOIIIMMMIID.....",
++        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
++        ".....BGIIIMIIIIIIIIIIMIIIGB.....",
++        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
++        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
++        "......EFIIIIIIIIIIIIIIIIFE......",
++        ".......PLIIIIIIIIIIIIIILK.......",
++        ".......JCLIIIIIIIIIIIILCJ.......",
++        "........JKFHIIIIIIIIHFKJ........",
++        "..........EDFGHIIHGFDE..........",
++        "...........#ABCDDCBA#...........",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_north.cur`.
++const PAN_NORTH: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xffdadada],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "..............#AA#..............",
++        ".............#ABBA#.............",
++        "............#ABBBBA#............",
++        "...........#ABBBBBBA#...........",
++        "...........ABBBBBBBBA...........",
++        "...........#AAAAAAAA#...........",
++        "................................",
++        "..............#AA#..............",
++        ".............#CBBC#.............",
++        ".............ABBBBA.............",
++        ".............ABBBBA.............",
++        ".............#CBBC#.............",
++        "..............#AA#..............",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_south.cur`.
++const PAN_SOUTH: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xffdadada, 0xff2b2b2b],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "..............#AA#..............",
++        ".............#BCCB#.............",
++        ".............ACCCCA.............",
++        ".............ACCCCA.............",
++        ".............#BCCB#.............",
++        "..............#AA#..............",
++        "................................",
++        "...........#AAAAAAAA#...........",
++        "...........ACCCCCCCCA...........",
++        "...........#ACCCCCCA#...........",
++        "............#ACCCCA#............",
++        ".............#ACCA#.............",
++        "..............#AA#..............",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_east.cur`.
++const PAN_EAST: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xffdadada],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "....................#A#.........",
++        "....................ABA#........",
++        "..............#AA#..ABBA#.......",
++        ".............#CBBC#.ABBBA#......",
++        ".............ABBBBA.ABBBBA......",
++        ".............ABBBBA.ABBBBA......",
++        ".............#CBBC#.ABBBA#......",
++        "..............#AA#..ABBA#.......",
++        "....................ABA#........",
++        "....................#A#.........",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_west.cur`.
++const PAN_WEST: PanCursor = PanCursor {
++    palette: &[
++        0x94ffffff, 0xfdffffff, 0x89ffffff, 0xff2d2d2d, 0xfff4f4f4, 0x0dffffff, 0xf2ffffff,
++        0xff363636, 0xff2b2b2b, 0x8effffff, 0xf7ffffff, 0xffffffff, 0x96ffffff, 0xffe0e0e0,
++        0xff2a2a2a, 0xffd1d1d1, 0xffe2e2e2, 0xff343434, 0x8cffffff, 0xf5ffffff,
++    ],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        ".........#A#....................",
++        "........BACDE...................",
++        ".......BFGHDE.IJKL..............",
++        "......BFGHHDEBMGNOL.............",
++        "......FGHHHDEFGHHHK.............",
++        "......FGHHHDEFGHHHK.............",
++        "......BFGHHDEBPQNOL.............",
++        ".......BFGHDE.RSKL..............",
++        "........BACDE...................",
++        ".........#A#....................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_north_east.cur`.
++const PAN_NORTH_EAST: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xff303030, 0xffd5d5d5],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................#AAAAAA#........",
++        "................ABBBBBBA........",
++        "................#ABBBBBA........",
++        ".................#ABBBBA........",
++        "..................#ABCBA........",
++        "..............#AA#.#ABBA........",
++        ".............#DBBD#.#ABA........",
++        ".............ABBBBA..#A#........",
++        ".............ABBBBA.............",
++        ".............#DBBD#.............",
++        "..............#AA#..............",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_north_west.cur`.
++const PAN_NORTH_WEST: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xff303030, 0xffd5d5d5],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "........#AAAAAA#................",
++        "........ABBBBBBA................",
++        "........ABBBBBA#................",
++        "........ABBBBA#.................",
++        "........ABCBA#..................",
++        "........ABBA#.#AA#..............",
++        "........ABA#.#DBBD#.............",
++        "........#A#..ABBBBA.............",
++        ".............ABBBBA.............",
++        ".............#DBBD#.............",
++        "..............#AA#..............",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_south_east.cur`.
++const PAN_SOUTH_EAST: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xffd5d5d5, 0xff2b2b2b, 0xff303030],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "..............#AA#..............",
++        ".............#BCCB#.............",
++        ".............ACCCCA.............",
++        ".............ACCCCA..#A#........",
++        ".............#BCCB#.#ACA........",
++        "..............#AA#.#ACCA........",
++        "..................#ACDCA........",
++        ".................#ACCCCA........",
++        "................#ACCCCCA........",
++        "................ACCCCCCA........",
++        "................#AAAAAA#........",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
++/// `pan_south_west.cur`.
++const PAN_SOUTH_WEST: PanCursor = PanCursor {
++    palette: &[0x96ffffff, 0xffffffff, 0xffd5d5d5, 0xff2b2b2b, 0xff303030],
++    rows: [
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "..............#AA#..............",
++        ".............#BCCB#.............",
++        ".............ACCCCA.............",
++        "........#A#..ACCCCA.............",
++        "........ACA#.#BCCB#.............",
++        "........ACCA#.#AA#..............",
++        "........ACDCA#..................",
++        "........ACCCCA#.................",
++        "........ACCCCCA#................",
++        "........ACCCCCCA................",
++        "........#AAAAAA#................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++        "................................",
++    ],
++};
+diff --git c/crates/gpui_windows/src/window.rs w/crates/gpui_windows/src/window.rs
+index 5d8415a..ca3b28b 100644
+--- c/crates/gpui_windows/src/window.rs
++++ w/crates/gpui_windows/src/window.rs
+@@ -55,6 +55,8 @@ pub struct WindowsWindowState {
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    /// Whether the vsync thread invalidates this window (`frame_demand.rs`).
++    pub frame_demand: Arc<FrameDemand>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -171,6 +173,7 @@ impl WindowsWindowState {
+             min_size,
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frame_demand: Arc::new(FrameDemand::new()),
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -974,6 +977,16 @@ impl PlatformWindow for WindowsWindow {
+         self.state.callbacks.request_frame.set(Some(callback));
+     }
+ 
++    // GPUI asks here, without the frame waker, when a window only needs a present.
++    fn schedule_frame(&self) {
++        self.state.frame_demand.wake();
++    }
++
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let demand = self.state.frame_demand.clone();
++        Some(Rc::new(move || demand.wake()))
++    }
++
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+         self.state.callbacks.input.set(Some(callback));
+     }
+@@ -1036,6 +1049,7 @@ impl PlatformWindow for WindowsWindow {
+     }
+ 
+     fn draw(&self, scene: &Scene) {
++        self.state.frame_demand.drew();
+         self.state
+             .renderer
+             .borrow_mut()
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
 index 4cce3e0..77fb805 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
@@ -3947,1045 +5074,3 @@ index 4cce3e0..77fb805 100644
 +        );
 +    }
 +}
-diff --git a/crates/gpui_windows/src/dispatcher.rs b/crates/gpui_windows/src/dispatcher.rs
-index 55f18b5..9fe3928 100644
---- a/crates/gpui_windows/src/dispatcher.rs
-+++ b/crates/gpui_windows/src/dispatcher.rs
-@@ -93,6 +93,7 @@ impl WindowsDispatcher {
-         let location = runnable.metadata().location;
-         let spawned = runnable.metadata().spawned;
-         gpui::profiler::update_running_task(spawned, location);
-+        let _task_timer = gpui::TickTimer::new(13);
-         runnable.run();
-         gpui::profiler::save_task_timing();
-     }
-diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 4dd0c38..355cee5 100644
---- a/crates/gpui_windows/src/events.rs
-+++ b/crates/gpui_windows/src/events.rs
-@@ -1346,6 +1346,8 @@ impl WindowsWindowInner {
- 
-     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-         self.state.direct_manipulation.on_pointer_hit_test(wparam);
-+        // The gesture is read by the frames that follow.
-+        self.state.frame_demand.wake();
-         None
-     }
- 
-@@ -1358,16 +1360,21 @@ impl WindowsWindowInner {
-             }
-             // Validate the region so a nested message pump doesn't keep
-             // re-dispatching WM_PAINT for the still-invalid region in a busy
--            // loop until the in-progress draw unwinds. The vsync thread
--            // re-invalidates every window on each vsync (see
--            // `begin_vsync_thread`), so the deferred frame still gets drawn,
--            // at most one vsync late.
-+            // loop until the in-progress draw unwinds. The window asks the
-+            // vsync thread for another frame (see `begin_vsync_thread`), so the
-+            // deferred frame still gets drawn, at most one vsync late.
-+            self.state.frame_demand.wake();
-             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-             return Some(0);
-         };
-         let mut request_frame = self.state.callbacks.request_frame.take()?;
-+        self.state.frame_demand.begin_frame();
- 
-         self.state.direct_manipulation.update();
-+        // A touchpad gesture is followed by calling `update` every frame while it runs.
-+        if self.state.direct_manipulation.wants_frames() {
-+            self.state.frame_demand.wake();
-+        }
- 
-         let events = self.state.direct_manipulation.drain_events();
-         if !events.is_empty() {
-@@ -1397,6 +1404,7 @@ impl WindowsWindowInner {
-         });
- 
-         self.state.callbacks.request_frame.set(Some(request_frame));
-+        self.state.frame_demand.end_frame();
-         self.update_ime_enabled(handle);
-         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
- 
-diff --git a/crates/gpui_windows/src/frame_demand.rs b/crates/gpui_windows/src/frame_demand.rs
-new file mode 100644
-index 0000000..d2ce00c
---- /dev/null
-+++ b/crates/gpui_windows/src/frame_demand.rs
-@@ -0,0 +1,186 @@
-+//! Which windows the vsync thread invalidates.
-+//!
-+//! The vsync thread used to invalidate every window on every vsync, so an idle window still took a `WM_PAINT` and a
-+//! frame request at the display's rate, and a minimized one its message round trip. Now each window has a
-+//! [`FrameDemand`], the same model as the paused display link of macOS (`gpui_macos::display_link`): a window wants
-+//! frames from a wake (it became dirty, it asked for a next-frame callback, it needs a present) until a frame passes
-+//! that neither drew nor was woken again. While no shown window wants frames, the vsync thread sleeps on the
-+//! [`VsyncGate`] instead of waiting for vblanks.
-+
-+use std::{
-+    sync::{
-+        Condvar, Mutex,
-+        atomic::{AtomicBool, Ordering},
-+    },
-+    time::Duration,
-+};
-+
-+/// How long the vsync thread sleeps before it looks again by itself. It then invalidates every shown window once,
-+/// so a window that stayed dirty without a wake (a frame skipped while it was being resized, say) is drawn within
-+/// this time.
-+pub(crate) const IDLE_SWEEP: Duration = Duration::from_secs(1);
-+
-+/// Wakes the vsync thread when a window starts wanting frames.
-+pub(crate) struct VsyncGate {
-+    woken: Mutex<bool>,
-+    condvar: Condvar,
-+}
-+
-+impl VsyncGate {
-+    pub(crate) const fn new() -> Self {
-+        Self {
-+            woken: Mutex::new(false),
-+            condvar: Condvar::new(),
-+        }
-+    }
-+
-+    pub(crate) fn notify(&self) {
-+        if let Ok(mut woken) = self.woken.lock() {
-+            *woken = true;
-+        }
-+        self.condvar.notify_all();
-+    }
-+
-+    /// Sleeps until [`Self::notify`] or `timeout`. Whether it was notified.
-+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
-+        let Ok(woken) = self.woken.lock() else {
-+            return false;
-+        };
-+        let Ok((mut woken, _)) = self
-+            .condvar
-+            .wait_timeout_while(woken, timeout, |woken| !*woken)
-+        else {
-+            return false;
-+        };
-+        std::mem::replace(&mut *woken, false)
-+    }
-+}
-+
-+/// The one vsync thread's gate (a process has one Windows platform).
-+pub(crate) static VSYNC_GATE: VsyncGate = VsyncGate::new();
-+
-+/// Whether one window wants frames from the vsync thread.
-+pub(crate) struct FrameDemand {
-+    wanted: AtomicBool,
-+    woken: AtomicBool,
-+    drew: AtomicBool,
-+    gate: &'static VsyncGate,
-+}
-+
-+impl FrameDemand {
-+    /// A new window wants its first frames.
-+    pub(crate) fn new() -> Self {
-+        Self::with_gate(&VSYNC_GATE)
-+    }
-+
-+    pub(crate) fn with_gate(gate: &'static VsyncGate) -> Self {
-+        Self {
-+            wanted: AtomicBool::new(true),
-+            woken: AtomicBool::new(false),
-+            drew: AtomicBool::new(false),
-+            gate,
-+        }
-+    }
-+
-+    /// Something changed or asked for a frame: the window wants frames again.
-+    pub(crate) fn wake(&self) {
-+        self.woken.store(true, Ordering::Release);
-+        if !self.wanted.swap(true, Ordering::AcqRel) {
-+            self.gate.notify();
-+        }
-+    }
-+
-+    /// Whether the vsync thread invalidates the window at the next vsync.
-+    pub(crate) fn wanted(&self) -> bool {
-+        self.wanted.load(Ordering::Acquire)
-+    }
-+
-+    /// A frame request begins: wakes from here on are for the next frame.
-+    pub(crate) fn begin_frame(&self) {
-+        self.woken.store(false, Ordering::Release);
-+        self.drew.store(false, Ordering::Release);
-+    }
-+
-+    /// The frame drew a scene.
-+    pub(crate) fn drew(&self) {
-+        self.drew.store(true, Ordering::Release);
-+    }
-+
-+    /// The frame request ended. A frame that drew nothing and asked for nothing ends the demand; one that drew keeps
-+    /// it for one more frame (a drawn frame often leaves work for the next), as the macOS link does. Whether the
-+    /// window still wants frames.
-+    pub(crate) fn end_frame(&self) -> bool {
-+        let keep = self.drew.load(Ordering::Acquire) || self.woken.load(Ordering::Acquire);
-+        if keep {
-+            if !self.wanted.swap(true, Ordering::AcqRel) {
-+                self.gate.notify();
-+            }
-+        } else {
-+            self.wanted.store(false, Ordering::Release);
-+            // A wake that raced with the store above must not be lost.
-+            if self.woken.load(Ordering::Acquire) {
-+                self.wake();
-+            }
-+        }
-+        keep
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    fn demand() -> FrameDemand {
-+        static GATE: VsyncGate = VsyncGate::new();
-+        FrameDemand::with_gate(&GATE)
-+    }
-+
-+    #[test]
-+    fn an_idle_window_stops_wanting_frames_after_one_empty_frame() {
-+        let demand = demand();
-+        assert!(demand.wanted(), "a new window wants its first frames");
-+        demand.begin_frame();
-+        demand.drew();
-+        assert!(
-+            demand.end_frame(),
-+            "a drawn frame keeps the demand one more frame"
-+        );
-+        demand.begin_frame();
-+        assert!(!demand.end_frame(), "an empty frame ends it");
-+        assert!(!demand.wanted());
-+    }
-+
-+    #[test]
-+    fn a_wake_brings_the_frames_back_and_an_animation_keeps_them() {
-+        let demand = demand();
-+        demand.begin_frame();
-+        demand.end_frame();
-+        assert!(!demand.wanted());
-+        demand.wake();
-+        assert!(demand.wanted());
-+        for _ in 0..3 {
-+            demand.begin_frame();
-+            // The animation asks for its next frame during this one.
-+            demand.wake();
-+            assert!(demand.end_frame());
-+        }
-+        demand.begin_frame();
-+        demand.drew();
-+        assert!(demand.end_frame());
-+        demand.begin_frame();
-+        assert!(!demand.end_frame());
-+    }
-+
-+    #[test]
-+    fn the_gate_wakes_a_sleeping_thread_and_times_out_otherwise() {
-+        static GATE: VsyncGate = VsyncGate::new();
-+        assert!(!GATE.wait(Duration::from_millis(1)));
-+        let waiter = std::thread::spawn(|| GATE.wait(Duration::from_secs(10)));
-+        std::thread::sleep(Duration::from_millis(20));
-+        let demand = FrameDemand::with_gate(&GATE);
-+        demand.begin_frame();
-+        demand.end_frame();
-+        demand.wake();
-+        assert!(waiter.join().unwrap());
-+    }
-+}
-diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..9106f52 100644
---- a/crates/gpui_windows/src/gpui_windows.rs
-+++ b/crates/gpui_windows/src/gpui_windows.rs
-@@ -11,6 +11,7 @@ mod directx_renderer;
- mod dispatcher;
- mod display;
- mod events;
-+mod frame_demand;
- mod keyboard;
- mod platform;
- mod system_notifications;
-@@ -29,6 +30,7 @@ pub(crate) use directx_renderer::*;
- pub(crate) use dispatcher::*;
- pub(crate) use display::*;
- pub(crate) use events::*;
-+pub(crate) use frame_demand::*;
- pub(crate) use keyboard::*;
- pub(crate) use platform::*;
- pub(crate) use system_notifications::*;
-diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 4cf4b6b..9cc3ae3 100644
---- a/crates/gpui_windows/src/platform.rs
-+++ b/crates/gpui_windows/src/platform.rs
-@@ -42,9 +42,15 @@ use gpui::*;
- struct TrackedWindow {
-     handle: SafeHwnd,
-     frame_signal: Arc<PlatformFrameSignal>,
-+    frame_demand: Arc<FrameDemand>,
- }
- 
- impl TrackedWindow {
-+    /// Shown and not minimized: a window that can draw.
-+    fn is_shown(&self) -> bool {
-+        unsafe { IsWindowVisible(self.as_raw()).as_bool() && !IsIconic(self.as_raw()).as_bool() }
-+    }
-+
-     fn as_raw(&self) -> HWND {
-         self.handle.as_raw()
-     }
-@@ -443,6 +449,27 @@ impl WindowsPlatform {
-             .spawn(move || {
-                 let vsync_provider = VSyncProvider::new();
-                 loop {
-+                    // While no shown window wants frames, sleep instead of waiting for vblanks. Every
-+                    // `IDLE_SWEEP` without a wake, every shown window is invalidated once all the same.
-+                    let sweep = loop {
-+                        if stop.load(Ordering::Acquire) {
-+                            break false;
-+                        }
-+                        let Some(windows) = all_windows.upgrade() else {
-+                            break false;
-+                        };
-+                        let wanted = windows
-+                            .read()
-+                            .iter()
-+                            .any(|window| window.frame_demand.wanted() && window.is_shown());
-+                        drop(windows);
-+                        if wanted {
-+                            break false;
-+                        }
-+                        if !VSYNC_GATE.wait(IDLE_SWEEP) {
-+                            break true;
-+                        }
-+                    };
-                     let signal_source = vsync_provider.wait_for_vsync();
-                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-                     if stop.load(Ordering::Acquire) {
-@@ -464,17 +491,20 @@ impl WindowsPlatform {
-                         break;
-                     };
-                     for hwnd in all_windows.read().iter() {
-+                        // A hidden or minimized window is not invalidated: it is drawn by the paint that
-+                        // shows it again. A shown one is invalidated only while it wants frames.
-+                        if !hwnd.is_shown() {
-+                            // Hidden windows may not consume WM_PAINT until shown again.
-+                            hwnd.frame_signal.take();
-+                            continue;
-+                        }
-+                        if !sweep && !hwnd.frame_demand.wanted() {
-+                            continue;
-+                        }
-+                        if let Some(signal_at) = signal_at {
-+                            hwnd.frame_signal.record(signal_at, signal_source);
-+                        }
-                         unsafe {
--                            if let Some(signal_at) = signal_at {
--                                if IsWindowVisible(hwnd.as_raw()).as_bool()
--                                    && !IsIconic(hwnd.as_raw()).as_bool()
--                                {
--                                    hwnd.frame_signal.record(signal_at, signal_source);
--                                } else {
--                                    // Hidden windows may not consume WM_PAINT until shown again.
--                                    hwnd.frame_signal.take();
--                                }
--                            }
-                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                 .ok()
-                                 .log_err();
-@@ -752,6 +782,7 @@ impl Platform for WindowsPlatform {
-         self.raw_window_handles.write().push(TrackedWindow {
-             handle: handle.into(),
-             frame_signal: window.state.frame_signal.clone(),
-+            frame_demand: window.state.frame_demand.clone(),
-         });
- 
-         Ok(Box::new(window))
-diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index 2f9a00c..8da2613 100644
---- a/crates/gpui_windows/src/shaders.hlsl
-+++ b/crates/gpui_windows/src/shaders.hlsl
-@@ -1266,3 +1266,96 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
-     color.a *= sprite.opacity * saturate(0.5 - distance);
-     return color;
- }
-+
-+/*
-+**
-+**              Backdrop blur
-+**
-+*/
-+
-+struct BackdropBlurInstance {
-+    Bounds draw_bounds;
-+    Bounds element_bounds;
-+    Corners corner_radii;
-+    Bounds content_mask;
-+    float2 uv_min;
-+    float2 uv_max;
-+    float sigma;
-+    float opacity;
-+    float fade_top;
-+    uint direction;
-+};
-+
-+struct BackdropBlurVertexOutput {
-+    nointerpolation uint instance_id: TEXCOORD0;
-+    float4 position: SV_Position;
-+    float4 clip_distance: SV_ClipDistance;
-+};
-+
-+struct BackdropBlurFragmentInput {
-+    nointerpolation uint instance_id: TEXCOORD0;
-+    float4 position: SV_Position;
-+};
-+
-+StructuredBuffer<BackdropBlurInstance> backdrop_blurs: register(t1);
-+Texture2D<float4> t_backdrop_orig: register(t2);
-+
-+BackdropBlurVertexOutput backdrop_blur_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
-+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-+    uint idx = batch_start_index + instance_id;
-+    BackdropBlurInstance blur = backdrop_blurs[idx];
-+
-+    BackdropBlurVertexOutput output;
-+    output.position = to_device_position(unit_vertex, blur.draw_bounds);
-+    output.instance_id = idx;
-+    output.clip_distance = distance_from_clip_rect(unit_vertex, blur.draw_bounds, blur.content_mask);
-+    return output;
-+}
-+
-+float4 backdrop_blur_fragment(BackdropBlurFragmentInput input): SV_Target {
-+    BackdropBlurInstance blur = backdrop_blurs[input.instance_id];
-+    float2 inv_viewport = 1.0 / global_viewport_size;
-+    float2 axis = (blur.direction == 0u) ? float2(1.0, 0.0) : float2(0.0, 1.0);
-+
-+    float sigma = max(blur.sigma, 0.001);
-+    float inv_two_sigma_sq = 0.5 / (sigma * sigma);
-+    int radius = min(int(ceil(sigma * 3.0)), 192);
-+
-+    float2 center_px = clamp(input.position.xy, blur.uv_min, blur.uv_max);
-+    float4 acc = t_sprite.SampleLevel(s_sprite, center_px * inv_viewport, 0.0);
-+    float weight_sum = 1.0;
-+
-+    [loop]
-+    for (int k = 1; k <= radius; k += 2) {
-+        float k0 = float(k);
-+        float w0 = exp(-(k0 * k0) * inv_two_sigma_sq);
-+        float k1 = float(k + 1);
-+        float w1 = (k + 1 <= radius) ? exp(-(k1 * k1) * inv_two_sigma_sq) : 0.0;
-+        float w = w0 + w1;
-+        float offset = k0 + (w1 / max(w, 1e-6));
-+
-+        float2 pos_px = clamp(input.position.xy + axis * offset, blur.uv_min, blur.uv_max);
-+        float2 neg_px = clamp(input.position.xy - axis * offset, blur.uv_min, blur.uv_max);
-+
-+        acc += (
-+            t_sprite.SampleLevel(s_sprite, pos_px * inv_viewport, 0.0) +
-+            t_sprite.SampleLevel(s_sprite, neg_px * inv_viewport, 0.0)
-+        ) * w;
-+        weight_sum += 2.0 * w;
-+    }
-+
-+    float4 color = acc / weight_sum;
-+    if (blur.direction == 0u) {
-+        return color;
-+    }
-+
-+    float distance = quad_sdf(input.position.xy, blur.element_bounds, blur.corner_radii);
-+    float alpha = blur.opacity * saturate(0.5 - distance);
-+    if (blur.fade_top > 0.0) {
-+        float t = saturate((input.position.y - blur.element_bounds.origin.y) / blur.fade_top);
-+        float inv_t = 1.0 - t;
-+        alpha *= 1.0 - pow(inv_t, 2.2);
-+    }
-+    float4 unblurred = t_backdrop_orig.Load(int3(int2(input.position.xy), 0));
-+    return lerp(unblurred, color, alpha);
-+}
-diff --git a/crates/gpui_windows/src/util.rs b/crates/gpui_windows/src/util.rs
-index b3badd8..f3f9621 100644
---- a/crates/gpui_windows/src/util.rs
-+++ b/crates/gpui_windows/src/util.rs
-@@ -90,7 +90,93 @@ pub(crate) fn windows_credentials_target_name(url: &str) -> String {
-     format!("zed:url={}", url)
- }
- 
-+/// One of Chromium's panning cursors, which Blink shows during middle-button autoscroll and which Chromium loads on
-+/// Windows from its own resources (`ui/resources/cursors/pan_*.cur`), copied here pixel for pixel: 32 x 32, hot spot
-+/// at 16,16, rows top first, `.` transparent and any other symbol the `palette` entry (ARGB, straight alpha) at that
-+/// symbol's place in `PAN_SYMBOLS`.
-+struct PanCursor {
-+    palette: &'static [u32],
-+    rows: [&'static str; 32],
-+}
-+
-+const PAN_SYMBOLS: &str = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-+
-+/// The cursor as `CreateIconFromResourceEx` reads a cursor resource: the hot spot, then a 32-bit DIB whose height
-+/// counts the colour image and the AND mask, both bottom row first.
-+fn pan_cursor_resource(cursor: &PanCursor) -> Vec<u8> {
-+    const SIZE: u32 = 32;
-+    let mut bytes = Vec::with_capacity(4 + 40 + 4 * 32 * 32 + 4 * 32);
-+    bytes.extend_from_slice(&16u16.to_le_bytes());
-+    bytes.extend_from_slice(&16u16.to_le_bytes());
-+    for field in [40, SIZE, SIZE * 2] {
-+        bytes.extend_from_slice(&field.to_le_bytes());
-+    }
-+    bytes.extend_from_slice(&1u16.to_le_bytes());
-+    bytes.extend_from_slice(&32u16.to_le_bytes());
-+    for field in [0u32, 4 * SIZE * SIZE + 4 * SIZE, 0, 0, 0, 0] {
-+        bytes.extend_from_slice(&field.to_le_bytes());
-+    }
-+    for row in cursor.rows.iter().rev() {
-+        for symbol in row.chars() {
-+            let argb = PAN_SYMBOLS
-+                .find(symbol)
-+                .and_then(|index| cursor.palette.get(index))
-+                .copied()
-+                .unwrap_or(0);
-+            let [a, r, g, b] = argb.to_be_bytes();
-+            bytes.extend_from_slice(&[b, g, r, a]);
-+        }
-+    }
-+    for row in cursor.rows.iter().rev() {
-+        let mut mask = 0u32;
-+        for (column, symbol) in row.chars().enumerate() {
-+            if symbol == '.' {
-+                mask |= 1 << (31 - column);
-+            }
-+        }
-+        bytes.extend_from_slice(&mask.to_be_bytes());
-+    }
-+    bytes
-+}
-+
-+fn load_pan_cursor(lock: &OnceLock<SafeCursor>, cursor: &PanCursor) -> Option<HCURSOR> {
-+    Some(
-+        *(*lock.get_or_init(|| {
-+            // Version 0x00030000 is the one every resource since Windows 3 uses; 0 x 0 with LR_DEFAULTSIZE takes the
-+            // system cursor size, as Chromium's `LoadCursor` of the same resource does.
-+            let resource = pan_cursor_resource(cursor);
-+            HCURSOR(
-+                unsafe {
-+                    CreateIconFromResourceEx(&resource, false, 0x0003_0000, 0, 0, LR_DEFAULTSIZE)
-+                }
-+                .log_err()
-+                .unwrap_or_default()
-+                .0,
-+            )
-+            .into()
-+        })),
-+    )
-+}
-+
- pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
-+    static PAN: [OnceLock<SafeCursor>; 11] = [const { OnceLock::new() }; 11];
-+    let pan = match style {
-+        CursorStyle::PanMiddle => Some((0, &PAN_MIDDLE)),
-+        CursorStyle::PanMiddleVertical => Some((1, &PAN_MIDDLE_VERTICAL)),
-+        CursorStyle::PanMiddleHorizontal => Some((2, &PAN_MIDDLE_HORIZONTAL)),
-+        CursorStyle::PanNorth => Some((3, &PAN_NORTH)),
-+        CursorStyle::PanSouth => Some((4, &PAN_SOUTH)),
-+        CursorStyle::PanEast => Some((5, &PAN_EAST)),
-+        CursorStyle::PanWest => Some((6, &PAN_WEST)),
-+        CursorStyle::PanNorthEast => Some((7, &PAN_NORTH_EAST)),
-+        CursorStyle::PanNorthWest => Some((8, &PAN_NORTH_WEST)),
-+        CursorStyle::PanSouthEast => Some((9, &PAN_SOUTH_EAST)),
-+        CursorStyle::PanSouthWest => Some((10, &PAN_SOUTH_WEST)),
-+        _ => None,
-+    };
-+    if let Some((index, cursor)) = pan {
-+        return load_pan_cursor(&PAN[index], cursor);
-+    }
-     static ARROW: OnceLock<SafeCursor> = OnceLock::new();
-     static IBEAM: OnceLock<SafeCursor> = OnceLock::new();
-     static CROSS: OnceLock<SafeCursor> = OnceLock::new();
-@@ -189,3 +275,438 @@ where
-     }
-     result
- }
-+
-+/// `pan_middle.cur`.
-+const PAN_MIDDLE: PanCursor = PanCursor {
-+    palette: &[
-+        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
-+        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
-+        0xffededed, 0xff000000, 0xff464646,
-+    ],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "...........#ABCDDCBA#...........",
-+        "..........EDFGHIIHGFDE..........",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        ".......JCLIIIIIMMIIIIILCJ.......",
-+        ".......KLIIIIIMMMMIIIIILK.......",
-+        "......EFIIIIIMMMMMMIIIIIFE......",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....BGIIIMIINIIIIIIIMIIIGB.....",
-+        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
-+        ".....DIIMMMIIIOOOOIIIMMMIID.....",
-+        ".....DIIMMMIIIOOOOIIIMMMIID.....",
-+        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
-+        ".....BGIIIMIIIIIIIIIIMIIIGB.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        "......EFIIIIIMMMMMMIIIIIFE......",
-+        ".......PLIIIIIMMMMIIIIILK.......",
-+        ".......JCLIIIIIMMIIIIILCJ.......",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        "..........EDFGHIIHGFDE..........",
-+        "...........#ABCDDCBA#...........",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_middle_vertical.cur`.
-+const PAN_MIDDLE_VERTICAL: PanCursor = PanCursor {
-+    palette: &[
-+        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
-+        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
-+        0xffededed, 0xff000000, 0xff464646,
-+    ],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "...........#ABCDDCBA#...........",
-+        "..........EDFGHIIHGFDE..........",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        ".......JCLIIIIIMMIIIIILCJ.......",
-+        ".......KLIIIIIMMMMIIIIILK.......",
-+        "......EFIIIIIMMMMMMIIIIIFE......",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....BGIIIIIINIIIIIIIIIIIGB.....",
-+        ".....CHIIIIIIIIOOIIIIIIIIHC.....",
-+        ".....DIIIIIIIIOOOOIIIIIIIID.....",
-+        ".....DIIIIIIIIOOOOIIIIIIIID.....",
-+        ".....CHIIIIIIIIOOIIIIIIIIHC.....",
-+        ".....BGIIIIIIIIIIIIIIIIIIGB.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        "......EFIIIIIMMMMMMIIIIIFE......",
-+        ".......PLIIIIIMMMMIIIIILK.......",
-+        ".......JCLIIIIIMMIIIIILCJ.......",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        "..........EDFGHIIHGFDE..........",
-+        "...........#ABCDDCBA#...........",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_middle_horizontal.cur`.
-+const PAN_MIDDLE_HORIZONTAL: PanCursor = PanCursor {
-+    palette: &[
-+        0x02808080, 0x6d6e6e6e, 0xd54b4b4b, 0xfa212121, 0xff050505, 0x93656565, 0xff848484,
-+        0xffdcdcdc, 0xfffbfbfb, 0xffffffff, 0x10808080, 0xec383838, 0xffc2c2c2, 0xff000003,
-+        0xffededed, 0xff000000, 0xff464646,
-+    ],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "...........#ABCDDCBA#...........",
-+        "..........EDFGHIIHGFDE..........",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        ".......JCLIIIIIIIIIIIILCJ.......",
-+        ".......KLIIIIIIIIIIIIIILK.......",
-+        "......EFIIIIIIIIIIIIIIIIFE......",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....BGIIIMIINIIIIIIIMIIIGB.....",
-+        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
-+        ".....DIIMMMIIIOOOOIIIMMMIID.....",
-+        ".....DIIMMMIIIOOOOIIIMMMIID.....",
-+        ".....CHIIMMIIIIOOIIIIMMIIHC.....",
-+        ".....BGIIIMIIIIIIIIIIMIIIGB.....",
-+        ".....AFIIIIIIIIIIIIIIIIIIFA.....",
-+        ".....#DHIIIIIIIIIIIIIIIIHD#.....",
-+        "......EFIIIIIIIIIIIIIIIIFE......",
-+        ".......PLIIIIIIIIIIIIIILK.......",
-+        ".......JCLIIIIIIIIIIIILCJ.......",
-+        "........JKFHIIIIIIIIHFKJ........",
-+        "..........EDFGHIIHGFDE..........",
-+        "...........#ABCDDCBA#...........",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_north.cur`.
-+const PAN_NORTH: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xffdadada],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "..............#AA#..............",
-+        ".............#ABBA#.............",
-+        "............#ABBBBA#............",
-+        "...........#ABBBBBBA#...........",
-+        "...........ABBBBBBBBA...........",
-+        "...........#AAAAAAAA#...........",
-+        "................................",
-+        "..............#AA#..............",
-+        ".............#CBBC#.............",
-+        ".............ABBBBA.............",
-+        ".............ABBBBA.............",
-+        ".............#CBBC#.............",
-+        "..............#AA#..............",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_south.cur`.
-+const PAN_SOUTH: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xffdadada, 0xff2b2b2b],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "..............#AA#..............",
-+        ".............#BCCB#.............",
-+        ".............ACCCCA.............",
-+        ".............ACCCCA.............",
-+        ".............#BCCB#.............",
-+        "..............#AA#..............",
-+        "................................",
-+        "...........#AAAAAAAA#...........",
-+        "...........ACCCCCCCCA...........",
-+        "...........#ACCCCCCA#...........",
-+        "............#ACCCCA#............",
-+        ".............#ACCA#.............",
-+        "..............#AA#..............",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_east.cur`.
-+const PAN_EAST: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xffdadada],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "....................#A#.........",
-+        "....................ABA#........",
-+        "..............#AA#..ABBA#.......",
-+        ".............#CBBC#.ABBBA#......",
-+        ".............ABBBBA.ABBBBA......",
-+        ".............ABBBBA.ABBBBA......",
-+        ".............#CBBC#.ABBBA#......",
-+        "..............#AA#..ABBA#.......",
-+        "....................ABA#........",
-+        "....................#A#.........",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_west.cur`.
-+const PAN_WEST: PanCursor = PanCursor {
-+    palette: &[
-+        0x94ffffff, 0xfdffffff, 0x89ffffff, 0xff2d2d2d, 0xfff4f4f4, 0x0dffffff, 0xf2ffffff,
-+        0xff363636, 0xff2b2b2b, 0x8effffff, 0xf7ffffff, 0xffffffff, 0x96ffffff, 0xffe0e0e0,
-+        0xff2a2a2a, 0xffd1d1d1, 0xffe2e2e2, 0xff343434, 0x8cffffff, 0xf5ffffff,
-+    ],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        ".........#A#....................",
-+        "........BACDE...................",
-+        ".......BFGHDE.IJKL..............",
-+        "......BFGHHDEBMGNOL.............",
-+        "......FGHHHDEFGHHHK.............",
-+        "......FGHHHDEFGHHHK.............",
-+        "......BFGHHDEBPQNOL.............",
-+        ".......BFGHDE.RSKL..............",
-+        "........BACDE...................",
-+        ".........#A#....................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_north_east.cur`.
-+const PAN_NORTH_EAST: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xff303030, 0xffd5d5d5],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................#AAAAAA#........",
-+        "................ABBBBBBA........",
-+        "................#ABBBBBA........",
-+        ".................#ABBBBA........",
-+        "..................#ABCBA........",
-+        "..............#AA#.#ABBA........",
-+        ".............#DBBD#.#ABA........",
-+        ".............ABBBBA..#A#........",
-+        ".............ABBBBA.............",
-+        ".............#DBBD#.............",
-+        "..............#AA#..............",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_north_west.cur`.
-+const PAN_NORTH_WEST: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xff2b2b2b, 0xff303030, 0xffd5d5d5],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "........#AAAAAA#................",
-+        "........ABBBBBBA................",
-+        "........ABBBBBA#................",
-+        "........ABBBBA#.................",
-+        "........ABCBA#..................",
-+        "........ABBA#.#AA#..............",
-+        "........ABA#.#DBBD#.............",
-+        "........#A#..ABBBBA.............",
-+        ".............ABBBBA.............",
-+        ".............#DBBD#.............",
-+        "..............#AA#..............",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_south_east.cur`.
-+const PAN_SOUTH_EAST: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xffd5d5d5, 0xff2b2b2b, 0xff303030],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "..............#AA#..............",
-+        ".............#BCCB#.............",
-+        ".............ACCCCA.............",
-+        ".............ACCCCA..#A#........",
-+        ".............#BCCB#.#ACA........",
-+        "..............#AA#.#ACCA........",
-+        "..................#ACDCA........",
-+        ".................#ACCCCA........",
-+        "................#ACCCCCA........",
-+        "................ACCCCCCA........",
-+        "................#AAAAAA#........",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-+/// `pan_south_west.cur`.
-+const PAN_SOUTH_WEST: PanCursor = PanCursor {
-+    palette: &[0x96ffffff, 0xffffffff, 0xffd5d5d5, 0xff2b2b2b, 0xff303030],
-+    rows: [
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "..............#AA#..............",
-+        ".............#BCCB#.............",
-+        ".............ACCCCA.............",
-+        "........#A#..ACCCCA.............",
-+        "........ACA#.#BCCB#.............",
-+        "........ACCA#.#AA#..............",
-+        "........ACDCA#..................",
-+        "........ACCCCA#.................",
-+        "........ACCCCCA#................",
-+        "........ACCCCCCA................",
-+        "........#AAAAAA#................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+        "................................",
-+    ],
-+};
-diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 5d8415a..ca3b28b 100644
---- a/crates/gpui_windows/src/window.rs
-+++ b/crates/gpui_windows/src/window.rs
-@@ -55,6 +55,8 @@ pub struct WindowsWindowState {
- 
-     pub callbacks: Callbacks,
-     pub frame_signal: Arc<PlatformFrameSignal>,
-+    /// Whether the vsync thread invalidates this window (`frame_demand.rs`).
-+    pub frame_demand: Arc<FrameDemand>,
-     pub input_handler: Cell<Option<PlatformInputHandler>>,
-     pub ime_enabled: Cell<bool>,
-     pub pending_surrogate: Cell<Option<u16>>,
-@@ -171,6 +173,7 @@ impl WindowsWindowState {
-             min_size,
-             callbacks,
-             frame_signal: Arc::new(PlatformFrameSignal::new()),
-+            frame_demand: Arc::new(FrameDemand::new()),
-             input_handler: Cell::new(input_handler),
-             ime_enabled: Cell::new(true),
-             pending_surrogate: Cell::new(pending_surrogate),
-@@ -974,6 +977,16 @@ impl PlatformWindow for WindowsWindow {
-         self.state.callbacks.request_frame.set(Some(callback));
-     }
- 
-+    // GPUI asks here, without the frame waker, when a window only needs a present.
-+    fn schedule_frame(&self) {
-+        self.state.frame_demand.wake();
-+    }
-+
-+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-+        let demand = self.state.frame_demand.clone();
-+        Some(Rc::new(move || demand.wake()))
-+    }
-+
-     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-         self.state.callbacks.input.set(Some(callback));
-     }
-@@ -1036,6 +1049,7 @@ impl PlatformWindow for WindowsWindow {
-     }
- 
-     fn draw(&self, scene: &Scene) {
-+        self.state.frame_demand.drew();
-         self.state
-             .renderer
-             .borrow_mut()

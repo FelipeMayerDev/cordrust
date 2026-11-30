@@ -120,6 +120,21 @@ impl Setting {
     }
 }
 
+/// FockyTV's `liveStyle` options, from `dc_fockytv::LIVE_STYLES`: the label shown and the id stored.
+const fn style_options(
+    styles: &[(&'static str, &'static str)],
+) -> [(&'static str, Lit); dc_fockytv::LIVE_STYLES.len()] {
+    let mut out = [("", Lit::Str("")); dc_fockytv::LIVE_STYLES.len()];
+    let mut index = 0;
+    while index < styles.len() {
+        out[index] = (styles[index].1, Lit::Str(styles[index].0));
+        index += 1;
+    }
+    out
+}
+
+const LIVE_STYLES: &[(&str, Lit)] = &style_options(dc_fockytv::LIVE_STYLES);
+
 /// Whole numbers are kept as integers, as the original settings store them.
 fn number_value(number: f64) -> Value {
     if number.fract() == 0. && number.abs() < 1e15 {
@@ -1396,6 +1411,54 @@ pub(crate) const DEFS: &[Def] = &[
             description: "Adds descriptions to youtube video embeds",
             kind: Kind::Switch { default: false },
         }],
+    },
+    Def {
+        id: "FockyTV",
+        name: "FockyTV",
+        description: "Your Go Live goes to the FockyTV server instead of Discord (as the Vencord plugin does), its bot posts in the voice channel, and the FockyTV lives of the call show and play here",
+        origin: Origin::Vencord,
+        source: "userplugins/fockytv/index.tsx",
+        // On out of the box, on the insider server with P2P, as its owner asked (29/11).
+        default_on: true,
+        settings: &[
+            Setting {
+                key: "updateBranch",
+                label: "Server",
+                description: "The FockyTV server your live goes to: main is fockytv.felipemayer.com.br, insider is fockytv-insider.felipemayer.com.br.",
+                kind: Kind::Select {
+                    options: &[
+                        ("main · estável", Lit::Str("main")),
+                        ("insider · experimental", Lit::Str("insider")),
+                    ],
+                    // This build goes with the insider server, as its owner asked.
+                    default: 1,
+                },
+            },
+            Setting {
+                key: "liveStyle",
+                label: "Live style",
+                description: "The look of your live's badge and avatar ring, as other plugins' users see it.",
+                kind: Kind::Select {
+                    options: LIVE_STYLES,
+                    default: dc_fockytv::DEFAULT_LIVE_STYLE_INDEX,
+                },
+            },
+            Setting {
+                key: "liveTitle",
+                label: "Live title",
+                description: "The title in the voice channel's announcement (empty: \"Live de <your name>\"). What is shared shows under it.",
+                kind: Kind::Text {
+                    default: "",
+                    max_len: 100,
+                },
+            },
+            Setting {
+                key: "p2p",
+                label: "P2P",
+                description: "Até 3 espectadores recebem sua live direto de você, sem passar pelo servidor. Os outros, o site e quem não conectar direto continuam pelo servidor.",
+                kind: Kind::Switch { default: true },
+            },
+        ],
     },
     Def {
         id: "FriendInvites",

@@ -36,6 +36,8 @@ pub const MANAGE_GUILD_EXPRESSIONS: u64 = 1 << 30;
 pub const MANAGE_THREADS: u64 = 1 << 34;
 pub const MODERATE_MEMBERS: u64 = 1 << 40;
 pub const CREATE_GUILD_EXPRESSIONS: u64 = 1 << 43;
+/// `USE_SOUNDBOARD` (module 818348, bit 42).
+pub const USE_SOUNDBOARD: u64 = 1 << 42;
 pub const USE_EXTERNAL_SOUNDS: u64 = 1 << 45;
 pub const BYPASS_SLOWMODE: u64 = 1 << 52;
 /// `SET_VOICE_CHANNEL_STATUS` (modules 818348 and 375389, bit 48).
@@ -46,6 +48,8 @@ pub const REQUEST_TO_SPEAK: u64 = 1 << 32;
 /// Every bit: what the owner and administrators hold (`R`).
 /// `xBc.CONNECT`, `xBc.MOVE_MEMBERS` (module 375389).
 pub const CONNECT: u64 = 1 << 20;
+/// `SPEAK` (module 818348, bit 21).
+pub const SPEAK: u64 = 1 << 21;
 /// `STREAM` (module 818348, bit 9).
 pub const STREAM: u64 = 1 << 9;
 pub const MOVE_MEMBERS: u64 = 1 << 24;

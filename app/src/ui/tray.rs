@@ -38,6 +38,13 @@ impl Root {
             return;
         }
         match action {
+            // The panel's Activate and the menu's Open: the window never closed, it is brought
+            // forward.
+            Action::Open => {
+                #[cfg(target_os = "linux")]
+                crate::tray::show_window();
+                cx.activate(true);
+            }
             Action::Mute => self.toggle_self_mute(cx),
             Action::Deafen => self.toggle_self_deaf(cx),
             Action::VoiceSettings => self.open_settings_section("Voice & Video", cx),

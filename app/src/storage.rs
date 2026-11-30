@@ -34,9 +34,24 @@ pub fn settings_writes_blocked() -> bool {
     cfg!(feature = "capture") && std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some()
 }
 
-/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
+/// The data folder this run keeps its files in: `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`) on
+/// Windows, `$XDG_DATA_HOME/gravecord` (`~/.local/share`) elsewhere.
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join(folder(is_capture_run())))
+    base().map(|dir| dir.join(folder(is_capture_run())))
+}
+
+/// The folder a run's files live under, above the run's own folder.
+fn base() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+    }
 }
 
 /// Where the start cache and the picture cache live: the data folder, or in a capture build the folder
@@ -51,7 +66,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 fn path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|dir| file_in(Path::new(&dir), is_capture_run()))
+    data_dir().map(|dir| dir.join("storage.json"))
 }
 
 fn cell() -> &'static Mutex<Map<String, Value>> {

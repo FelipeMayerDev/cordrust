@@ -2,8 +2,9 @@
 //!
 //! Adapted from Serein (MIT OR Apache-2.0): `apps/desktop/src/credentials.rs` and `crates/platform/src/login_keyring.rs`.
 //! Kept from there: one worker thread orders every read, write and delete, each waits at most five seconds, a late
-//! answer is dropped, and a token read back is validated before it is used. Left out: the plaintext fallback and the
-//! Linux secret-service paths (gravecord is Windows only, `DECISIONS.md`).
+//! answer is dropped, and a token read back is validated before it is used. Left out: the plaintext fallback. The
+//! Linux store is the freedesktop Secret Service (gnome-keyring, KWallet) through the `keyring` crate, one entry per
+//! name under the app's service — the path the DECISIONS.md note left out when gravecord was Windows only.
 
 use dc_proto::secrets::Token;
 use std::sync::mpsc;
@@ -220,16 +221,44 @@ mod native {
 
 #[cfg(not(windows))]
 mod native {
-    use super::CredentialError;
+    use super::{CredentialError, SERVICE};
 
-    pub fn read(_: &str) -> Result<Option<Vec<u8>>, CredentialError> {
-        Err(CredentialError::NoStore)
+    /// The session's Secret Service entry for `name` (gnome-keyring, KWallet). A session without a
+    /// secret service daemon has no store.
+    fn entry(name: &str) -> Result<keyring::Entry, CredentialError> {
+        keyring::Entry::new(SERVICE, name).map_err(|error| {
+            tracing::debug!("credential store unavailable: {error}");
+            CredentialError::NoStore
+        })
     }
-    pub fn write(_: &str, _: &[u8]) -> Result<(), CredentialError> {
-        Err(CredentialError::NoStore)
+
+    pub fn read(name: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        match entry(name)?.get_password() {
+            Ok(password) => Ok(Some(password.into_bytes())),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => {
+                tracing::debug!("credential store read failed: {error}");
+                Err(CredentialError::Unavailable)
+            }
+        }
     }
-    pub fn delete(_: &str) -> Result<(), CredentialError> {
-        Err(CredentialError::NoStore)
+
+    pub fn write(name: &str, value: &[u8]) -> Result<(), CredentialError> {
+        let password = std::str::from_utf8(value).map_err(|_| CredentialError::Invalid)?;
+        entry(name)?.set_password(password).map_err(|error| {
+            tracing::debug!("credential store write failed: {error}");
+            CredentialError::Unavailable
+        })
+    }
+
+    pub fn delete(name: &str) -> Result<(), CredentialError> {
+        match entry(name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => {
+                tracing::debug!("credential store delete failed: {error}");
+                Err(CredentialError::Unavailable)
+            }
+        }
     }
 }
 

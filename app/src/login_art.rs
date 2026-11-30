@@ -28,7 +28,7 @@ pub struct ArtBytes {
 
 fn cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::data_dir()
-        .context("LOCALAPPDATA is not set")?
+        .context("the data folder is unknown")?
         .join("login-art");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

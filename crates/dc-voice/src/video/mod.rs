@@ -4,6 +4,7 @@
 //! The audio path never waits for any of this: decoded pictures are handed over on decoder threads, every queue is
 //! bounded, and a full queue drops the picture and asks the sender for a keyframe.
 pub(crate) mod depacketize;
+mod external;
 #[cfg(test)]
 mod loopback;
 #[cfg(test)]
@@ -14,6 +15,8 @@ pub(crate) mod reorder;
 pub(crate) mod send;
 pub(crate) mod sender;
 pub(crate) mod sps;
+
+pub use external::ExternalStream;
 
 #[cfg(test)]
 use crate::Frame;
@@ -340,31 +343,6 @@ impl VideoHub {
     pub(crate) fn stream_stats(&self) -> &crate::rtc_stats::StreamStatsMap {
         &self.stream_stats
     }
-}
-
-/// Returns true if an Annex-B H.264 access unit contains an IDR slice NAL unit (type 5).
-pub(crate) fn h264_has_idr(frame: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < frame.len() {
-        let nal_offset = if i + 4 < frame.len() && frame[i..i + 4] == [0, 0, 0, 1] {
-            Some(i + 4)
-        } else if frame[i..i + 3] == [0, 0, 1] {
-            Some(i + 3)
-        } else {
-            None
-        };
-        if let Some(pos) = nal_offset {
-            if let Some(&hdr) = frame.get(pos)
-                && (hdr & 0x1f) == 5
-            {
-                return true;
-            }
-            i = pos;
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 /// Watched stream audio between the stream connection's clock and the call's. Both tick every 20 ms but neither

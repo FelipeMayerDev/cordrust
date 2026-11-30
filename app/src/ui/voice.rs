@@ -1075,7 +1075,7 @@ impl Root {
             self.stores
                 .voice_members(call.guild, call.channel)
                 .into_iter()
-                .filter(|state| state.self_stream)
+                .filter(|state| self.goes_live(state))
                 .map(|state| state.user_id)
                 .collect(),
         )
@@ -1930,20 +1930,46 @@ impl Root {
                                     "--channels-default"
                                 }),
                             })
-                            .child(match role_look.and_then(|look| look.gradient) {
-                                Some(colors) => super::role_gradient::name(
-                                    user.display_name().to_owned(),
-                                    colors,
-                                )
-                                .into_any_element(),
-                                None => super::name_styles::name(
-                                    format!("voice-member-name-{}", user.id),
-                                    user.display_name().to_owned(),
-                                    self.name_styles(&user, Some(guild)).as_ref(),
-                                    super::name_styles::Display::Font,
-                                )
-                                .into_any_element(),
-                            })
+                            // Not in the pinned client: FockyTV's `[FTV]` right after the name, purple for insider.
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w(px(0.))
+                                    .child(div().min_w(px(0.)).truncate().child(
+                                        match role_look.and_then(|look| look.gradient) {
+                                            Some(colors) => super::role_gradient::name(
+                                                user.display_name().to_owned(),
+                                                colors,
+                                            )
+                                            .into_any_element(),
+                                            None => super::name_styles::name(
+                                                format!("voice-member-name-{}", user.id),
+                                                user.display_name().to_owned(),
+                                                self.name_styles(&user, Some(guild)).as_ref(),
+                                                super::name_styles::Display::Font,
+                                            )
+                                            .into_any_element(),
+                                        },
+                                    ))
+                                    .children(
+                                        crate::plugins::fockytv::presence_of(&user.username).map(
+                                            |insider| {
+                                                div()
+                                                    .flex_none()
+                                                    .ml(px(4.))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight(700.))
+                                                    .text_color(if insider {
+                                                        gpui::rgb(0xa855f7)
+                                                    } else {
+                                                        color("--text-brand")
+                                                    })
+                                                    .child("[FTV]")
+                                            },
+                                        ),
+                                    ),
+                            )
                             .children(timer_under),
                     )
                     // `icons_YUoOxm` (`Kc`, module 293277): the microphone mark, then the headphones mark, 16px in
@@ -1967,7 +1993,7 @@ impl Root {
                             "--channels-default",
                         ))
                     })
-                    .when(state.self_stream, |this| {
+                    .when(self.goes_live(state), |this| {
                         this.child(
                             div()
                                 .h(px(16.))

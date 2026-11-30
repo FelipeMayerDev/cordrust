@@ -2,8 +2,19 @@
 use crate::{branding::IconSet, net::Update};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::show_window;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+use windows::Binding;
+#[cfg(target_os = "linux")]
+use linux::Binding;
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
@@ -34,7 +45,7 @@ impl Default for State {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Default,
     Unread,
@@ -59,6 +70,8 @@ impl Icon {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {
+    /// The panel's click on the icon and the menu's Open entry: show the window.
+    Open = 0,
     Mute = 1,
     Deafen = 2,
     VoiceSettings = 3,
@@ -181,31 +194,57 @@ pub struct Runtime {
     capture: bool,
     state: State,
     observed: Option<State>,
-    #[cfg(windows)]
-    binding: Option<windows::Binding>,
+    #[cfg(any(windows, target_os = "linux"))]
+    binding: Option<Binding>,
     /// When a failed attach may be tried again; `attach` is called from render and must not retry every frame.
     #[cfg(windows)]
     attach_after: Option<std::time::Instant>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     sender: UnboundedSender<Update>,
+    /// Whether the window's close is answered with a hide (close to tray with the tray attached).
+    /// The window reads this when the compositor asks whether its close may proceed.
+    #[cfg(target_os = "linux")]
+    close_denied: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Runtime {
     pub fn new(sender: UnboundedSender<Update>) -> Self {
-        #[cfg(not(windows))]
-        let _ = sender;
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                capture: crate::storage::is_capture_run(),
+                state: State::default(),
+                observed: None,
+                binding: None,
+                sender,
+                close_denied: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                capture: crate::storage::is_capture_run(),
+                state: State::default(),
+                observed: None,
+                binding: None,
+                attach_after: None,
+                sender,
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         Self {
             capture: crate::storage::is_capture_run(),
             state: State::default(),
             observed: None,
-            #[cfg(windows)]
-            binding: None,
-            #[cfg(windows)]
-            attach_after: None,
-            #[cfg(windows)]
-            sender,
         }
     }
-    pub fn attach(&mut self, window: &gpui::Window) {
+
+    /// The flag the window's close handler reads: it denies the close while the tray hides it.
+    #[cfg(target_os = "linux")]
+    pub fn close_denied(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.close_denied.clone()
+    }
+
+    pub fn attach(&mut self, window: &gpui::Window, cx: &gpui::App) {
         if self.capture {
             return;
         }
@@ -221,7 +260,23 @@ impl Runtime {
                 .is_none()
                 .then(|| std::time::Instant::now() + ATTACH_RETRY);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if self.binding.is_none() {
+            self.binding = linux::Binding::new(self.sender.clone(), self.state);
+            // The tray hides the window instead of closing it (close to tray): the close handler
+            // consults the tray's flag, which `refresh` keeps in step with the setting.
+            let denied = self.close_denied.clone();
+            // Close to tray: the close is answered with a hide (`linux::hide_window`) while the
+            // tray keeps the app alive.
+            window.on_window_should_close(cx, move |window, _| {
+                let closing = !denied.load(Ordering::Acquire);
+                if !closing {
+                    linux::hide_window(window);
+                }
+                closing
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = window;
     }
     pub fn refresh(&mut self, state: State) {
@@ -236,6 +291,16 @@ impl Runtime {
         #[cfg(windows)]
         if let Some(binding) = &self.binding {
             binding.refresh(state);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.close_denied.store(
+                state.hide_on_close(self.binding.is_some()),
+                Ordering::Release,
+            );
+            if let Some(binding) = &self.binding {
+                binding.refresh(state);
+            }
         }
     }
 }

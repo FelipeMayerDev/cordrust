@@ -290,6 +290,50 @@ impl Drop for ConnectedPriority {
     }
 }
 
+static SHARES: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Holds the process's GPU scheduling priority at HIGH while a screen share runs, as Fluxer does
+/// (`D3DKMTSetProcessSchedulingPriorityClass`): with a foreground game saturating the GPU, the capture copies and the
+/// hardware encoder otherwise queue behind it and the share drops frames. REALTIME would need an administrator's
+/// privilege. The last share to stop puts it back to NORMAL.
+pub struct GpuPriority(());
+
+#[cfg(windows)]
+fn set_gpu_priority(class: u32) {
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: isize, class: u32) -> i32;
+    }
+    // SAFETY: the current-process pseudo-handle (-1) is always valid; a refused change leaves the class as it was.
+    let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(-1, class) };
+    if status != 0 {
+        tracing::debug!(class, status, "GPU scheduling priority unchanged");
+    }
+}
+
+impl GpuPriority {
+    pub fn acquire() -> Self {
+        let mut count = SHARES.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            #[cfg(windows)]
+            set_gpu_priority(4); // D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
+        }
+        *count += 1;
+        Self(())
+    }
+}
+
+impl Drop for GpuPriority {
+    fn drop(&mut self) {
+        let mut count = SHARES.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            #[cfg(windows)]
+            set_gpu_priority(2); // D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

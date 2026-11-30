@@ -2736,6 +2736,11 @@ mod tests {
         assert!(settings.validate().is_ok());
         assert!(resolution.height() <= 1080);
         assert!(fps <= 60);
+        // A window under the preset keeps the preset and goes at its own size, not into a lower preset's box.
+        let (settings, resolution, _) =
+            settings_for(&window(1308, 662), Resolution::P1080, 60, true).unwrap();
+        assert_eq!(resolution, Resolution::P1080);
+        assert_eq!((settings.width, settings.height), (1308, 662));
         let (_, resolution, fps) =
             settings_for(&window(1920, 1080), Resolution::P720, 30, false).unwrap();
         assert_eq!((resolution, fps), (Resolution::P720, 30));

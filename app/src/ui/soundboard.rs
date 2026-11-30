@@ -987,7 +987,15 @@ impl Root {
     // ---- playing ----
 
     /// Fetches, decodes and plays a sound on the voice speaker. `scale` is 1 for the sound's own volume.
-    fn soundboard_play(&mut self, sound: &str, volume: f64, user: Option<Id>, scale: f32) {
+    /// Plays a sound of the soundboard by its id, as the room's sounds are heard too (`soundboard_play` of the
+    /// panel: the player is the same one the app's own sounds go through).
+    pub(super) fn soundboard_play(
+        &mut self,
+        sound: &str,
+        volume: f64,
+        user: Option<Id>,
+        scale: f32,
+    ) {
         // The id goes into a URL: only digits.
         if sound.is_empty() || !sound.bytes().all(|byte| byte.is_ascii_digit()) {
             return;
@@ -1073,15 +1081,20 @@ impl Root {
                 || permissions::can_in_guild(guild, me, permissions::MANAGE_GUILD_EXPRESSIONS));
         Ctx {
             current: guild.map(|guild| guild.id),
+            // The plugin's insider unlock (`soundboardEnabled` of the original patches Discord's own premium
+            // check the same way): sounds from every server open for the watch room.
             everywhere: dc_state::premium::PremiumType::from_wire(self.premium_wire())
-                .has(dc_state::premium::Feature::SoundboardEverywhere),
+                .has(dc_state::premium::Feature::SoundboardEverywhere)
+                || super::plugin_hooks::soundboard_enabled(),
             external,
             can_create,
             slots: guild.map_or(BASE_SLOTS, |guild| slots(&guild.features)),
         }
     }
 
-    /// A press on a sound: it goes to the channel and plays here at once.
+    /// A press on a sound: it goes to the channel and plays here at once. When the plugin carries the soundboard,
+    /// it is the plugin's instead (`playSoundboard` of the original): the sound goes to the live's watch room, and
+    /// the channel is left out of it.
     fn soundboard_click(&mut self, sound: &Sound, cx: &mut Context<Self>) {
         let Some(channel) = self.call.as_ref().map(|call| call.channel) else {
             return;
@@ -1089,6 +1102,16 @@ impl Root {
         if self.soundboard_disabled().is_some()
             || access(sound, &self.soundboard_ctx()) != Access::Open
         {
+            return;
+        }
+        if self.fockytv_soundboard(&sound.id, sound.volume, cx) {
+            // The original counts a sound it took as used (`SOUNDBOARD_TRACK_USAGE`).
+            *self
+                .soundboard
+                .usage_counts
+                .entry(sound.id.clone())
+                .or_insert(0) += 1;
+            cx.notify();
             return;
         }
         let _ = self.requests.send(Request::Rest {

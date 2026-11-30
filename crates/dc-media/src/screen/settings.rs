@@ -149,15 +149,21 @@ pub fn output_size(
     }
     let (width, height) = match preset_box(resolution) {
         None => (source_width, source_height),
-        Some(_) if resolution.height() > source_height => return None,
         Some((box_width, box_height)) => {
             let (sw, sh) = (u64::from(source_width), u64::from(source_height));
             let (bw, bh) = (u64::from(box_width), u64::from(box_height));
             // Scale by the tighter side: width over the box's width or height over its height.
-            if sw * bh > bw * sh {
+            let (width, height) = if sw * bh > bw * sh {
                 (box_width, u32::try_from((sh * bw + sw / 2) / sw).ok()?)
             } else {
                 (u32::try_from((sw * bh + sh / 2) / sh).ok()?, box_height)
+            };
+            // Never upscaled: a source inside the box goes at its own size, as Discord sends it. Refusing it made the
+            // picker walk down to a preset that fits, and a 1308x662 window under 1080p went in 480p's box (29/11).
+            if width > source_width || height > source_height {
+                (source_width, source_height)
+            } else {
+                (width, height)
             }
         }
     };
@@ -229,6 +235,9 @@ impl Settings {
         cursor: bool,
         audio: bool,
     ) -> Option<Self> {
+        // The soundshare is WASAPI loopback on Windows and PipeWire links on Linux: elsewhere the
+        // share is video only, so its stream never announces a sound that will not come.
+        let audio = audio && cfg!(any(windows, target_os = "linux"));
         required_quality(resolution, fps)?;
         let (width, height) = output_size(resolution, source.width, source.height)?;
         Some(Self {
@@ -374,7 +383,8 @@ mod tests {
             output_size(Resolution::P1440, 7000, 1500),
             Some((2560, 548))
         );
-        assert_eq!(output_size(Resolution::P1080, 1280, 720), None);
+        assert_eq!(output_size(Resolution::P1080, 1280, 720), Some((1280, 720)));
+        assert_eq!(output_size(Resolution::P1080, 1308, 662), Some((1308, 662)));
         assert_eq!(
             output_size(Resolution::Source, 1281, 721),
             Some((1280, 720))
@@ -412,9 +422,10 @@ mod tests {
         assert_eq!(settings.clamp_bitrate(100_000), BITRATE_MIN);
         assert_eq!(settings.clamp_bitrate(20_000_000), 9_000_000);
         assert_eq!(settings.clamp_bitrate(2_000_000), 2_000_000);
-        // 5 fps at 1080p is not offered; neither is a preset larger than the source.
+        // 5 fps at 1080p is not offered; a preset larger than the source sends the source at its own size.
         assert!(Settings::new(&display(2560, 1440), Resolution::P1080, 5, true, false).is_none());
-        assert!(Settings::new(&display(1280, 720), Resolution::P1080, 30, true, false).is_none());
+        let small = Settings::new(&display(1280, 720), Resolution::P1080, 30, true, false).unwrap();
+        assert_eq!((small.width, small.height), (1280, 720));
     }
 
     #[test]

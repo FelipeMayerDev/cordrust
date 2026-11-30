@@ -41,46 +41,51 @@ impl Speech {
         }
         let (commands, received) = mpsc::channel::<Command>();
         let speaking = Arc::new(AtomicBool::new(false));
-        let flag = speaking.clone();
-        std::thread::Builder::new()
-            .name("speech".into())
-            .spawn(move || {
-                let mut voice = match tts::Tts::default() {
-                    Ok(voice) => voice,
-                    Err(error) => {
-                        tracing::warn!("text to speech unavailable: {error}");
-                        return;
-                    }
-                };
-                loop {
-                    match received.recv_timeout(Duration::from_millis(200)) {
-                        Ok(Command::Speak(text, rate)) => {
-                            // `TTSStore.speechRate`: 1 is the voice's normal pace; the engine's own range bounds it.
-                            let rate = if rate > 0. { rate } else { 1. };
-                            let _ = voice.set_rate(
-                                (voice.normal_rate() * rate)
-                                    .clamp(voice.min_rate(), voice.max_rate()),
-                            );
-                            // `interrupt`: a new message replaces the one being read.
-                            if voice.speak(text, true).is_ok() {
-                                flag.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let flag = speaking.clone();
+            std::thread::Builder::new()
+                .name("speech".into())
+                .spawn(move || {
+                    let mut voice = match tts::Tts::default() {
+                        Ok(voice) => voice,
+                        Err(error) => {
+                            tracing::warn!("text to speech unavailable: {error}");
+                            return;
+                        }
+                    };
+                    loop {
+                        match received.recv_timeout(Duration::from_millis(200)) {
+                            Ok(Command::Speak(text, rate)) => {
+                                // `TTSStore.speechRate`: 1 is the voice's normal pace; the engine's own range bounds it.
+                                let rate = if rate > 0. { rate } else { 1. };
+                                let _ = voice.set_rate(
+                                    (voice.normal_rate() * rate)
+                                        .clamp(voice.min_rate(), voice.max_rate()),
+                                );
+                                // `interrupt`: a new message replaces the one being read.
+                                if voice.speak(text, true).is_ok() {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
                             }
-                        }
-                        Ok(Command::Stop) => {
-                            let _ = voice.stop();
-                            flag.store(false, Ordering::SeqCst);
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if flag.load(Ordering::SeqCst) && !voice.is_speaking().unwrap_or(false)
-                            {
+                            Ok(Command::Stop) => {
+                                let _ = voice.stop();
                                 flag.store(false, Ordering::SeqCst);
                             }
+                            Err(RecvTimeoutError::Timeout) => {
+                                if flag.load(Ordering::SeqCst) && !voice.is_speaking().unwrap_or(false)
+                                {
+                                    flag.store(false, Ordering::SeqCst);
+                                }
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        Err(RecvTimeoutError::Disconnected) => return,
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
+        }
+        #[cfg(not(windows))]
+        drop(received);
         Self { commands, speaking }
     }
 

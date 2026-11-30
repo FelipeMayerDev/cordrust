@@ -1,5 +1,7 @@
 //! The network side. Runs on tokio and talks to the UI thread over channels, so gpui never blocks on I/O.
 
+mod fockytv;
+
 use dc_gateway::{Command, Config, Event, spawn};
 use dc_http::Client;
 /// Whether an address is on one of Discord's hosts (the pinned client keeps its header set for those only), for code
@@ -121,6 +123,21 @@ pub enum Update {
         key: String,
         body: Value,
     },
+    /// Not in the pinned client: what became of FockyTV's live of a Go Live of ours (`fockytv`), to show as a
+    /// notification.
+    PluginFockyTv(Box<crate::plugins::fockytv::Notice>),
+    /// Not in the pinned client: FockyTV's live of our Go Live fell. With no Discord stream behind it (FockyTV takes
+    /// the Go Live), the Go Live ends with it.
+    PluginFockyTvFell,
+    /// Not in the pinned client: a soundboard sound the live's watch room addressed to us (`fockytv`), from the
+    /// member `from`. The app plays it as its guards allow.
+    /// Not in the pinned client: FockyTV's presence changed (`plugins::fockytv::PRESENCE`): the voice list redraws.
+    PluginFockyTvPresence,
+    PluginFockyTvSound {
+        sound_id: String,
+        volume: f64,
+        from: String,
+    },
     /// The result of a conditional CDN detectable games/non-games fetch.
     DetectablesCdn {
         key: String,
@@ -186,6 +203,16 @@ pub enum Request {
     StreamConnect {
         join: dc_voice::streams::StreamJoin,
         source: Option<dc_voice::StreamSource>,
+        hub: dc_voice::VideoHub,
+        controls: dc_voice::StreamControls,
+        generation: u64,
+    },
+    /// A Go Live with FockyTV on: captured and encoded here, fed only to the mirror (FockyTV's LiveKit), with no
+    /// Discord stream connection. Its events come back as [`Update::Stream`], like a Discord one's.
+    StreamLocal {
+        key: dc_voice::streams::StreamKey,
+        owner: u64,
+        source: dc_voice::StreamSource,
         hub: dc_voice::VideoHub,
         controls: dc_voice::StreamControls,
         generation: u64,
@@ -304,6 +331,31 @@ pub enum Request {
         ask: crate::plugins::gif_provider::Ask,
         limit: u32,
     },
+    /// Not in the pinned client: FockyTV's live of a Go Live of ours (`fockytv`): the stream's mirror is set on
+    /// `controls`, and what becomes of the live comes back as `Update::PluginFockyTv`. `carried` is the mirror of the
+    /// Discord stream this one replaces: the Go Live goes on, and so does its live.
+    PluginFockyTv {
+        controls: dc_voice::StreamControls,
+        share: crate::plugins::fockytv::Share,
+        settings: crate::plugins::fockytv::Settings,
+        carried: Option<Arc<dyn dc_voice::StreamMirror>>,
+    },
+    /// Not in the pinned client: a soundboard sound a Go Live of ours played, for its watch room (`fockytv`). With
+    /// no live going, there is nothing to tell.
+    PluginFockyTvSound(dc_fockytv::jam::Clip),
+    /// Not in the pinned client: watch `room`, a FockyTV live in the call, through its LiveKit into the stream tile
+    /// of `key`. Its events come back as [`Update::Stream`], like a Discord stream's; it ends when `controls` stop.
+    PluginFockyTvWatch {
+        key: dc_voice::streams::StreamKey,
+        room: String,
+        quality: Option<(u32, u32)>,
+        viewer: Option<String>,
+        hub: dc_voice::VideoHub,
+        controls: dc_voice::StreamControls,
+        generation: u64,
+    },
+    /// Not in the pinned client: FockyTV's presence poll for the `[FTV]` tag, as this username (`fockytv`).
+    PluginFockyTvPresence(String),
     /// Not in the pinned client: ZipPreview's archive. `native` is the Discord attachment path its native helper
     /// fetches from `cdn.discordapp.com` (after the user agreed); else `url` is fetched as it is. At most 50 MB is read
     /// and the archive is parsed off the UI thread into `plugins::zip_preview`, then `Update::Fetched` under `key`.
@@ -935,6 +987,7 @@ impl Request {
             Request::VoiceState { .. } => "VoiceState",
             Request::StreamOp { .. } => "StreamOp",
             Request::StreamConnect { .. } => "StreamConnect",
+            Request::StreamLocal { .. } => "StreamLocal",
             Request::VoiceConnect { .. } => "VoiceConnect",
             #[cfg(feature = "capture")]
             Request::WebhookDemo { .. } => "WebhookDemo",
@@ -947,6 +1000,10 @@ impl Request {
             Request::FriendCloud { .. } => "FriendCloud",
             Request::FetchZip { .. } => "FetchZip",
             Request::GifProvider { .. } => "GifProvider",
+            Request::PluginFockyTv { .. } => "PluginFockyTv",
+            Request::PluginFockyTvSound(_) => "PluginFockyTvSound",
+            Request::PluginFockyTvWatch { .. } => "PluginFockyTvWatch",
+            Request::PluginFockyTvPresence(_) => "PluginFockyTvPresence",
             Request::PluginTranslate { .. } => "PluginTranslate",
             Request::PluginRpcAssets { .. } => "PluginRpcAssets",
             Request::PluginCloneSticker { .. } => "PluginCloneSticker",
@@ -1024,6 +1081,7 @@ impl Request {
             | Request::VoiceState { .. }
             | Request::StreamOp { .. }
             | Request::StreamConnect { .. }
+            | Request::StreamLocal { .. }
             | Request::VoiceConnect { .. }
             | Request::RestForm { .. }
             | Request::UploadLogs { .. }
@@ -1033,7 +1091,13 @@ impl Request {
             | Request::Send { .. }
             | Request::SendLocal { .. }
             | Request::SendVoice { .. }
-            // Not in the pinned client: plugin writes (ExpressionManager's new sticker, CustomRPC's external assets).
+            // Not in the pinned client: FockyTV's live (it publishes to its own server, and its soundboard talks
+            // to its watch room) and the plugin writes (ExpressionManager's new sticker, CustomRPC's external
+            // assets).
+            | Request::PluginFockyTv { .. }
+            | Request::PluginFockyTvSound(_)
+            | Request::PluginFockyTvWatch { .. }
+            | Request::PluginFockyTvPresence(_)
             | Request::PluginCloneSticker { .. }
             | Request::PluginRpcAssets { .. }
             | Request::PluginClipUpload { .. }
@@ -2870,6 +2934,42 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::Fetched { key, body });
                 });
             }
+            Request::PluginFockyTv {
+                controls,
+                share,
+                settings,
+                carried,
+            } => {
+                // Never from a harness run: its Go Live is not one to give out, and a capture build may have every
+                // plugin on (`GRAVECORD_PLUGINS_ALL_ON`).
+                if !crate::storage::is_capture_run() {
+                    fockytv::go_live(&controls, share, settings, carried, updates.clone());
+                }
+            }
+            Request::PluginFockyTvPresence(username) => {
+                if !crate::storage::is_capture_run() {
+                    fockytv::presence(username, updates.clone());
+                }
+            }
+            Request::PluginFockyTvWatch {
+                key,
+                room,
+                quality,
+                viewer,
+                hub,
+                controls,
+                generation,
+            } => {
+                if !crate::storage::is_capture_run() {
+                    fockytv::watch(key, room, quality, viewer, hub, controls, generation, updates.clone());
+                }
+            }
+            Request::PluginFockyTvSound(clip) => {
+                // The same refusal the live itself has: a capture run's sounds are not for the room.
+                if !crate::storage::is_capture_run() {
+                    fockytv::played(clip);
+                }
+            }
             Request::GifProvider {
                 key,
                 provider,
@@ -3100,6 +3200,32 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             });
                             continue;
                         }
+                        if updates
+                            .send(Update::Stream {
+                                generation,
+                                key,
+                                event,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = task.await;
+                });
+            }
+            Request::StreamLocal {
+                key,
+                owner,
+                source,
+                hub,
+                controls,
+                generation,
+            } => {
+                let (task, mut events) = dc_voice::share_locally(source, owner, &hub, &controls);
+                let updates = updates.clone();
+                tokio::spawn(async move {
+                    while let Some(event) = events.recv().await {
                         if updates
                             .send(Update::Stream {
                                 generation,
