@@ -134,7 +134,7 @@ fn only_a_newer_version_is_an_update_and_a_downgrade_is_refused() {
 fn this_build_has_a_version_and_the_default_feed_names_the_repository() {
     let _ = current_version();
     assert_eq!(
-        Channel::Stable.feed(env!("CARGO_PKG_REPOSITORY")),
+        Channel::Stable.feed(DEFAULT_REPOSITORY),
         DEFAULT_FEED
     );
     assert!(Policy::STRICT.feed_url(DEFAULT_FEED).is_ok());

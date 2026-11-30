@@ -33,11 +33,12 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// The stable channel's feed for the workspace's repository, as [`Channel::feed`] builds it: `update.json` of the
-/// latest release. `GRAVECORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
+const DEFAULT_REPOSITORY: &str = "https://github.com/FelipeMayerDev/gravecord-fockytv";
+
+/// The stable channel's default GitHub release feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/LoreanXavier/gravecord/releases/latest";
+    "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest";
 /// The renderer checks again every hour (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
@@ -62,9 +63,9 @@ pub fn tester_build() -> bool {
 }
 
 /// The repository whose releases carry the feeds: `GRAVECORD_UPDATE_REPOSITORY` at build time (testers cannot read a
-/// private repository's releases, so a tester build may name a public one), else the workspace's.
+/// private repository's releases, so a tester build may name a public one), else the fork's.
 pub fn repository() -> &'static str {
-    option_env!("GRAVECORD_UPDATE_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY"))
+    option_env!("GRAVECORD_UPDATE_REPOSITORY").unwrap_or(DEFAULT_REPOSITORY)
 }
 
 /// Which builds an install follows.
