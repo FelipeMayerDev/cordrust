@@ -6,8 +6,8 @@
 # The app resolves its assets relative to its own file (app/assets beside the
 # binary), so the AppDir keeps that layout. The desktop integration (tray,
 # toasts, portal dialogs) uses the session's DBus, which the AppImage's
-# environment already provides; nothing is bundled, so this AppImage targets
-# the machine it was built on (Arch/Omarchy) and close cousins.
+# environment already provides. This AppImage targets the machine it was built
+# on (Arch/Omarchy) and close cousins.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,10 +24,17 @@ rm -rf "$OUT"
 mkdir -p "$OUT/app" "$OUT/usr/share/icons/hicolor/256x256/apps"
 
 cp "$BIN" "$OUT/gravecord"
-# The VP8 decoder (watching FockyTV lives from clients without H.264) links libvpx; it rides along for systems
-# without it (libvpx.so.12, the 1.17 ABI this build was linked against).
+# Carry the VP8 decoder library and the Speech Dispatcher client alongside the app.
 mkdir -p "$OUT/usr/lib"
-cp -L "$(ldd "$BIN" | awk '/libvpx\.so/ {print $3}')" "$OUT/usr/lib/"
+dependencies="$(ldd "$BIN")"
+for library in libvpx libspeechd; do
+    path="$(awk -v prefix="$library.so." 'index($1, prefix) == 1 && $3 ~ /^\// {print $3; exit}' <<< "$dependencies")"
+    if [ -z "$path" ]; then
+        echo "package-appimage.sh: could not resolve $library for $BIN" >&2
+        exit 1
+    fi
+    cp -L "$path" "$OUT/usr/lib/"
+done
 cp -r "$REPO/app/assets" "$OUT/app/assets"
 cp "$REPO/app/assets/branding/gravecord/app/gravecord_256.png" "$OUT/gravecord.png"
 cp "$REPO/app/assets/branding/gravecord/app/gravecord_256.png" \

@@ -13,7 +13,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(cd "$HERE/../.." && pwd)}"
 OUT="${1:-$REPO/gravecord-portable}"
-EXE="$REPO/target/x86_64-pc-windows-gnu/release/gravecord.exe"
+EXE="${CARGO_TARGET_DIR:-$REPO/target}/x86_64-pc-windows-gnu/release/gravecord.exe"
 ASSETS="$REPO/app/assets"
 
 [ -f "$EXE" ] || { echo "package-portable.sh: no $EXE (build first: build-gravecord.sh)" >&2; exit 2; }
