@@ -13,12 +13,12 @@ index 77fb805..04c81ca 100644
 -        core::{HSTRING, PCSTR},
 +        core::PCSTR,
      };
- 
+
      #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 @@ -2112,13 +2112,21 @@ pub(crate) mod shader_resources {
          }
      }
- 
+
 +    /// The shader sources as this crate ships them, with the one `#include` inlined. Compiled from memory, so a build
 +    /// that compiles its shaders at run time (the debug path, which a cross-build without `fxc.exe` also takes) does
 +    /// not need `shaders.hlsl` at a path that was fixed when the crate was compiled.
@@ -42,17 +42,17 @@ index 77fb805..04c81ca 100644
                  "{}_{}\0",
                  entry.as_str(),
 @@ -2134,25 +2142,21 @@ pub(crate) mod shader_resources {
- 
+
              let mut compile_blob = None;
              let mut error_blob = None;
 -            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 -                .join("src/shaders.hlsl")
 -                .canonicalize()?;
 +            let source = shader_source();
- 
+
              let entry_point = PCSTR::from_raw(entry.as_ptr());
              let target_cstr = PCSTR::from_raw(target.as_ptr());
- 
+
 -            // really dirty trick because winapi bindings are unhappy otherwise
 -            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
 -                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
