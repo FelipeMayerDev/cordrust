@@ -773,6 +773,7 @@ xtask/            Rust tooling (cargo xtask)
 tools/            Node and Python scripts for extraction and captures
 tests/            parity maps, fixtures, drift and plugins-off scenarios
 patches/          the patch applied to GPUI
+tools/cross/      the Windows cross-build from Linux and the AppImage (see its README.md)
 docs/             installer notes and screenshots
 ```
 
