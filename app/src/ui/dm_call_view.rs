@@ -209,7 +209,7 @@ impl Root {
                         .is_some_and(|mix| mix.1),
                 ),
                 speaking: self.speaking.contains(&state.user_id),
-                video: state.self_video || state.self_stream,
+                video: self.camera_badge(state) || state.self_stream,
             })
             .collect();
         if let Some(call) = self.stores.calls.get_call(channel) {

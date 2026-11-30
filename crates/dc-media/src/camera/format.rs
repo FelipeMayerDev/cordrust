@@ -181,6 +181,45 @@ pub(crate) fn select_mode(modes: &[Mode], target: Target) -> Option<usize> {
     order_modes(modes, target).into_iter().next()
 }
 
+/// `width` x `height` scaled to fit the target RGBA dimensions: the aspect ratio is kept, the rest is opaque black. `pixel` gives the
+/// RGB of the source pixel at (x, y), top row first. Nearest-neighbour; replace it with filtered scaling if
+/// virtual-camera quality measurements ask for it.
+#[cfg(target_os = "linux")]
+pub(super) fn letterbox(width: usize, height: usize, target: Target, pixel: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+    let mut rgba = vec![0; target.width * target.height * 4];
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let (draw_width, draw_height) = if width * target.height > height * target.width {
+        (target.width, (height * target.width / width).max(1))
+    } else {
+        ((width * target.height / height).max(1), target.height)
+    };
+    let left = (target.width - draw_width) / 2;
+    let top = (target.height - draw_height) / 2;
+    for y in 0..draw_height {
+        let source_y = y * height / draw_height;
+        for x in 0..draw_width {
+            let dest = ((top + y) * target.width + left + x) * 4;
+            rgba[dest..dest + 3].copy_from_slice(&pixel(x * width / draw_width, source_y));
+        }
+    }
+    rgba
+}
+
+/// Limited-range YCbCr to RGB: BT.709 for HD frames, BT.601 below.
+#[cfg(target_os = "linux")]
+pub(super) fn yuv_rgb(y: u8, u: u8, v: u8, hd: bool) -> [u8; 3] {
+    let c = 1.164 * (f32::from(y) - 16.0);
+    let (d, e) = (f32::from(u) - 128.0, f32::from(v) - 128.0);
+    let (r, g, b) = if hd {
+        (c + 1.793 * e, c - 0.213 * d - 0.533 * e, c + 2.112 * d)
+    } else {
+        (c + 1.596 * e, c - 0.392 * d - 0.813 * e, c + 2.017 * d)
+    };
+    [r, g, b].map(|channel| channel.round().clamp(0.0, 255.0) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

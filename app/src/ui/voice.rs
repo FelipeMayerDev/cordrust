@@ -35,6 +35,8 @@ pub(crate) struct Call {
     pub stats: super::voice_panel::CallStats,
     /// Our camera is on (`Event::VideoState`), reported as `self_video` in op 4.
     pub camera: bool,
+    pub(super) fockytv_cameras: super::plugin_hooks::fockytv::Cameras,
+    camera_sounds: super::voice_sounds::CameraSounds,
     /// Negotiated DAVE protocol version (`0` when unencrypted / Stage transport-only; `1` once DAVE is active).
     pub dave_version: u16,
     /// The flags each participant's client announced (`RTC_CONNECTION_FLAGS`).
@@ -61,6 +63,10 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    pub(super) fn camera_wanted(&self) -> bool {
+        self.fockytv_cameras.publishing() || self.controls.camera_wanted()
+    }
+
     /// `getUserIds()` is more than this client (module 83942 `c`).
     pub fn has_others(&self, me: Option<Id>) -> bool {
         self.rtc_users.iter().any(|user| Some(*user) != me)
@@ -199,7 +205,9 @@ impl Root {
             // Advertise the same effective mute that the audio engine applies.
             self_mute: self.engine_mute(),
             self_deaf: self.self_deaf,
-            self_video: self.call.as_ref().is_some_and(|call| call.camera),
+            self_video: self.call.as_ref().is_some_and(|call| {
+                call.camera && !call.fockytv_cameras.publishing()
+            }),
             flags: self.voice_flags(),
         });
     }
@@ -297,6 +305,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild,
             channel,
             controls,
@@ -454,6 +464,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild: 0,
             channel,
             controls: dc_voice::Controls::new(),
@@ -487,6 +499,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild,
             channel,
             controls: dc_voice::Controls::new(),
@@ -968,7 +982,9 @@ impl Root {
                 }
             }
             other => {
-                self.on_video_event(&other);
+                if !self.call.as_ref().is_some_and(|call| call.fockytv_cameras.publishing()) {
+                    self.on_video_event(&other);
+                }
             }
         }
         if sync_idle {
@@ -1057,7 +1073,7 @@ impl Root {
     }
 
     /// The channel as join and leave sounds see it: its kind, and whether it is the server's AFK channel.
-    fn room(&self, guild: Id, channel: Id) -> super::voice_sounds::Room {
+    pub(super) fn room(&self, guild: Id, channel: Id) -> super::voice_sounds::Room {
         let kind = self
             .stores
             .guilds
@@ -1094,6 +1110,32 @@ impl Root {
                 .filter(|user| Some(*user) != me)
                 .collect(),
         )
+    }
+
+    pub(in crate::ui) fn sync_camera_sounds(&mut self) {
+        let (Some(call), Some(me)) = (&self.call, &self.stores.current_user) else {
+            return;
+        };
+        if !call.connected {
+            return;
+        }
+        let scope = (call.guild, call.channel);
+        let silent = self.self_deaf || self.room(call.guild, call.channel).is_silent();
+        let cameras = self.stores.voice_members(call.guild, call.channel)
+            .into_iter()
+            .filter(|state| state.user_id != me.id)
+            .map(|state| (state.user_id, self.camera_badge(state)))
+            .collect();
+        if let Some(call) = &mut self.call {
+            let [off, on] = call.camera_sounds.observe(scope, cameras);
+            if !silent {
+                for (active, play) in [(false, off), (true, on)] {
+                    if play {
+                        crate::sounds::play_event(super::voice_sounds::camera_sound(active));
+                    }
+                }
+            }
+        }
     }
 
     /// Who in the channel of the call goes live (`self_stream`), us included; none outside a call.
@@ -1997,30 +2039,40 @@ impl Root {
                                     "--channels-default"
                                 }),
                             })
-                            .child({
-                                let voice_name = self
-                                    .smyn_first_name(
-                                        &user,
-                                        scope,
-                                        super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child({
+                                                let voice_name = self
+                                                    .smyn_first_name(
+                                                        &user,
+                                                        scope,
+                                                        super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
+                                                    )
+                                                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
+                                                    .unwrap_or_else(|| user.display_name().to_owned());
+                                                match role_look.and_then(|look| look.gradient) {
+                                                    Some(colors) => {
+                                                        super::role_gradient::name(voice_name, colors)
+                                                            .into_any_element()
+                                                    }
+                                                    None => super::name_styles::name(
+                                                        format!("voice-member-name-{}", user.id),
+                                                        voice_name,
+                                                        self.name_styles(&user, scope).as_ref(),
+                                                        super::name_styles::Display::Font,
+                                                    )
+                                                    .into_any_element(),
+                                                }
+                                            }),
                                     )
-                                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
-                                    .unwrap_or_else(|| user.display_name().to_owned());
-                                match role_look.and_then(|look| look.gradient) {
-                                    Some(colors) => {
-                                        super::role_gradient::name(voice_name, colors)
-                                            .into_any_element()
-                                    }
-                                    None => super::name_styles::name(
-                                        format!("voice-member-name-{}", user.id),
-                                        voice_name,
-                                        self.name_styles(&user, scope).as_ref(),
-                                        super::name_styles::Display::Font,
-                                    )
-                                    .into_any_element(),
-                                }
-                            })
-.children(
+                                    .children(
                                         crate::plugins::fockytv::presence_of(&user.username).map(
                                             |insider| {
                                                 div()
@@ -2036,7 +2088,8 @@ impl Root {
                                                     .child("[FTV]")
                                             },
                                         ),
-                                    ))
+                                    ),
+                            )
                             .children(timer_under),
                     )
                     .children(buttons_left)
@@ -2054,7 +2107,7 @@ impl Root {
                         )
                     }))
                     // `icons_YUoOxm`: the camera, then the red LIVE badge of someone who goes live.
-                    .when(state.self_video, |this| {
+                    .when(self.camera_badge(state), |this| {
                         this.child(super::icon(
                             "voice_member_camera",
                             16.,

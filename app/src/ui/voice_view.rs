@@ -654,6 +654,7 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let Ok(keep) = this.update(cx, |this, cx| {
                     let keep = this.call.is_some();
+                    this.fockytv_sync_cameras();
                     if !keep {
                         this.vv.ticking = false;
                     }
@@ -855,13 +856,12 @@ impl Root {
     /// everyone going live (`self_stream`) or whose stream this client sends or watches.
     fn participants(&self, guild: Id, channel: Id) -> Vec<Participant> {
         let me = self.stores.current_user.as_ref().map(|user| user.id);
-        let own_camera = self.call.as_ref().is_some_and(|call| call.camera);
         let hide_own = !call_setting(SHOW_OWN_CAMERA);
         let mut out = Vec::new();
         for state in self.stores.voice_members(guild, channel) {
             let user = self.user_of(state.user_id);
             let is_me = Some(state.user_id) == me;
-            let video = state.self_video || (is_me && own_camera);
+            let video = self.camera_in_voice_state(state);
             let stream = self.video_stream_of(state.user_id);
             let going_live =
                 state.self_stream || stream.is_some() || self.fockytv_live(state.user_id).is_some();
@@ -2415,6 +2415,7 @@ impl Root {
                             img(image.clone())
                                 .size_full()
                                 .object_fit(gpui::ObjectFit::Contain)
+                                .into_any_element()
                         } else {
                             // `--custom-zoom-scale` and the pan: the picture grows about the tile's centre and
                             // moves by the pan; the tile crops it.
@@ -2457,6 +2458,7 @@ impl Root {
                                 .h(px(height))
                                 .aspect_ratio(layout.tile_width / layout.tile_height)
                                 .object_fit(gpui::ObjectFit::Contain)
+                                .into_any_element()
                         },
                     )
                     .into_any_element(),

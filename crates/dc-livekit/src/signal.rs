@@ -220,12 +220,22 @@ pub fn leave() -> signal_request::Message {
 
 /// The screen share's video track, as the reference client announces it: no simulcast, one layer at full size whose
 /// bitrate is the encoder's ceiling (the server's allocation reads it).
-pub fn add_video(cid: &str, width: u32, height: u32, max_bitrate: u32) -> signal_request::Message {
+pub fn add_video(
+    cid: &str,
+    width: u32,
+    height: u32,
+    max_bitrate: u32,
+    source: super::VideoSource,
+) -> signal_request::Message {
+    let (name, source) = match source {
+        super::VideoSource::Screen => ("screen", TrackSource::ScreenShare),
+        super::VideoSource::Camera => ("camera", TrackSource::Camera),
+    };
     signal_request::Message::AddTrack(AddTrackRequest {
         cid: cid.to_owned(),
-        name: "screen".to_owned(),
+        name: name.to_owned(),
         r#type: TrackType::Video as i32,
-        source: TrackSource::ScreenShare as i32,
+        source: source as i32,
         width,
         height,
         layers: vec![VideoLayer {
@@ -305,6 +315,17 @@ pub fn stun_servers(join: &JoinResponse) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webcam_video_announces_a_camera_track() {
+        let signal_request::Message::AddTrack(track) =
+            add_video("video", 640, 480, 600_000, crate::VideoSource::Camera)
+        else {
+            panic!("expected a camera track request");
+        };
+        assert_eq!(track.source(), TrackSource::Camera);
+        assert_eq!(track.name, "camera");
+    }
     use livekit_protocol::IceServer;
 
     #[test]
@@ -326,7 +347,7 @@ mod tests {
     #[allow(deprecated)]
     fn requests_round_trip_through_protobuf() {
         let bytes = SignalRequest {
-            message: Some(add_video("video", 1920, 1080, 6_000_000)),
+            message: Some(add_video("video", 1920, 1080, 6_000_000, crate::VideoSource::Screen)),
         }
         .encode_to_vec();
         let Some(signal_request::Message::AddTrack(track)) =

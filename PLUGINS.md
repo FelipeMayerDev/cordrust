@@ -432,6 +432,12 @@ port in a native client, or was removed upstream.
 | WriteUpperCase | ported | equicordplugins/writeUpperCase/index.ts | Samwich, krystalskullofficial | Changes the first Letter of each Sentence in Message Inputs to Uppercase | plugins/outgoing_text.rs: a message being sent (not an edit) has each sentence (split after `.`, `!` or `?` and any closing quotes or brackets) start with a capital unless it starts with one of `blockedWords` (split at ", ", ignoring case). | `sentences_start_with_a_capital` |
 | XSOverlay | ported | plugins/xsOverlay/index.tsx | nyako | Forwards discord notifications to XSOverlay, for easy viewing in VR | plugins/xs_overlay.rs + plugin_hooks/xs_overlay.rs + net.rs + ui/notifications.rs + ui/incoming_call.rs: forwards DM, group, server, bot, and incoming call notifications to local XSOverlay VR over UDP or WebSocket. | `plugins::xs_overlay::tests` (2), `plugin_hooks::xs_overlay::tests` (1) |
 
+## FockyTV
+
+The fork's FockyTV plugin publishes Go Live and camera feeds to its LiveKit service. It plays FockyTV streams in
+calls, adds presence badges, and carries soundboard events through the insider watch room. The Server setting
+selects the deployment. The plugin also supports peer-to-peer screen sharing.
+
 ## Settings of the ported plugins
 
 Every setting of each original (`definePluginSettings`), its type and default there, and what it does here.

@@ -133,6 +133,8 @@ pub enum StreamEvent {
     Quality { height: Option<u32>, fps: u32 },
     /// Another participant of the stream connection came or went (viewers of a sent stream).
     Participants { count: usize },
+    /// Other viewers of an externally watched stream changed.
+    Viewers { before: usize, after: usize },
     /// The sender's capture or the connection ended. Always the last event, unless the task was aborted.
     Ended { reason: DisconnectReason },
 }
@@ -339,6 +341,7 @@ impl Capture {
                 user: owner,
                 source: VideoSource::Stream(owner),
                 picture: picture.clone(),
+                colour: dc_media::Colour::default(),
             });
         }
         Some(picture)
@@ -407,15 +410,19 @@ fn start_capture(
     };
     match source {
         StreamSource::Screen(settings) => {
-            let start = if mirrored { settings.bitrate } else { settings.overrides.start_bitrate.map_or_else(
-                || stream_start_bitrate(settings.bitrate),
-                |s| {
-                    s.clamp(
-                        settings.effective_min_bitrate().min(settings.bitrate),
-                        settings.bitrate,
-                    )
-                },
-            ) };
+            let start = if mirrored {
+                settings.bitrate
+            } else {
+                settings.overrides.start_bitrate.map_or_else(
+                    || stream_start_bitrate(settings.bitrate),
+                    |start| {
+                        start.clamp(
+                            settings.effective_min_bitrate().min(settings.bitrate),
+                            settings.bitrate,
+                        )
+                    },
+                )
+            };
             #[cfg(windows)]
             let worker = screen::Worker::start_at(settings, start, video, sound);
             #[cfg(not(windows))]
@@ -1210,11 +1217,8 @@ pub(crate) async fn run(
                                     outbound_audio_packets += 1;
                                     outbound_audio_bytes += wire.len() as u64;
                                     outbound_audio_frames += 1;
+                                    last_audio_timestamp = audio_timestamp;
                                 }
-                                outbound_audio_packets += 1;
-                                outbound_audio_bytes += wire.len() as u64;
-                                outbound_audio_frames += 1;
-                                last_audio_timestamp = audio_timestamp;
                             }
                             audio_sequence = audio_sequence.wrapping_add(1);
                             audio_timestamp = audio_timestamp.wrapping_add(rtp::FRAME_SAMPLES);

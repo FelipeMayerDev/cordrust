@@ -1,6 +1,6 @@
 //! The network side. Runs on tokio and talks to the UI thread over channels, so gpui never blocks on I/O.
 
-mod fockytv;
+pub(crate) mod fockytv;
 
 use dc_gateway::{Command, Config, Event, spawn};
 use dc_http::Client;
@@ -137,10 +137,17 @@ pub enum Update {
     /// Not in the pinned client: FockyTV's live of our Go Live fell. With no Discord stream behind it (FockyTV takes
     /// the Go Live), the Go Live ends with it.
     PluginFockyTvFell,
-    /// Not in the pinned client: a soundboard sound the live's watch room addressed to us (`fockytv`), from the
-    /// member `from`. The app plays it as its guards allow.
+    /// FockyTV lives newly discovered by the status poll, by lowercase username.
+    PluginFockyTvLives(Vec<String>),
+    /// Active subscribers of our FockyTV live changed.
+    PluginFockyTvViewers { channel: u64, before: usize, after: usize },
     /// Not in the pinned client: FockyTV's presence changed (`plugins::fockytv::PRESENCE`): the voice list redraws.
     PluginFockyTvPresence,
+    /// The local FockyTV camera started or failed.
+    PluginFockyTvCamera { generation: u64, result: Result<(), String> },
+    /// A watched FockyTV camera stopped receiving video.
+    PluginFockyTvCameraEnded { owner: u64, generation: u64 },
+    /// A soundboard sound the FockyTV watch room addressed to us, from the member `from`.
     PluginFockyTvSound {
         sound_id: String,
         volume: f64,
@@ -503,6 +510,7 @@ pub enum Request {
     },
     /// Not in the pinned client: FockyTV's presence poll for the `[FTV]` tag, as this username (`fockytv`).
     PluginFockyTvPresence(String),
+    PluginFockyTvCamera(fockytv::CameraRequest),
     /// Not in the pinned client: ZipPreview's archive. `native` is the Discord attachment path its native helper
     /// fetches from `cdn.discordapp.com` (after the user agreed); else `url` is fetched as it is. At most 50 MB is read
     /// and the archive is parsed off the UI thread into `plugins::zip_preview`, then `Update::Fetched` under `key`.
@@ -1394,6 +1402,7 @@ impl Request {
             Request::PluginFockyTvSound(_) => "PluginFockyTvSound",
             Request::PluginFockyTvWatch { .. } => "PluginFockyTvWatch",
             Request::PluginFockyTvPresence(_) => "PluginFockyTvPresence",
+            Request::PluginFockyTvCamera(_) => "PluginFockyTvCamera",
             Request::PluginTranslate { .. } => "PluginTranslate",
             Request::PluginTranslateExt { .. } => "PluginTranslateExt",
             Request::PluginService { .. } => "PluginService",
@@ -1538,6 +1547,7 @@ impl Request {
             | Request::PluginFockyTvSound(_)
             | Request::PluginFockyTvWatch { .. }
             | Request::PluginFockyTvPresence(_)
+            | Request::PluginFockyTvCamera(_)
             | Request::PluginCloneSticker { .. }
             | Request::PluginRpcAssets { .. }
             | Request::PluginClipUpload { .. }
@@ -3752,6 +3762,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             Request::PluginFockyTvPresence(username) => {
                 if !crate::storage::is_capture_run() {
                     fockytv::presence(username, updates.clone());
+                }
+            }
+            Request::PluginFockyTvCamera(request) => {
+                if !crate::storage::is_capture_run() {
+                    fockytv::camera(request, updates.clone());
                 }
             }
             Request::PluginFockyTvWatch {

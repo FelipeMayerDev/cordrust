@@ -66,3 +66,5 @@ unsafe_code = "deny"
 ashpd = { version = "0.11", default-features = false, features = ["wayland", "tokio"] }
 pipewire = "0.9"
 tokio.workspace = true
+v4l = "0.14"
+zune-jpeg = "0.5"

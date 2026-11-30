@@ -159,6 +159,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 | Plugin | From | Authors | What it does |
 | - | - | - | - |
+| FockyTV | User plugin | Felipe Mayer | Publishes Go Live and the camera to FockyTV and plays FockyTV streams in calls. |
 | AccountPanelServerProfile | Vencord | Nuckyz, Relitrix | Right-click your account panel to view your profile in the current server. |
 | AddAttachments | Vencord | Lumap | Adds an attach button while editing your own message to upload and append more files. |
 | AltKrispSwitch | Equicord | newwares | The voice panel's noise suppression switch turns suppression off instead of falling back to Standard. |
@@ -524,7 +525,7 @@ gravecord is **pre-1.0 and Windows only**. 0.3.0 is its first public release.
 - **Other UI:**
   - Deep links for invites, gifts and templates are recognised but open nothing yet.
   - There is no screen reader support yet.
-- **Platforms:** macOS and Linux are not supported.
+- **Platforms:** Windows is the primary platform. This fork also builds for x86_64 Linux.
 
 ## Screenshots
 
@@ -689,14 +690,13 @@ Run `target\release\gravecord.exe` from the repository root, so it finds `app\as
 **Linux (experimental, [#2](https://github.com/LoreanXavier/gravecord/issues/2))**
 
 The workspace builds on x86_64 Linux and the app has run there under X11; Wayland and Vulkan rendering, which gpui
-supports, are not tested yet. Screen sharing, the camera,
-the tray, system-wide keybinds, the overlay, game clips and web content (Activities, embedded players) are not
-available there yet. On Ubuntu 24.04:
+supports, are experimental. The fork adds PipeWire screen sharing through the desktop portal, Video4Linux cameras,
+and a Linux tray icon. On Ubuntu 24.04:
 
 ```bash
 sudo apt-get install build-essential clang libclang-dev cmake nasm pkg-config libxkbcommon-dev \
   libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev libasound2-dev libdbus-1-dev \
-  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev
+  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev libvpx-dev libpipewire-0.3-dev
 RUSTUP_TOOLCHAIN=1.98.1 cargo build --release -p gravecord
 ```
 

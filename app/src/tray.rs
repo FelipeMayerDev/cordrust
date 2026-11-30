@@ -13,9 +13,11 @@ mod windows;
 use windows::Binding;
 #[cfg(target_os = "linux")]
 use linux::Binding;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
-pub const AVAILABLE: bool = cfg!(any(windows, target_os = "linux"));
+
+/// Only the Windows tray can open a window that starts minimized.
+pub const AVAILABLE: bool = cfg!(windows);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
@@ -189,6 +191,9 @@ impl State {
     }
 
     pub fn allows(self, action: Action) -> bool {
+        if action == Action::Open {
+            return true;
+        }
         if matches!(action, Action::Camera | Action::Disconnect) {
             return self.voice.connected;
         }

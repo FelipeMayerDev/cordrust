@@ -22,8 +22,14 @@ use std::time::{Duration, Instant};
 
 mod format;
 mod frame;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(windows)]
+use windows as platform;
 
 pub use format::{Mode, PixelFormat, Target};
 
@@ -49,7 +55,7 @@ pub const NOT_FOUND: &str = "No camera was detected";
 /// How long [`Camera::start`] waits for the device to open before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A capture device. `id` goes back into [`Camera::start`]; it is `mf:<symbolic link>` or `dshow:<moniker>`.
+/// A capture device. `id` identifies the backend and goes back into [`Camera::start`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraDevice {
     pub id: String,
@@ -68,6 +74,8 @@ pub struct CameraFrame {
 pub(crate) enum DeviceRef<'a> {
     MediaFoundation(&'a str),
     DirectShow(&'a str),
+    #[cfg(target_os = "linux")]
+    Video4Linux(usize),
 }
 
 const MAX_ID_BYTES: usize = 4096;
@@ -78,6 +86,13 @@ pub(crate) fn parse_device_id(id: &str) -> Result<DeviceRef<'_>> {
         return Err(Error::invalid(
             "camera device id is too long or holds a NUL",
         ));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(index) = id.strip_prefix("v4l2:") {
+        return index
+            .parse()
+            .map(DeviceRef::Video4Linux)
+            .map_err(|_| Error::invalid("invalid Video4Linux camera index"));
     }
     if let Some(rest) = id.strip_prefix("mf:").filter(|rest| !rest.is_empty()) {
         Ok(DeviceRef::MediaFoundation(rest))
@@ -90,14 +105,13 @@ pub(crate) fn parse_device_id(id: &str) -> Result<DeviceRef<'_>> {
     }
 }
 
-/// Lists capture devices (Media Foundation first, then DirectShow-only ones such as virtual cameras). Enumeration never
-/// opens a capture stream.
+/// Lists capture devices without starting a capture stream.
 pub fn devices() -> Result<Vec<CameraDevice>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        windows::devices()
+        platform::devices()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     Err(Error::Unsupported("camera capture"))
 }
 
@@ -175,7 +189,7 @@ impl Camera {
         if let Some(id) = device_id {
             parse_device_id(id)?;
         }
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "linux")) {
             return Err(Error::Unsupported("camera capture"));
         }
         let state = Arc::new(State::new(max_bitrate_for(target)));
@@ -410,7 +424,7 @@ impl Pipeline {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run(
     state: &State,
     device: Option<&str>,
@@ -420,7 +434,7 @@ fn run(
 ) -> Result<()> {
     let mut pipeline = Pipeline::new(target)?;
     let device = device.map(parse_device_id).transpose()?;
-    windows::run(
+    platform::run(
         &state.stop,
         device,
         target,
@@ -440,7 +454,7 @@ fn run(
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run(
     _state: &State,
     _device: Option<&str>,

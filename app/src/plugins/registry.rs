@@ -5801,31 +5801,12 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
-        id: "FrequentQuickSwitcher",
-        name: "FrequentQuickSwitcher",
-        description: "Rewrites and filters the quick switcher results to be your most frequent channels",
-        origin: Origin::Equicord,
-        source: "src/equicordplugins/frequentQuickSwitcher/index.tsx",
-        authors: &["Samwich"],
-        default_on: false,
-        settings: &[],
-    },
-    Def {
-        id: "FriendCodes",
-        name: "FriendCodes",
-        description: "Generate, copy, and revoke friend codes directly from the Add Friend tab.",
-        origin: Origin::Equicord,
-        source: "src/equicordplugins/friendCodes/index.tsx",
-        authors: &["HypedDomi"],
-        default_on: false,
-        settings: &[],
-    },
-    Def {
         id: "FockyTV",
         name: "FockyTV",
         description: "Your Go Live goes to the FockyTV server instead of Discord (as the Vencord plugin does), its bot posts in the voice channel, and the FockyTV lives of the call show and play here",
         origin: Origin::Vencord,
         source: "userplugins/fockytv/index.tsx",
+        authors: &["Felipe Mayer"],
         // On out of the box, on the insider server with P2P, as its owner asked (29/11).
         default_on: true,
         settings: &[
@@ -5867,6 +5848,26 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: true },
             },
         ],
+    },
+    Def {
+        id: "FrequentQuickSwitcher",
+        name: "FrequentQuickSwitcher",
+        description: "Rewrites and filters the quick switcher results to be your most frequent channels",
+        origin: Origin::Equicord,
+        source: "src/equicordplugins/frequentQuickSwitcher/index.tsx",
+        authors: &["Samwich"],
+        default_on: false,
+        settings: &[],
+    },
+    Def {
+        id: "FriendCodes",
+        name: "FriendCodes",
+        description: "Generate, copy, and revoke friend codes directly from the Add Friend tab.",
+        origin: Origin::Equicord,
+        source: "src/equicordplugins/friendCodes/index.tsx",
+        authors: &["HypedDomi"],
+        default_on: false,
+        settings: &[],
     },
     Def {
         id: "FriendInvites",
@@ -14684,16 +14685,15 @@ pub(crate) const DEFS: &[Def] = &[
 
 #[cfg(test)]
 mod tests {
-    /// A fresh install has the plugins' master switch on and exactly one plugin on: MessageClickActions
-    /// (double-click to edit). Everything else starts as the pinned client.
+    /// A fresh install enables FockyTV and MessageClickActions (double-click to edit).
     #[test]
-    fn only_message_click_actions_is_on_by_default() {
+    fn fockytv_and_message_click_actions_are_on_by_default() {
         let on: Vec<&str> = DEFS
             .iter()
             .filter(|def| def.default_on)
             .map(|def| def.id)
             .collect();
-        assert_eq!(on, ["MessageClickActions"]);
+        assert_eq!(on, ["FockyTV", "MessageClickActions"]);
     }
 
     use super::*;

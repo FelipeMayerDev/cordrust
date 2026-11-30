@@ -43,9 +43,53 @@ pub(super) struct Room {
 
 impl Room {
     /// `SE` returns no sound in the AFK channel or a stage channel.
-    fn is_silent(self) -> bool {
+    pub(super) fn is_silent(self) -> bool {
         self.is_afk || self.kind == STAGE_VOICE
     }
+}
+
+pub(super) fn camera_sound(on: bool) -> &'static str {
+    if on { "camera_on" } else { "camera_off" }
+}
+
+/// Remembers cameras in the current call. Joining or leaving with a camera on is a
+/// membership change, and reconnecting to a video feed does not change camera state.
+#[derive(Default)]
+pub(crate) struct CameraSounds {
+    previous: Option<((u64, u64), std::collections::HashMap<u64, bool>)>,
+}
+
+impl CameraSounds {
+    pub(super) fn observe(
+        &mut self,
+        scope: (u64, u64),
+        cameras: std::collections::HashMap<u64, bool>,
+    ) -> [bool; 2] {
+        let mut sounds = [false; 2];
+        if let Some((previous_scope, previous)) = &self.previous
+            && *previous_scope == scope
+        {
+            for (user, &on) in &cameras {
+                if previous.get(user).is_some_and(|&was| was != on) {
+                    sounds[usize::from(on)] = true;
+                }
+            }
+        }
+        self.previous = Some((scope, cameras));
+        sounds
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn camera_sounds_only_follows_switches_by_people_already_in_the_call() {
+    let mut sounds = CameraSounds::default();
+    let room = (1, 2);
+    assert_eq!(sounds.observe(room, [(10, false)].into()), [false, false]);
+    assert_eq!(sounds.observe(room, [(10, true), (11, true)].into()), [false, true]);
+    assert_eq!(sounds.observe(room, [(10, true), (11, true)].into()), [false, false]);
+    assert_eq!(sounds.observe(room, [(10, false)].into()), [true, false]);
+    assert_eq!(sounds.observe((1, 3), [(10, true)].into()), [false, false]);
 }
 
 /// `SE`, without the rtc experiment: the number of others in the channel went up or down. `T <= 25` is the old count.

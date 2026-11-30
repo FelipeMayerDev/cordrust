@@ -7,7 +7,9 @@
 //! do not write it either unless the run sets `GRAVECORD_STORAGE_WRITE=1`.
 
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// The folder under `%LOCALAPPDATA%` that holds the storage file: `gravecord-<profile>` for a profile that
@@ -20,6 +22,7 @@ fn folder(capture: bool, profile: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
 fn file_in(local_app_data: &Path, capture: bool) -> PathBuf {
     local_app_data
         .join(folder(capture, dc_auth::credentials::profile()))
@@ -75,7 +78,19 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
 pub fn data_dir() -> Option<PathBuf> {
-    local_app_data().map(|dir| dir.join(folder(is_capture_run(), dc_auth::credentials::profile())))
+    let name = folder(is_capture_run(), dc_auth::credentials::profile());
+    #[cfg(target_os = "linux")]
+    {
+        let previous = std::env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|home| home.join(".local/share")))
+            .map(|dir| dir.join(&name));
+        if let Some(previous) = previous.filter(|dir| dir.join("storage.json").is_file()) {
+            return Some(previous);
+        }
+    }
+    local_app_data().map(|dir| dir.join(name))
 }
 
 /// Where the start cache and the picture cache live: the data folder, or in a capture build the folder
@@ -90,7 +105,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 fn path() -> Option<PathBuf> {
-    local_app_data().map(|dir| file_in(&dir, is_capture_run()))
+    data_dir().map(|dir| dir.join("storage.json"))
 }
 
 fn cell() -> &'static Mutex<Map<String, Value>> {

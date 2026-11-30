@@ -2538,6 +2538,22 @@ impl Root {
             // Not in the pinned client: what became of FockyTV's live of a Go Live of ours.
             Update::PluginFockyTv(notice) => self.plugin_fockytv_notify(*notice, cx),
             Update::PluginFockyTvFell => self.stream_stop(cx),
+            Update::PluginFockyTvLives(added) => {
+                self.fockytv_live_start_sound(&added);
+                self.fockytv_sync_cameras();
+                cx.notify();
+            }
+            Update::PluginFockyTvCamera { generation, result } => {
+                self.fockytv_camera_result(generation, result);
+                cx.notify();
+            }
+            Update::PluginFockyTvCameraEnded { owner, generation } => {
+                self.fockytv_camera_ended(owner, generation);
+                cx.notify();
+            }
+            Update::PluginFockyTvViewers { channel, before, after } => {
+                self.fockytv_publisher_viewer_sound(channel, before, after);
+            }
             Update::PluginFockyTvPresence => cx.notify(),
             // Not in the pinned client: a sound of FockyTV's live watch room, addressed to us.
             Update::PluginFockyTvSound {
@@ -2909,6 +2925,7 @@ impl Root {
                 if name == "VOICE_STATE_UPDATE" {
                     let (others, streamers) = voice_before.unwrap_or_default();
                     self.after_voice_state(others, streamers, &data);
+                    self.fockytv_sync_cameras();
                     self.dm_auto_watch(cx);
                     let vcl_guild = data["guild_id"]
                         .as_str()

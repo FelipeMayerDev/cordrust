@@ -11,7 +11,7 @@
 //! `App::drop_image`. That keeps memory flat however long a call lasts.
 
 use dc_voice::VideoSource;
-use gpui::RenderImage;
+use gpui::{Div, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -212,6 +212,18 @@ impl ShownSizes {
         );
         (out.0 < width && out.1 < height).then_some(out)
     }
+}
+
+/// Bounds are set by the preview box. The image retains its aspect ratio when painted inside it.
+pub(super) fn camera_frame(image: Arc<RenderImage>) -> Div {
+    div().relative().size_full().child(
+        img(image)
+            .absolute()
+            .inset_0()
+            .size_full()
+            .aspect_square()
+            .object_fit(ObjectFit::Contain),
+    )
 }
 
 // ---- which tiles ----

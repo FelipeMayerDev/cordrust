@@ -41,7 +41,7 @@ pub struct ExternalStream {
     /// does not collide.
     ssrc: u32,
     announced: AtomicBool,
-    audio: ForgetAudio,
+    audio: Option<ForgetAudio>,
 }
 
 impl ExternalStream {
@@ -49,6 +49,15 @@ impl ExternalStream {
     /// the decoders live on. Starting a decoder blocks for up to 10 s, which that thread absorbs, so neither this nor
     /// [`ExternalStream::video`] blocks.
     pub fn new(hub: &VideoHub, owner: u64) -> Self {
+        Self::with_source(hub, owner, false)
+    }
+
+    /// A camera feeds the user's camera tile and has no stream audio slot.
+    pub fn camera(hub: &VideoHub, owner: u64) -> Self {
+        Self::with_source(hub, owner, true)
+    }
+
+    fn with_source(hub: &VideoHub, owner: u64, camera: bool) -> Self {
         let (units, receive) = mpsc::sync_channel::<Unit>(QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
@@ -57,7 +66,8 @@ impl ExternalStream {
         let _ = std::thread::Builder::new()
             .name("dc-voice-external".into())
             .spawn(move || {
-                let mut decoders = Decoders::new(decoder_hub, VideoSource::Stream);
+                let source = if camera { |_| VideoSource::Camera } else { VideoSource::Stream };
+                let mut decoders = Decoders::new(decoder_hub, source);
                 while let Ok(unit) = receive.recv() {
                     // A publisher back with the other codec gets a decoder for it: the next offer starts one.
                     if unit.codec != decoders.codec {
@@ -78,14 +88,14 @@ impl ExternalStream {
             asked: Mutex::new(None),
             ssrc: rand::random(),
             announced: AtomicBool::new(false),
-            audio: ForgetAudio {
+            audio: (!camera).then(|| ForgetAudio {
                 hub: hub.clone(),
                 playout: hub.playout(),
                 owner,
                 audio_queue: hub.begin_stream_audio(owner),
                 // No stream telemetry is kept for it: the key matches none.
                 stream_key: String::new(),
-            },
+            }),
         }
     }
 
@@ -128,12 +138,15 @@ impl ExternalStream {
     /// One Opus packet of the stream's sound (48 kHz stereo, 20 ms) with its RTP sequence and timestamp, into the
     /// call's playout at `owner`'s stream volume. Without a call's playout the sound is not heard.
     pub fn opus(&self, packet: &[u8], sequence: u16, rtp_time: u32) {
-        let Some(playout) = &self.audio.playout else {
+        let Some(audio) = &self.audio else {
             return;
         };
-        let owner = self.audio.owner;
+        let Some(playout) = &audio.playout else {
+            return;
+        };
+        let owner = audio.owner;
         if !self.announced.swap(true, Ordering::AcqRel) {
-            playout.announce_stream(owner, self.ssrc, self.audio.hub.stream_volume(owner));
+            playout.announce_stream(owner, self.ssrc, audio.hub.stream_volume(owner));
         }
         playout.push_stream_packet(owner, self.ssrc, sequence, rtp_time, packet);
     }

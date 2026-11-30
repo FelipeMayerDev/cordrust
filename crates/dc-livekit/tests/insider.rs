@@ -30,6 +30,7 @@ fn config() -> PublishConfig {
         base_url: BASE.to_owned(),
         room: ROOM.to_owned(),
         audio: true,
+        video_source: dc_livekit::VideoSource::Screen,
         width: WIDTH as u32,
         height: HEIGHT as u32,
         max_bitrate: 1_500_000,
@@ -166,6 +167,7 @@ async fn a_live_reaches_a_viewer_and_ends() {
     while (pictures < 30 || keyframes == 0 || sounds < 25) && Instant::now() < by {
         match next(&mut watched, by - Instant::now()).await {
             SubEvent::Connected => println!("viewer connected"),
+            SubEvent::Viewers { .. } => {}
             SubEvent::Track {
                 participant,
                 sid,
@@ -190,11 +192,10 @@ async fn a_live_reaches_a_viewer_and_ends() {
             }
             other => panic!("the viewer got {other:?}"),
         }
-        // The publisher's side goes on meanwhile; nothing but keyframe requests is expected there.
+        // The publisher sees keyframe requests and viewer changes while media flows.
         while let Ok(event) = published.try_recv() {
-            assert_eq!(
-                event,
-                Event::KeyframeRequested,
+            assert!(
+                matches!(event, Event::KeyframeRequested | Event::Viewers { .. }),
                 "the publisher got {event:?}"
             );
         }
@@ -216,9 +217,8 @@ async fn a_live_reaches_a_viewer_and_ends() {
         if event == Event::Ended {
             break;
         }
-        assert_eq!(
-            event,
-            Event::KeyframeRequested,
+        assert!(
+            matches!(event, Event::KeyframeRequested | Event::Viewers { .. }),
             "the publisher got {event:?}"
         );
     }
@@ -227,7 +227,7 @@ async fn a_live_reaches_a_viewer_and_ends() {
     loop {
         match next(&mut watched, by - Instant::now()).await {
             SubEvent::PublisherLeft => break,
-            SubEvent::Video { .. } | SubEvent::Audio { .. } | SubEvent::Track { .. } => {}
+            SubEvent::Video { .. } | SubEvent::Audio { .. } | SubEvent::Track { .. } | SubEvent::Viewers { .. } => {}
             other => panic!("the viewer got {other:?} before the publisher left"),
         }
     }

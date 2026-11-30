@@ -224,7 +224,7 @@ mod fix_youtube_embeds;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
 };
-mod fockytv;
+pub(super) mod fockytv;
 mod full_search_context;
 pub(in crate::ui) use full_search_context::{full_search_context, full_search_context_items};
 mod full_vc_pfp;

@@ -61,7 +61,7 @@ impl Capture {
         _fps: u32,
         _cancel: &AtomicBool,
         want: impl Fn() -> bool + Send + Sync + 'static,
-        mut deliver: impl FnMut(Frame) + Send + 'static,
+        deliver: impl FnMut(Frame) + Send + 'static,
         on_closed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -90,7 +90,18 @@ impl Capture {
             .is_none_or(std::thread::JoinHandle::is_finished)
     }
 
-    pub(crate) fn refresh(&self, _step: Stale) {}
+    pub(crate) fn pump_events(&self) {
+        // The capture thread runs its own PipeWire event loop.
+    }
+
+    pub(crate) fn is_source_alive(&self) -> bool {
+        !self.stop.load(Ordering::Acquire) && !self.finished()
+    }
+
+    pub(crate) fn refresh(&self, _step: Stale) -> bool {
+        // Reopening the portal would ask the user to pick a source again.
+        self.is_source_alive()
+    }
 }
 
 impl Drop for Capture {

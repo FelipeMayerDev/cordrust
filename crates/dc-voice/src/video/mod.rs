@@ -123,6 +123,16 @@ impl VideoHub {
             .is_some()
     }
 
+    /// Shows a locally captured camera picture in the call's camera tile.
+    pub fn camera_picture(&self, user: u64, picture: dc_media::Picture) {
+        self.deliver(RemoteFrame {
+            user,
+            source: VideoSource::Camera,
+            picture,
+            colour: dc_media::Colour::default(),
+        });
+    }
+
     pub(crate) fn deliver(&self, frame: RemoteFrame) {
         #[cfg(feature = "sim")]
         if let Some(tap) = self.tap.lock().unwrap_or_else(|e| e.into_inner()).clone() {

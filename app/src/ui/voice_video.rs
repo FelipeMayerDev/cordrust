@@ -463,6 +463,7 @@ impl Root {
         if self.call.is_none() {
             return;
         }
+        self.start_voice_tick(cx);
         let frames = self.video.frames.clone();
         frames.clear();
         self.video_release(cx);
@@ -502,6 +503,15 @@ impl Root {
         .detach();
     }
 
+    /// A native or FockyTV camera for a participant in this voice state.
+    pub(super) fn camera_in_voice_state(&self, state: &dc_state::VoiceState) -> bool {
+        state.self_video || self.call.as_ref().is_some_and(|call| {
+            call.channel == state.channel_id
+                && (call.fockytv_cameras.viewing(state.user_id)
+                    || (call.camera && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)))
+        })
+    }
+
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
     /// `Event::VideoState`), a stream is one we send or watch.
     fn video_source_live(&self, key: &Key) -> bool {
@@ -519,10 +529,11 @@ impl Root {
                 {
                     call.camera
                 } else {
-                    self.stores
-                        .voice_members(call.guild, call.channel)
-                        .iter()
-                        .any(|state| state.user_id == user && state.self_video)
+                    call.fockytv_cameras.viewing(user)
+                        || self.stores
+                            .voice_members(call.guild, call.channel)
+                            .iter()
+                            .any(|state| state.user_id == user && state.self_video)
                 }
             }
             VideoSource::Stream(owner) => self.video.streams.keys().any(|key| key.owner() == owner),
@@ -647,7 +658,7 @@ impl Root {
         let turning_on = self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted());
+            .is_some_and(|call| !call.camera_wanted());
         if turning_on && self.always_preview_video() {
             // "Always preview video": the modal opens first; its Turn On Camera calls `voice_camera_start`.
             self.open_camera_preview(cx);
@@ -661,7 +672,7 @@ impl Root {
         if self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted())
+            .is_some_and(|call| !call.camera_wanted())
         {
             self.voice_camera_toggle(cx);
         }
@@ -676,12 +687,18 @@ impl Root {
             return;
         };
         let controls = &call.controls;
-        if controls.camera_wanted() {
+        if call.fockytv_cameras.publishing() {
+            self.fockytv_camera_stop();
+        } else if controls.camera_wanted() {
             controls.set_camera(None);
         } else {
             let devices = dc_voice::camera_devices();
             let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
-            controls.set_camera(Some(device));
+            if self.fockytv_takes_go_live() {
+                self.fockytv_camera_start(device);
+            } else {
+                controls.set_camera(Some(device));
+            }
         }
         cx.notify();
     }
@@ -698,7 +715,7 @@ impl Root {
                     // `T` of VideoBackgroundStore (module 912630): video on in the channel with a background set.
                     call.used_background |= *camera && background;
                     if was != *camera {
-                        crate::sounds::play_event(if *camera { "camera_on" } else { "camera_off" });
+                        crate::sounds::play_event(super::voice_sounds::camera_sound(*camera));
                     }
                     let (guild, channel) = (call.guild, call.channel);
                     self.send_voice_state(guild, Some(channel));
@@ -777,7 +794,7 @@ impl Root {
         started: Started,
         cx: &mut Context<Self>,
     ) {
-        self.stream_start_with(source, started, None, cx);
+        self.stream_start_with(source, started, None, false, cx);
     }
 
     /// [`Self::stream_start`] as the replacement of a Go Live that was stopped for it, with what that one fed
@@ -787,6 +804,7 @@ impl Root {
         source: StreamSource,
         started: Started,
         carried: Option<Arc<dyn dc_voice::StreamMirror>>,
+        restarting: bool,
         cx: &mut Context<Self>,
     ) {
         let Some((me, session)) = self.stream_identity() else {
@@ -838,7 +856,7 @@ impl Root {
             // FockyTV on: the Go Live is captured here and goes only to FockyTV (the mirror), never to Discord.
             info!("stream: local (FockyTV)");
             if let Some(call) = &self.call {
-                let _ = self.requests.send(Request::StreamLocal {
+                let requested = self.requests.send(Request::StreamLocal {
                     key,
                     owner: me,
                     source,
@@ -846,6 +864,9 @@ impl Root {
                     controls: self.video.streams[&key].controls.clone(),
                     generation,
                 });
+                if requested.is_ok() && !restarting && !self.room(call.guild, channel).is_silent() {
+                    crate::sounds::play_event("stream_started");
+                }
             }
             cx.notify();
             return;
@@ -913,7 +934,7 @@ impl Root {
                         ..
                     }) = root.video.pending_restart.take()
                 {
-                    root.stream_start_with(source, started, mirror, cx);
+                    root.stream_start_with(source, started, mirror, true, cx);
                     root.vv.focus.tile = focus;
                 }
             });
@@ -1421,10 +1442,13 @@ impl Root {
     /// when our camera is on.
     pub(super) fn choose_camera(&mut self, id: String, cx: &mut Context<Self>) {
         crate::storage::set("audio.video_device", Value::String(id.clone()));
-        if let Some(call) = &self.call
-            && call.controls.camera_wanted()
-        {
-            call.controls.set_camera(Some(id));
+        if let Some(call) = &self.call {
+            if call.fockytv_cameras.publishing() {
+                self.fockytv_camera_stop();
+                self.fockytv_camera_start(id);
+            } else if call.controls.camera_wanted() {
+                call.controls.set_camera(Some(id));
+            }
         }
         cx.notify();
     }
@@ -1727,8 +1751,17 @@ impl Root {
                 ..
             }) = self.video.pending_restart.take()
         {
-            self.stream_start_with(source, started, mirror, cx);
+            self.stream_start_with(source, started, mirror, true, cx);
             self.vv.focus.tile = focus;
+        }
+    }
+
+    pub(super) fn fockytv_publisher_viewer_sound(&self, channel: u64, before: usize, after: usize) {
+        if self.video.streams.iter().any(|(key, live)| {
+            key.channel() == channel && live.local && live.last.role == Role::Send
+        }) && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+        {
+            crate::sounds::play_event(sound);
         }
     }
 
@@ -1749,6 +1782,14 @@ impl Root {
         else {
             return;
         };
+        if let StreamEvent::Viewers { before, after } = event {
+            if live.last.status == StreamStatus::Live
+                && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+            {
+                crate::sounds::play_event(sound);
+            }
+            return;
+        }
         if let StreamEvent::Quality { height, fps } = event {
             live.remote_quality = Some((height, fps));
             cx.notify();
