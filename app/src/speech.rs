@@ -159,8 +159,14 @@ impl Speech {
                             {
                                 flag.store(false, Ordering::SeqCst);
                             }
+                            Err(RecvTimeoutError::Timeout) => {
+                                if flag.load(Ordering::SeqCst) && !voice.is_speaking().unwrap_or(false)
+                                {
+                                    flag.store(false, Ordering::SeqCst);
+                                }
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
             })

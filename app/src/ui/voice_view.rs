@@ -863,7 +863,8 @@ impl Root {
             let is_me = Some(state.user_id) == me;
             let video = state.self_video || (is_me && own_camera);
             let stream = self.video_stream_of(state.user_id);
-            let going_live = state.self_stream || stream.is_some();
+            let going_live =
+                state.self_stream || stream.is_some() || self.fockytv_live(state.user_id).is_some();
             let local_mute = self
                 .context
                 .mix
@@ -2492,7 +2493,9 @@ impl Root {
             .stores
             .voice_members(guild, channel)
             .iter()
-            .any(|state| state.self_stream && Some(state.user_id) != me);
+            .any(|state| {
+                (state.self_stream || self.fockytv_live(state.user_id).is_some()) && Some(state.user_id) != me
+            });
         let height = if small { 32. } else { 40. };
         let button = |id: &'static str| {
             div()

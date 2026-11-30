@@ -4,7 +4,10 @@
 //! rate changes folded into the encode loop. Transport, encryption and the epoch handshakes are not part of this crate.
 
 use super::audio::{AudioCapture, AudioChunk};
+#[cfg(windows)]
 use super::capture::{Capture, Frame, stale_step};
+#[cfg(target_os = "linux")]
+use super::portal::{Capture, Frame, stale_step};
 use super::{LocalSink, Settings, thumbnail_from};
 use crate::convert::{Chroma, PixelOrder, Raw, SourceMeta, downscale_rgba, to_yuv420_vec};
 use crate::encode::{Backend, Config, Content, Encoder, Profile};
@@ -138,7 +141,17 @@ impl Worker {
         }
         if settings.audio {
             let pid = match settings.source {
-                super::SourceId::Window(handle) => super::enumerate::window_pid(handle),
+                super::SourceId::Window(handle) => {
+                    #[cfg(windows)]
+                    match handle {
+                        _ => super::enumerate::window_pid(handle),
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = handle;
+                        None
+                    }
+                }
                 super::SourceId::Display(_) => None,
             };
             let own = std::process::id();
@@ -347,6 +360,7 @@ fn run(
     started: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let _unthrottled = crate::throttle::Guard::acquire();
+    let _gpu = crate::throttle::GpuPriority::acquire();
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
     let gate = state.clone();
     let want = move || {

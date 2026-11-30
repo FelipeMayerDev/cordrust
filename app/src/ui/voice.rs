@@ -1103,7 +1103,7 @@ impl Root {
             self.stores
                 .voice_members(call.guild, call.channel)
                 .into_iter()
-                .filter(|state| state.self_stream)
+                .filter(|state| self.goes_live(state))
                 .map(|state| state.user_id)
                 .collect(),
         )
@@ -2020,6 +2020,23 @@ impl Root {
                                     .into_any_element(),
                                 }
                             })
+.children(
+                                        crate::plugins::fockytv::presence_of(&user.username).map(
+                                            |insider| {
+                                                div()
+                                                    .flex_none()
+                                                    .ml(px(4.))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight(700.))
+                                                    .text_color(if insider {
+                                                        gpui::rgb(0xa855f7)
+                                                    } else {
+                                                        color("--text-brand")
+                                                    })
+                                                    .child("[FTV]")
+                                            },
+                                        ),
+                                    ))
                             .children(timer_under),
                     )
                     .children(buttons_left)
@@ -2044,7 +2061,7 @@ impl Root {
                             "--channels-default",
                         ))
                     })
-                    .when(state.self_stream, |this| {
+                    .when(self.goes_live(state), |this| {
                         this.child(
                             div()
                                 .h(px(16.))

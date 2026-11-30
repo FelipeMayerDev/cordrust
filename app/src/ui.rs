@@ -1537,6 +1537,7 @@ pub struct Root {
     /// Lets the system-wide push to talk hook (another thread) reach the window.
     updates: UnboundedSender<Update>,
     /// The system-wide push to talk hook, while connected to voice in push to talk mode.
+    #[cfg(windows)]
     ptt_hook: Option<dc_hotkey::Hook>,
     /// Global Raw Input mouse listener while recording a voice, keybind, or clip shortcut.
     mouse_record_tap: Option<dc_hotkey::MouseTap>,
@@ -2177,6 +2178,7 @@ impl Root {
             panel: voice_panel::PanelState::default(),
             soundboard: soundboard::Board::new(),
             updates,
+            #[cfg(windows)]
             ptt_hook: None,
             mouse_record_tap: None,
             ptt_down: false,
@@ -2533,6 +2535,16 @@ impl Root {
             Update::NotificationClicked(channel) => self.open_notification_channel(channel, cx),
             Update::Tray(action) => self.tray_action(action, cx),
             Update::Updater => cx.notify(),
+            // Not in the pinned client: what became of FockyTV's live of a Go Live of ours.
+            Update::PluginFockyTv(notice) => self.plugin_fockytv_notify(*notice, cx),
+            Update::PluginFockyTvFell => self.stream_stop(cx),
+            Update::PluginFockyTvPresence => cx.notify(),
+            // Not in the pinned client: a sound of FockyTV's live watch room, addressed to us.
+            Update::PluginFockyTvSound {
+                sound_id,
+                volume,
+                from,
+            } => self.plugin_fockytv_sound(sound_id, volume, from, cx),
             Update::SpotifySocket { account, connected } => {
                 self.stores
                     .spotify
@@ -2674,7 +2686,15 @@ impl Root {
                 self.better_backreading_on_dispatch(&name, &data);
                 self.unread_notice_event(&name, &data);
                 match name.as_str() {
-                    "READY" => crate::start_trace::took("dur_ready_dispatch", dispatching),
+                    "READY" => {
+                        crate::start_trace::took("dur_ready_dispatch", dispatching);
+                        // Not in the pinned client: FockyTV's `[FTV]` presence poll, as the user READY named.
+                        if let Some(me) = self.stores.current_user.as_ref() {
+                            let _ = self
+                                .requests
+                                .send(crate::net::Request::PluginFockyTvPresence(me.username.clone()));
+                        }
+                    }
                     "READY_SUPPLEMENTAL" => {
                         crate::start_trace::took("dur_supp_dispatch", dispatching)
                     }
@@ -6118,6 +6138,11 @@ impl Root {
     /// For test scripts: where the app is now.
     #[cfg(feature = "capture")]
     pub fn describe(&self, cx: &App) -> String {
+        // The push to talk hook is a Windows system hook; elsewhere there is none.
+        #[cfg(windows)]
+        let ptt_hooked = self.ptt_hook.is_some();
+        #[cfg(not(windows))]
+        let ptt_hooked = false;
         let composer = self.composer.read(cx).text();
         let add_friend = self
             .add_friend
@@ -6171,11 +6196,7 @@ impl Root {
             },
         ) + &format!(" voice_settings=[{}]", self.voice.describe())
             + &format!(" video=[{}]", self.video.describe())
-            + &format!(
-                " sounds={:?} ptt_hook={}",
-                crate::sounds::played(),
-                self.ptt_hook.is_some()
-            )
+            + &format!(" sounds={:?} ptt_hook={}", crate::sounds::played(), ptt_hooked)
     }
 
     /// Keys the focused composer answers itself: Escape drops the reply, Up in an empty field edits the last message
@@ -15128,7 +15149,7 @@ impl Render for Root {
         if changed(&mut self.prepared.badge, self.data_revision) {
             self.refresh_notification_badge_soon(cx);
         }
-        self.tray_runtime.attach(window);
+        self.tray_runtime.attach(window, cx);
         self.restore_slowmode_draft(cx);
         set_saturation(self.saturation_factor());
         // The composer styles typed markdown unless the legacy input is on or the preview is off (module 814390).
@@ -17690,7 +17711,7 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
         this.start_inventory_idle_timer(cx);
         this.notification_runtime.attach(window);
         this.refresh_notification_badge();
-        this.tray_runtime.attach(window);
+        this.tray_runtime.attach(window, cx);
         let mut activation = ActivationTracker::new(initial_active, Instant::now());
         cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();

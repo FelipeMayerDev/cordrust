@@ -383,6 +383,7 @@ pub(in crate::ui) struct State {
     select_for: String,
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
+    #[cfg(windows)]
     hooks: Vec<(String, dc_hotkey::Hook)>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
@@ -439,6 +440,10 @@ impl Root {
     /// The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
     /// real keyboard) and none while a shortcut is being recorded.
     pub(in crate::ui) fn kb_sync_hooks(&mut self) {
+        // The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
+        // real keyboard) and none while a shortcut is being recorded.
+        #[cfg(windows)]
+        {
         let wanted: Vec<(String, Vec<[u32; 3]>)> = if storage::is_capture_run()
             || self.settings_extra.kb.recording.is_some()
             || self.voice_is_recording()
@@ -480,9 +485,8 @@ impl Root {
                 Err(error) => tracing::warn!("keybind hook not started: {error}"),
             }
         }
-        #[cfg(not(windows))]
-        let _ = &wanted;
         self.settings_extra.kb.hooks = kept;
+        }
     }
 
     /// The Soundboard Keybind modal (module 29681), from the soundboard's TIP line: the keybinds are off while it is
@@ -681,14 +685,18 @@ impl Root {
             } else {
                 self.settings_extra.kb.active.remove(&keybind.id);
             }
-            // With a hook running the hook reports it, with the window's keys included.
-            if !self
+            // With a hook running the hook reports it, with the window's keys included. The system hook is
+            // Windows-only; elsewhere the window's keys are the whole story.
+            #[cfg(windows)]
+            let hooked = self
                 .settings_extra
                 .kb
                 .hooks
                 .iter()
-                .any(|(hooked, _)| *hooked == keybind.id)
-            {
+                .any(|(hooked, _)| *hooked == keybind.id);
+            #[cfg(not(windows))]
+            let hooked = false;
+            if !hooked {
                 edges.push((keybind.id.clone(), down));
             }
         }

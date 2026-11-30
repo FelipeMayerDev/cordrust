@@ -745,6 +745,12 @@ impl VideoSender {
         moved
     }
 
+    /// Whether Discord's far end has answered with transport-wide feedback: without it nobody watches the stream on
+    /// Discord, and the estimate is only the start value.
+    pub fn has_feedback(&self) -> bool {
+        self.feedback_seen
+    }
+
     /// Drops everything in flight: the encryption epoch changed, or the pacer stalled.
     pub fn clear(&mut self) {
         self.pacer.clear();

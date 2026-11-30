@@ -3,8 +3,9 @@
 //!
 //! Capture is Windows Graphics Capture over the `windows` crate, the encoder is Media Foundation hardware H.264 with
 //! openh264 as the fallback, and the audio is WASAPI process loopback: the shared window's process tree only, or for a
-//! display everything but this process tree. Other platforms
-//! compile to stubs that return [`crate::Error::Unsupported`].
+//! display everything but this process tree. On Linux the picture comes from the desktop portal and the audio from
+//! PipeWire, everything but this process tree. Other platforms compile to stubs that return
+//! [`crate::Error::Unsupported`].
 
 pub mod audio;
 mod settings;
@@ -14,7 +15,9 @@ mod sources;
 mod capture;
 #[cfg(windows)]
 mod enumerate;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod portal;
+#[cfg(any(windows, target_os = "linux"))]
 mod worker;
 
 use crate::convert::{PixelOrder, Raw, downscale_rgba};
@@ -27,7 +30,7 @@ pub use settings::{
     StreamQuality, max_bitrate, offered_frame_rates, offered_resolutions, output_size, preset_box,
     required_quality, software_rate_change,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use worker::{PREVIEW_WIDTH, Worker};
 
 /// Receives every picture the share's encoder takes, as the encoder takes it (NV12 or I420 at the share's size), for
@@ -53,9 +56,19 @@ pub fn sources() -> Result<Vec<Source>> {
     enumerate::sources()
 }
 
+/// The Linux share asks the desktop portal what to share when it starts: the picker here holds
+/// one entry for the whole screen, at a nominal shape (the portal's own dialog does the choosing,
+/// and the letterbox fits whatever it comes back as).
 #[cfg(not(windows))]
 pub fn sources() -> Result<Vec<Source>> {
-    Err(Error::Unsupported("screen sources"))
+    Ok(vec![Source {
+        id: SourceId::Display(u64::MAX),
+        name: "Whole screen (the system asks what to share)".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 0,
+        icon: None,
+    }])
 }
 
 /// Current dimensions of a capturable window handle without re-enumerating all sources.
@@ -104,11 +117,11 @@ pub(crate) fn thumbnail_from(
     )
 }
 
-/// The share worker is Windows-only for now.
-#[cfg(not(windows))]
+/// The share worker has no capture on platforms without one yet.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct Worker(());
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Worker {
     pub fn start(
         _settings: Settings,

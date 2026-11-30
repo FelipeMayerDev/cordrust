@@ -1482,6 +1482,8 @@ impl Root {
             return;
         }
         // While the system-wide hook runs it reports the keybind itself, with the window's keys included.
+        // The system hook is Windows-only.
+        #[cfg(windows)]
         if self.ptt_hook.is_some() {
             self.sync_ptt_hook();
             return;
@@ -1576,7 +1578,8 @@ impl Root {
             && stored.effective().push_to_talk
             && !stored.shortcut.is_empty();
         if !wanted {
-            // Stopping lets go of push to talk (`on_change(false)`).
+            // Stopping lets go of push to talk (`on_change(false)`). The system hook is Windows-only.
+            #[cfg(windows)]
             if let Some(hook) = self.ptt_hook.take() {
                 hook.stop();
                 self.ptt_held_changed(false);
@@ -1637,6 +1640,8 @@ impl Root {
 
     /// The window lost the focus with no hook to see the keys: nothing may stay held.
     pub(in crate::ui) fn release_push_to_talk_on_blur(&mut self) {
+        // No system hook, no held key to let go of.
+        #[cfg(windows)]
         if self.ptt_hook.is_some() {
             return;
         }

@@ -1,0 +1,23 @@
+[package]
+name = "dc-whip"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# Publishing an H.264 video track and an Opus audio track to a WHIP endpoint (RFC 9725) over WebRTC, and ending the
+# session. No dependencies on the rest of the tree: one Tokio task drives a sans-io WebRTC instance (str0m) and the
+# endpoint's two HTTP requests. The same media loop also answers a viewer's own offer, peer to peer.
+
+[dependencies]
+if-addrs.workspace = true
+reqwest.workspace = true
+str0m.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The tests print what the publisher and str0m did when DC_WHIP_LOG is set.
+tracing-subscriber.workspace = true
+# The `publish` example encodes its test pattern with gravecord's software encoder.
+openh264.workspace = true

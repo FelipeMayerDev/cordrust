@@ -330,6 +330,19 @@ impl Capture {
             Self::Sim(share) => share.source.take_preview(),
         }
     }
+    /// The test pattern's timed picture for the owner's tile (a share that is not `show_locally`), kept by the caller
+    /// for the thumbnails, since taking a preview consumes it.
+    fn preview_locally(&self, hub: &VideoHub, owner: u64) -> Option<dc_media::Picture> {
+        let picture = self.preview()?;
+        if hub.has_sink() {
+            hub.deliver(RemoteFrame {
+                user: owner,
+                source: VideoSource::Stream(owner),
+                picture: picture.clone(),
+            });
+        }
+        Some(picture)
+    }
     fn finished(&self) -> Option<String> {
         match self {
             Self::Screen(worker) => worker
@@ -363,18 +376,26 @@ fn stream_start_bitrate(max_bitrate: u32) -> u32 {
     }
 }
 
+/// The mirror, when there is one, sees every picture the capture makes, before the loop does: what the loop takes of
+/// them later is not its business.
 fn start_capture(
     source: StreamSource,
     frames: mpsc::Sender<EncodedFrame>,
     audio: mpsc::Sender<AudioChunk>,
     clips: dc_clips::Tap,
     dropped: Arc<AtomicBool>,
+    mirror: Option<Arc<dyn crate::StreamMirror>>,
 ) -> Result<Capture, &'static str> {
     // The clip buffer sees every picture and every chunk of audio the capture makes, before the loop does: it is a
     // second consumer of the stream's own encode (plan section 1.2). It does nothing while clipping is off.
     let video_tap = clips.clone();
+    let mirrored = mirror.is_some();
+    let video_mirror = mirror;
     let video = move |frame: EncodedFrame| {
         video_tap.push_video(&frame);
+        if let Some(mirror) = &video_mirror {
+            mirror.video(&frame);
+        }
         if frames.try_send(frame).is_err() {
             dropped.store(true, Ordering::Release);
         }
@@ -386,7 +407,7 @@ fn start_capture(
     };
     match source {
         StreamSource::Screen(settings) => {
-            let start = settings.overrides.start_bitrate.map_or_else(
+            let start = if mirrored { settings.bitrate } else { settings.overrides.start_bitrate.map_or_else(
                 || stream_start_bitrate(settings.bitrate),
                 |s| {
                     s.clamp(
@@ -394,7 +415,7 @@ fn start_capture(
                         settings.bitrate,
                     )
                 },
-            );
+            ) };
             #[cfg(windows)]
             let worker = screen::Worker::start_at(settings, start, video, sound);
             #[cfg(not(windows))]
@@ -485,13 +506,48 @@ const HOLD_AT: usize = 2;
 /// Longest stream audio backlog before the oldest frame goes.
 const AUDIO_BACKLOG: usize = 1920 * 6;
 
+/// The share's sound encoder. Soundshare: at least 128 kb/s (`handleSoundshare`, module 31595) with in-band FEC
+/// (`fec: true` in the same module's transport options), full complexity, stereo music.
+fn stream_audio_encoder() -> Result<Encoder, &'static str> {
+    let fail = |_| "Stream audio encoder configuration failed";
+    let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio).map_err(fail)?;
+    encoder.set_bitrate(Bitrate::Bits(128_000)).map_err(fail)?;
+    encoder.set_complexity(10).map_err(fail)?;
+    encoder.set_inband_fec(true).map_err(fail)?;
+    encoder.set_packet_loss_perc(10).map_err(fail)?;
+    Ok(encoder)
+}
+
+/// What the mirror asks of the capture: a keyframe, and a thumbnail cut from `last_preview` when the capture does not
+/// hand its pictures to the tile itself.
+fn serve_mirror(
+    mirror: &dyn crate::StreamMirror,
+    capture: &Capture,
+    shown_locally: bool,
+    last_preview: &Option<dc_media::Picture>,
+) {
+    if mirror.take_keyframe_request() {
+        capture.force_keyframe();
+    }
+    if mirror.take_preview_request() {
+        let picture = if shown_locally {
+            capture.preview()
+        } else {
+            last_preview.clone()
+        };
+        if let Some(jpeg) = picture.as_ref().and_then(jpeg_thumbnail) {
+            mirror.preview(jpeg);
+        }
+    }
+}
+
 /// Drops a watched stream's audio queue, playout slot, and stream telemetry when its connection ends.
-struct ForgetAudio {
-    hub: VideoHub,
-    playout: Option<Arc<CallPlayout>>,
-    owner: u64,
-    audio_queue: u64,
-    stream_key: String,
+pub(crate) struct ForgetAudio {
+    pub hub: VideoHub,
+    pub playout: Option<Arc<CallPlayout>>,
+    pub owner: u64,
+    pub audio_queue: u64,
+    pub stream_key: String,
 }
 
 impl Drop for ForgetAudio {
@@ -507,10 +563,96 @@ impl Drop for ForgetAudio {
     }
 }
 
+/// A Go Live share with no Discord connection: the capture and encode of a sender, every picture and every Opus packet
+/// going to `mirror` only (FockyTV publishes them to its own server). The owner's tile and the mirror's keyframe and
+/// thumbnail requests are served as `run` serves them; nothing is pacing, encrypting or uploading previews, so the
+/// capture is never held and its rate stays the share's own (`start_capture` with a mirror). Ends with the capture
+/// (`SCREEN_CAPTURE_ENDED`, an [`ended_locally`] reason) or when the controls stop. `audio` is the capture's sound
+/// channel, a parameter so a test can feed the test pattern, which has none.
+pub(crate) async fn share_locally(
+    source: StreamSource,
+    owner: u64,
+    mut controls: watch::Receiver<StreamControlState>,
+    mirror: Option<Arc<dyn crate::StreamMirror>>,
+    hub: VideoHub,
+    (audio_send, mut sound): (mpsc::Sender<AudioChunk>, mpsc::Receiver<AudioChunk>),
+    events: &mpsc::UnboundedSender<StreamEvent>,
+) -> Result<DisconnectReason, &'static str> {
+    if controls.borrow_and_update().stop {
+        return Ok(DisconnectReason::Requested);
+    }
+    let mut encoder = stream_audio_encoder()?;
+    // Only the first keyframe is looked at here (Live): the mirror took every picture before this queue.
+    let (frame_send, mut frames) = mpsc::channel::<EncodedFrame>(FRAME_QUEUE);
+    let tap = dc_clips::recorder().attach();
+    let _clip_guard = dc_clips::TapGuard(tap.clone());
+    let capture_mirror = mirror.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        let dropped = Arc::new(AtomicBool::new(false));
+        start_capture(source, frame_send, audio_send, tap, dropped, capture_mirror)
+    })
+    .await
+    .map_err(|_| "Capture task failed")??;
+    let shown_locally = capture.show_locally(hub.clone(), owner);
+    let _ = events.send(StreamEvent::Connected);
+    let mut live = false;
+    let mut last_preview = None;
+    let mut local_preview_at = Instant::now();
+    let mut pending_audio: VecDeque<f32> = VecDeque::new();
+    let mut encoded = [0u8; 1275];
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            changed = controls.changed() => {
+                if changed.is_err() || controls.borrow().stop {
+                    return Ok(DisconnectReason::Requested);
+                }
+            }
+            Some(frame) = frames.recv() => {
+                if frame.keyframe && !live {
+                    live = true;
+                    let _ = events.send(StreamEvent::Live { privacy_code: None });
+                }
+            }
+            Some(chunk) = sound.recv() => {
+                pending_audio.extend(chunk.samples);
+                while pending_audio.len() > AUDIO_BACKLOG {
+                    pending_audio.drain(..1920);
+                }
+                while pending_audio.len() >= 1920 {
+                    let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
+                    let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Stream audio encoding failed")?;
+                    if let Some(mirror) = &mirror {
+                        mirror.opus(&encoded[..length]);
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if let Some(reason) = capture.finished() {
+                    debug!(reason, "local share capture ended");
+                    return Err(SCREEN_CAPTURE_ENDED);
+                }
+                if let Some(mirror) = &mirror {
+                    serve_mirror(mirror.as_ref(), &capture, shown_locally, &last_preview);
+                }
+                let now = Instant::now();
+                if !shown_locally && now >= local_preview_at {
+                    local_preview_at = now + LOCAL_PREVIEW_INTERVAL;
+                    if let Some(picture) = capture.preview_locally(&hub, owner) {
+                        last_preview = Some(picture);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(
     join: StreamJoin,
     source: Option<StreamSource>,
     mut controls: watch::Receiver<StreamControlState>,
+    mirror: Option<Arc<dyn crate::StreamMirror>>,
     hub: VideoHub,
     events: mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<DisconnectReason, &'static str> {
@@ -626,18 +768,7 @@ pub(crate) async fn run(
     let mut sent_keyframe = false;
     let mut pending_audio: VecDeque<f32> = VecDeque::new();
     let mut audio_encoder = match sending {
-        true => {
-            // Soundshare: at least 128 kb/s (`handleSoundshare`, module 31595) with in-band FEC (`fec: true` in the
-            // same module's transport options), full complexity, stereo music.
-            let fail = |_| "Stream audio encoder configuration failed";
-            let mut encoder =
-                Encoder::new(48_000, Channels::Stereo, Application::Audio).map_err(fail)?;
-            encoder.set_bitrate(Bitrate::Bits(128_000)).map_err(fail)?;
-            encoder.set_complexity(10).map_err(fail)?;
-            encoder.set_inband_fec(true).map_err(fail)?;
-            encoder.set_packet_loss_perc(10).map_err(fail)?;
-            Some(encoder)
-        }
+        true => Some(stream_audio_encoder()?),
         false => None,
     };
     let mut audio_sequence: u16 = rand::random();
@@ -937,6 +1068,8 @@ pub(crate) async fn run(
                         let (frames, audio, dropped) = (frame_send.clone(), audio_send.clone(), dropped.clone());
                         let tap = dc_clips::recorder().attach();
                         _clip_guard = Some(dc_clips::TapGuard(tap.clone()));
+                        // The mirror is the sender's from when its capture starts, until the stream ends.
+                        let mirror = mirror.clone();
                         #[cfg(feature = "sim")]
                         let simulated = crate::sim::active().then(|| crate::sim::plan(&join.session_id));
                         capture_task = Some(tokio::task::spawn_blocking(move || {
@@ -944,7 +1077,7 @@ pub(crate) async fn run(
                             if let Some(plan) = simulated {
                                 return start_simulated_capture(plan, source, frames, audio, dropped);
                             }
-                            start_capture(source, frames, audio, tap, dropped)
+                            start_capture(source, frames, audio, tap, dropped, mirror)
                         }));
                     }
                     if capture_task.as_ref().is_some_and(|task| task.is_finished()) {
@@ -1005,8 +1138,11 @@ pub(crate) async fn run(
                             capture.force_keyframe();
                         }
                     }
+                    // With a mirror and no Discord viewer, Discord's estimate is its start value (~2 Mb/s), not a
+                    // measure: the mirror's viewers keep the share's own rate until someone on Discord answers.
                     if let (Some(sender), Some(capture)) = (sender.as_mut(), &capture)
                         && let Some(bitrate) = sender.tick_rate(now)
+                        && (mirror.is_none() || sender.has_feedback())
                     {
                         capture.set_bitrate(bitrate);
                         debug!(bitrate, "stream bit rate steered");
@@ -1017,6 +1153,12 @@ pub(crate) async fn run(
                     {
                         capture.force_keyframe();
                     }
+                    // What the mirror asks of the capture: a keyframe, when what it has is no use to its own viewers (its
+                    // session may be up before Discord's is secure, and opens on a keyframe from then on), and a
+                    // thumbnail when its owner wants one. Neither waits for Discord's connection.
+                    if let (Some(mirror), Some(capture)) = (mirror.as_ref(), capture.as_ref()) {
+                        serve_mirror(mirror.as_ref(), capture, shown_locally, &last_preview);
+                    }
                     // System audio: stereo 20 ms frames into Opus, DAVE, soundshare.
                     while let Ok(chunk) = sound.try_recv() {
                         pending_audio.extend(chunk.samples);
@@ -1025,57 +1167,62 @@ pub(crate) async fn run(
                         pending_audio.drain(..1920);
                     }
                     // Every whole frame the capture has delivered goes now. One frame per tick let the backlog grow with
-                    // each late tick and with the device clock running ahead of ours, until the oldest 20 ms was cut.
+                    // each late tick and with the device clock running ahead of ours, until the oldest 20 ms was cut. The
+                    // mirror takes every packet as it leaves the encoder, whether Discord's connection is secure or not:
+                    // its live is its own session, and it cannot wait for the soundshare's security to be told so.
                     let audio_open = secure && !controls.borrow().paused && sent_keyframe;
-                    while audio_open && pending_audio.len() >= 1920 {
-                        let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
-                        if !audio_speaking {
-                            if !resuming {
-                                text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
-                            }
-                            audio_speaking = true;
+                    while pending_audio.len() >= 1920 {
+                        // Neither side wants it yet: Discord is not taking the stream's sound, and no mirror is attached.
+                        if !audio_open && mirror.is_none() {
+                            pending_audio.drain(..1920);
+                            continue;
                         }
+                        let stereo: Vec<f32> = pending_audio.drain(..1920).collect();
                         let encoder = audio_encoder.as_mut().ok_or("Stream audio encoder missing")?;
                         let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Stream audio encoding failed")?;
-                        let data = dave.encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &encoded[..length]).map_err(|_| "DAVE stream audio encryption failed")?.into_owned();
-                        let header = rtp::header(audio_sequence, audio_timestamp, ssrc);
-                        if let Some(crypto) = transport.as_mut() {
-                            let wire = crypto.seal_soundshare(&header, &data, now)?;
-                            if let Some(socket) = &udp {
-                                if udp_failures.send(socket, &wire, "Stream audio UDP send failed").is_err() {
-                                    if let Some(peer) = udp_peer
-                                        && let Some(fresh_udp) = rebind_udp(peer).await
-                                    {
-                                        debug!("stream audio UDP send outage triggered fast UDP reconnect");
-                                        udp = Some(fresh_udp);
-                                        udp_failures.reset();
-                                    } else {
-                                        return Err("Stream audio UDP send failed");
+                        // The mirror takes the packet as it left the encoder; Discord's is encrypted below.
+                        if let Some(mirror) = &mirror {
+                            mirror.opus(&encoded[..length]);
+                        }
+                        if audio_open {
+                            if !audio_speaking {
+                                if !resuming {
+                                    text_or_resume(&mut ws, &mut reconnect, transport.is_some(), signal::speaking_flags(2, ssrc)).await?;
+                                }
+                                audio_speaking = true;
+                            }
+                            let data = dave.encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &encoded[..length]).map_err(|_| "DAVE stream audio encryption failed")?.into_owned();
+                            let header = rtp::header(audio_sequence, audio_timestamp, ssrc);
+                            if let Some(crypto) = transport.as_mut() {
+                                let wire = crypto.seal_soundshare(&header, &data, now)?;
+                                if let Some(socket) = &udp {
+                                    if udp_failures.send(socket, &wire, "Stream audio UDP send failed").is_err() {
+                                        if let Some(peer) = udp_peer
+                                            && let Some(fresh_udp) = rebind_udp(peer).await
+                                        {
+                                            debug!("stream audio UDP send outage triggered fast UDP reconnect");
+                                            udp = Some(fresh_udp);
+                                            udp_failures.reset();
+                                        } else {
+                                            return Err("Stream audio UDP send failed");
+                                        }
                                     }
+                                    outbound_audio_packets += 1;
+                                    outbound_audio_bytes += wire.len() as u64;
+                                    outbound_audio_frames += 1;
                                 }
                                 outbound_audio_packets += 1;
                                 outbound_audio_bytes += wire.len() as u64;
                                 outbound_audio_frames += 1;
                                 last_audio_timestamp = audio_timestamp;
                             }
+                            audio_sequence = audio_sequence.wrapping_add(1);
+                            audio_timestamp = audio_timestamp.wrapping_add(rtp::FRAME_SAMPLES);
                         }
-                        audio_sequence = audio_sequence.wrapping_add(1);
-                        audio_timestamp = audio_timestamp.wrapping_add(rtp::FRAME_SAMPLES);
-                    }
-                    if !secure {
-                        pending_audio.clear();
                     }
                     if !shown_locally && now >= local_preview_at && let Some(capture) = &capture {
                         local_preview_at = now + LOCAL_PREVIEW_INTERVAL;
-                        if let Some(picture) = capture.preview() {
-                            if hub.has_sink() {
-                                hub.deliver(RemoteFrame {
-                                    user: owner,
-                                    source: VideoSource::Stream(owner),
-                                    picture: picture.clone(),
-                                    colour: dc_media::Colour::default(),
-                                });
-                            }
+                        if let Some(picture) = capture.preview_locally(&hub, owner) {
                             last_preview = Some(picture);
                         }
                     }
@@ -2035,6 +2182,70 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts what a share hands its mirror, and asks for a thumbnail when told to.
+    #[derive(Default)]
+    struct CountingMirror {
+        pictures: std::sync::atomic::AtomicUsize,
+        opus: std::sync::atomic::AtomicUsize,
+        previews: std::sync::atomic::AtomicUsize,
+        want_preview: AtomicBool,
+    }
+
+    impl crate::StreamMirror for CountingMirror {
+        fn video(&self, _: &EncodedFrame) {
+            self.pictures.fetch_add(1, Ordering::Relaxed);
+        }
+        fn opus(&self, packet: &[u8]) {
+            assert!(!packet.is_empty());
+            self.opus.fetch_add(1, Ordering::Relaxed);
+        }
+        fn take_keyframe_request(&self) -> bool {
+            false
+        }
+        fn take_preview_request(&self) -> bool {
+            self.want_preview.swap(false, Ordering::AcqRel)
+        }
+        fn preview(&self, jpeg: Vec<u8>) {
+            assert_eq!(&jpeg[..3], &[0xff, 0xd8, 0xff]);
+            self.previews.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_share_feeds_its_mirror_only_and_ends_when_stopped() {
+        let mirror = Arc::new(CountingMirror::default());
+        let (stop, state) = watch::channel(StreamControlState::default());
+        let (events, mut received) = mpsc::unbounded_channel();
+        let (audio_send, sound) = mpsc::channel(32);
+        // The test pattern has no sound: the test is its capture's.
+        let capture_sound = audio_send.clone();
+        let source = StreamSource::Synthetic {
+            width: 320,
+            height: 240,
+            fps: 30,
+            bitrate: 500_000,
+        };
+        let shared: Arc<dyn crate::StreamMirror> = mirror.clone();
+        let share = tokio::spawn(async move {
+            share_locally(source, 7, state, Some(shared), VideoHub::new(), (audio_send, sound), &events).await
+        });
+        for _ in 0..10 {
+            capture_sound.send(AudioChunk { samples: vec![0.1; 1920] }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The test pattern's tile picture is cut every 200 ms; the thumbnail is made from it.
+        mirror.want_preview.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.send_modify(|state| state.stop = true);
+        assert_eq!(share.await.unwrap(), Ok(DisconnectReason::Requested));
+        assert_eq!(received.recv().await, Some(StreamEvent::Connected));
+        assert_eq!(received.recv().await, Some(StreamEvent::Live { privacy_code: None }));
+        assert_eq!(received.recv().await, None, "no preview for Discord, and nothing else");
+        assert!(mirror.pictures.load(Ordering::Relaxed) >= 5);
+        assert_eq!(mirror.opus.load(Ordering::Relaxed), 10);
+        assert_eq!(mirror.previews.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn thumbnails_fit_512_by_288_and_are_jpeg() {
