@@ -274,6 +274,8 @@ impl Shell {
     /// `offline` (a `--login <state>` capture) starts no controller: nothing reaches the network, and the state shown
     /// is the one the preview set.
     fn show_login(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        crate::ui::stop_omarchy_theme();
         crate::ui::set_theme(dc_tokens::Theme::Darker);
         // The controller spawns its tasks on the current runtime.
         let guard = self.handle.enter();

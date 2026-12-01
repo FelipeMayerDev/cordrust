@@ -148,6 +148,7 @@ fn number_value(number: f64) -> Value {
 pub(crate) enum Origin {
     Vencord,
     Equicord,
+    Gravecord,
 }
 
 impl Origin {
@@ -155,6 +156,7 @@ impl Origin {
         match self {
             Origin::Vencord => "Vencord",
             Origin::Equicord => "Equicord",
+            Origin::Gravecord => "Gravecord",
         }
     }
 }
@@ -2329,6 +2331,16 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: false },
             },
         ],
+    },
+    #[cfg(target_os = "linux")]
+    Def {
+        id: "OmarchyTheme",
+        name: "OmarchyTheme",
+        description: "Follow Omarchy's active colors and light or dark mode as the desktop theme changes.",
+        origin: Origin::Gravecord,
+        source: "app/src/plugins/omarchy_theme.rs",
+        default_on: false,
+        settings: &[],
     },
     Def {
         id: "OpenInApp",

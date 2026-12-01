@@ -84,6 +84,7 @@ zstd.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { path = "../vendor/zed/crates/gpui_platform", features = ["wayland", "x11"] }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 tts = "0.26"

@@ -284,6 +284,8 @@ mod pins;
 mod plaintext_extensions;
 mod play_time;
 mod plugin_hooks;
+#[cfg(target_os = "linux")]
+pub(crate) use plugin_hooks::omarchy_theme::stop as stop_omarchy_theme;
 mod poll;
 mod popout_roles;
 mod profile;
@@ -495,6 +497,8 @@ struct Prepared {
     gif_favorites: Option<Vec<(String, String)>>,
     /// Whether the pointer was over the window at the last frame.
     window_hovered: Option<bool>,
+    #[cfg(target_os = "linux")]
+    omarchy_generation: usize,
 }
 
 /// Whether a step keyed by `now` has anything new to read since it last ran at `last`.
@@ -550,9 +554,15 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 pub(crate) fn color(name: &str) -> Rgba {
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
+    let theme = theme();
+    #[cfg(target_os = "linux")]
+    let desktop = || plugin_hooks::omarchy_theme::overlay(name, theme);
+    #[cfg(not(target_os = "linux"))]
+    let desktop = || None;
     let colour = settings::client_theme::overlay(name)
-        .or_else(|| settings::client_theme::high_contrast(name, theme()))
-        .unwrap_or_else(|| rgba(theme().color(name)));
+        .or_else(desktop)
+        .or_else(|| settings::client_theme::high_contrast(name, theme))
+        .unwrap_or_else(|| rgba(theme.color(name)));
     let factor = saturation();
     if factor < 1. {
         desaturated(colour, factor)
@@ -12465,7 +12475,27 @@ impl Render for Root {
         motion::begin_view(cx.entity_id());
         self.regions.ensure(&cx.entity(), cx);
         window.set_ui_zoom(self.zoom_factor(), cx);
+        #[cfg(target_os = "linux")]
+        plugin_hooks::omarchy_theme::observe(cx);
         self.sync_client_theme();
+        #[cfg(target_os = "linux")]
+        let omarchy_generation = {
+            let generation = plugin_hooks::omarchy_theme::generation();
+            if self.prepared.omarchy_generation != generation {
+                self.prepared.omarchy_generation = generation;
+                let editors = std::iter::once(&self.composer)
+                    .chain(self.editing.as_ref().map(|(_, editor)| editor));
+                for editor in editors {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_style(editor_style());
+                        cx.notify();
+                    });
+                }
+            }
+            generation
+        };
+        #[cfg(not(target_os = "linux"))]
+        let omarchy_generation = 0_usize;
         self.ui_scale.set(window.scale_factor());
         self.account_form_focus(window, cx);
         self.focus_new_dialog(window, cx);
@@ -12595,6 +12625,7 @@ impl Render for Root {
                     settings::client_theme::active().map(|swatch| swatch.name),
                     settings::client_theme::previewing(),
                     settings::client_theme::generation(),
+                    omarchy_generation,
                     self.pref_index(settings::prefs::TIME_FORMAT, 0),
                     dc_intl::generation(),
                     self.combined_sidebar_width().to_bits(),

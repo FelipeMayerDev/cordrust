@@ -121,6 +121,9 @@ gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/
 - **Settings:** plugin ids and setting names are the originals', so an Equicord or Vencord backup imports as it is
   (see [Backup & Restore](#backup--restore)).
 
+**Omarchy (Linux):** Enable **OmarchyTheme** under **Settings > Gravecord > Plugins** to follow the desktop colors
+and light or dark mode without restarting. This does not change account appearance settings.
+
 **Credit:** the behaviour of each port was read from the Vencord and Equicord sources (GPL-3.0-or-later, the same
 licence as gravecord), plus two user plugins. Each port names the original file it follows. Thanks to their authors
 and contributors.

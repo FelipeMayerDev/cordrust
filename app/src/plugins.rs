@@ -21,6 +21,8 @@ pub(crate) mod experiments;
 mod experiments_table;
 pub(crate) mod fockytv;
 pub(crate) mod gif_provider;
+#[cfg(target_os = "linux")]
+pub(crate) mod omarchy_theme;
 pub(crate) mod quoter;
 mod registry;
 pub(crate) mod sed_enhanced;
@@ -30,7 +32,7 @@ pub(crate) mod zip;
 pub(crate) mod zip_preview;
 
 pub(crate) use backup::{Report, export, import};
-pub(crate) use registry::{DEFS, Def, IDLE_SETTINGS, Kind, SHOWN_WHEN, Setting, def};
+pub(crate) use registry::{DEFS, Def, IDLE_SETTINGS, Kind, Origin, SHOWN_WHEN, Setting, def};
 pub(crate) use state::State;
 
 use std::cell::RefCell;
