@@ -648,13 +648,23 @@ fn list_devices() -> Result<Vec<CameraDevice>> {
             })
         })
         .collect();
-    // Keep backend identities distinct: virtual devices may share a friendly name.
+    // A physical camera is in both lists under the same PnP instance; DirectShow adds only the ones Media Foundation
+    // lacks (virtual cameras). Names are not compared: virtual devices may share a friendly name.
+    let in_mf: Vec<String> = devices.iter().filter_map(|device| pnp_instance(&device.id)).collect();
     devices.extend(
         ds.unwrap_or_default()
             .into_iter()
+            .filter(|device| pnp_instance(&device.id).is_none_or(|key| !in_mf.contains(&key)))
             .take(32usize.saturating_sub(devices.len())),
     );
     Ok(devices)
+}
+
+/// The device instance part of an `mf:` symbolic link or a `dshow:@device:pnp:` moniker, lowercased and without the
+/// interface class, which differs between the two (`\\?\usb#vid_..&pid_..#6&abc&0&0000#{class}\global`).
+fn pnp_instance(id: &str) -> Option<String> {
+    let path = id.split_once(r"\\?\")?.1.to_ascii_lowercase();
+    Some(path[..path.rfind("#{")?].to_owned())
 }
 
 fn selected_camera(cameras: Vec<IMFActivate>, selected: Option<DeviceRef<'_>>) -> R<Source> {
@@ -825,5 +835,19 @@ fn copy_sample(sample: &IMFSample, format: CaptureFormat) -> R<RawSample> {
             .Unlock()
             .map_err(|_| "Camera sample buffer could not be unlocked")?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pnp_instance;
+
+    #[test]
+    fn one_camera_in_both_backends_has_one_pnp_instance() {
+        let mf = r"mf:\\?\usb#vid_046d&pid_085e&mi_00#6&2f3a1b&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        let ds = r"dshow:@device:pnp:\\?\USB#VID_046D&PID_085E&MI_00#6&2F3A1B&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        assert_eq!(pnp_instance(mf), pnp_instance(ds));
+        assert!(pnp_instance(mf).is_some());
+        assert_eq!(pnp_instance(r"dshow:@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}"), None);
     }
 }

@@ -141,13 +141,14 @@ impl Root {
     ) -> Option<AnyElement> {
         let me = self.stores.current_user.as_ref().map(|me| me.id);
         let call = self.call.as_ref().map(|call| (call.guild, call.channel));
-        // `getVideoParticipants`, less the ones turned off locally (`ip`).
+        // `getVideoParticipants`, less the ones turned off locally (`ip`). Not in the pinned client: FockyTV cameras
+        // go through LiveKit with `self_video` off, so `camera_badge` counts them too.
         let cameras: Vec<Id> = call
             .map(|(guild, channel)| {
                 self.stores
                     .voice_members(guild, channel)
                     .into_iter()
-                    .filter(|state| state.self_video)
+                    .filter(|state| self.camera_badge(state))
                     .map(|state| state.user_id)
                     .collect()
             })
