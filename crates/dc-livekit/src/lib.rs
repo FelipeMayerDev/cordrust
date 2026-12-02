@@ -17,7 +17,7 @@
 
 mod signal;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +67,8 @@ pub struct PublishConfig {
     pub room: String,
     /// An Opus track beside the video.
     pub audio: bool,
+    /// The track's source as announced to LiveKit.
+    pub video_source: VideoSource,
     /// The picture's size, announced with the track.
     pub width: u32,
     pub height: u32,
@@ -78,11 +80,19 @@ pub struct PublishConfig {
     pub client: reqwest::Client,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSource {
+    Screen,
+    Camera,
+}
+
 /// What becomes of a publishing session. Every session ends with [`Event::Ended`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// ICE and DTLS are up on the publisher connection: media written from now on goes out.
     Connected,
+    /// The number of active subscribers changed.
+    Viewers { before: usize, after: usize },
     /// The server asked for a keyframe (a viewer joined, or lost the picture). Also kept for
     /// [`Handle::take_keyframe_request`].
     KeyframeRequested,
@@ -111,6 +121,8 @@ pub struct SubscribeConfig {
 pub enum SubEvent {
     /// ICE and DTLS are up on the subscriber connection.
     Connected,
+    /// The number of other active subscribers changed.
+    Viewers { before: usize, after: usize },
     /// A track's media started arriving, or its line now carries another track: what the frames named `sid` are.
     Track {
         participant: String,
@@ -306,6 +318,32 @@ impl Publisher {
 pub struct Subscriber;
 
 impl Subscriber {
+    /// Receives video directly from a WebRTC publisher. The caller exchanges complete SDP over its signaling channel.
+    pub fn direct(
+        on: tokio::runtime::Handle,
+        offer: tokio::sync::oneshot::Sender<String>,
+        answer: tokio::sync::oneshot::Receiver<String>,
+        events: mpsc::UnboundedSender<SubEvent>,
+    ) -> Arc<SubHandle> {
+        let (keyframe, keyframes) = mpsc::unbounded_channel();
+        let (stop, mut state) = stop_pair();
+        on.spawn(async move {
+            let direct = direct_video(offer, answer, &events, keyframes);
+            tokio::select! {
+                biased;
+                _ = until_stopped(&mut state.stopped) => {}
+                result = direct => {
+                    if let Err(error) = result {
+                        let _ = events.send(SubEvent::Failed(error));
+                    }
+                }
+            }
+            let _ = events.send(SubEvent::Ended);
+            state.finished.send_replace(true);
+        });
+        Arc::new(SubHandle { keyframe, stop })
+    }
+
     /// Joins `config.room` as a viewer, subscribed to everything in it. What arrives comes on `events`.
     pub fn start(
         on: tokio::runtime::Handle,
@@ -324,6 +362,53 @@ impl Subscriber {
             stopped.finished.send_replace(true);
         });
         Arc::new(SubHandle { keyframe, stop })
+    }
+}
+
+async fn direct_video(
+    send_offer: tokio::sync::oneshot::Sender<String>,
+    answer: tokio::sync::oneshot::Receiver<String>,
+    events: &mpsc::UnboundedSender<SubEvent>,
+    mut keyframes: mpsc::UnboundedReceiver<()>,
+) -> Result<(), Failure> {
+    const START_TIMEOUT: Duration = Duration::from_secs(6);
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut peer = Peer::open(viewer(), &JoinResponse::default()).await?;
+    let mut sdp = peer.rtc.sdp_api();
+    sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let (offer, pending) = sdp.apply().ok_or_else(|| Failure::Session("could not offer direct video".into()))?;
+    send_offer.send(offer.to_sdp_string()).map_err(|_| Failure::Disconnected)?;
+    let answer = tokio::time::timeout_at(deadline.into(), answer)
+        .await.map_err(|_| Failure::ConnectTimeout)?
+        .map_err(|_| Failure::Disconnected)?;
+    accept(&mut peer.rtc, pending, &answer)?;
+    let mut room = Room::default();
+    let mut out = Out::default();
+    let mut video_by = deadline;
+    let mut rtc = Vec::new();
+    peer.input(Input::Timeout(Instant::now()), &mut rtc).await?;
+    loop {
+        let was_connected = out.connected;
+        out.take(std::mem::take(&mut rtc))?;
+        if out.connected && !was_connected {
+            let _ = events.send(SubEvent::Connected);
+        }
+        for data in std::mem::take(&mut out.media) {
+            video_by = Instant::now() + START_TIMEOUT;
+            room.frame(&mut peer.rtc, data, events);
+        }
+        let wake = peer.wake(out.connected, deadline);
+        tokio::select! {
+            _ = tokio::time::sleep_until(video_by.into()) => return Err(Failure::ConnectTimeout),
+            _ = peer.socket.readable() => peer.receive(&mut rtc).await?,
+            _ = tokio::time::sleep_until(wake.into()) => {
+                peer.input(Input::Timeout(Instant::now()), &mut rtc).await?;
+            }
+            Some(()) = keyframes.recv() => {
+                room.request_keyframes(&mut peer.rtc);
+                peer.drain(&mut rtc).await?;
+            }
+        }
     }
 }
 
@@ -427,11 +512,13 @@ async fn publishing(
             config.width,
             config.height,
             config.max_bitrate,
+            config.video_source,
         ))
         .await?;
     if config.audio {
         signal.send(signal::add_audio(AUDIO_CID)).await?;
     }
+    let mut viewers = Viewers::new(join);
     let tracks = 1 + usize::from(config.audio);
     let published = async {
         let mut published = 0;
@@ -442,6 +529,9 @@ async fn publishing(
                     published += 1;
                 }
                 signal_response::Message::Leave(leave) => return Err(signal::left(&leave)),
+                signal_response::Message::Update(update) => {
+                    viewers.update(&update.participants);
+                }
                 _ => {}
             }
         }
@@ -493,6 +583,12 @@ async fn publishing(
                         signal_response::Message::Trickle(trickle) if trickle.target() == SignalTarget::Publisher => {
                             if let Some(candidate) = signal::candidate(&trickle) {
                                 peer.rtc.add_remote_candidate(candidate);
+                            }
+                            Ok(())
+                        }
+                        signal_response::Message::Update(update) => {
+                            if let Some((before, after)) = viewers.update(&update.participants) {
+                                let _ = events.send(Event::Viewers { before, after });
                             }
                             Ok(())
                         }
@@ -675,6 +771,7 @@ async fn watching(
 ) -> Result<(), Failure> {
     let mut peer = Peer::open(viewer(), join).await?;
     let mut room = Room::default();
+    let mut viewers = Viewers::new(join);
     for participant in &join.other_participants {
         room.update(participant);
     }
@@ -728,6 +825,11 @@ async fn watching(
                                 if room.update(participant) {
                                     let _ = events.send(SubEvent::PublisherLeft);
                                 }
+                            }
+                            if !room.publisher_left
+                                && let Some((before, after)) = viewers.update(&update.participants)
+                            {
+                                let _ = events.send(SubEvent::Viewers { before, after });
                             }
                             Ok(())
                         }
@@ -792,6 +894,45 @@ fn answer(rtc: &mut Rtc, sdp: &str) -> Result<String, Failure> {
         .accept_offer(offer)
         .map_err(|error| Failure::Session(format!("the offer could not be taken: {error}")))?;
     Ok(answer.to_sdp_string())
+}
+
+/// Active viewers in a LiveKit room, excluding this connection and the publisher.
+struct Viewers {
+    own_sid: Option<String>,
+    active: HashSet<String>,
+}
+
+impl Viewers {
+    fn new(join: &JoinResponse) -> Self {
+        let mut viewers = Self {
+            own_sid: join.participant.as_ref().map(|participant| participant.sid.clone()),
+            active: HashSet::new(),
+        };
+        viewers.update(&join.other_participants);
+        viewers
+    }
+
+    fn update(&mut self, participants: &[ParticipantInfo]) -> Option<(usize, usize)> {
+        let before = self.active.len();
+        for participant in participants {
+            if participant.identity == PUBLISHER_IDENTITY
+                || self.own_sid.as_ref() == Some(&participant.sid)
+            {
+                continue;
+            }
+            match participant.state() {
+                participant_info::State::Active => {
+                    self.active.insert(participant.sid.clone());
+                }
+                participant_info::State::Disconnected => {
+                    self.active.remove(&participant.sid);
+                }
+                _ => {}
+            }
+        }
+        let after = self.active.len();
+        (before != after).then_some((before, after))
+    }
 }
 
 /// What a viewer knows of the room: whose each track is, and which track each line carries.
@@ -1207,6 +1348,75 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_direct_subscriber_receives_camera_video_from_the_publisher() {
+        use openh264::{OpenH264API, encoder::{Encoder, EncoderConfig}, formats::YUVSlices};
+        use tokio::sync::oneshot;
+
+        let (offer, offered) = oneshot::channel();
+        let (answer, answered) = oneshot::channel();
+        let (watching, mut watched) = mpsc::unbounded_channel();
+        let viewer = Subscriber::direct(tokio::runtime::Handle::current(), offer, answered, watching);
+        let offer = tokio::time::timeout(Duration::from_secs(5), offered).await.unwrap().unwrap();
+        assert!(offer.contains("a=recvonly") && offer.contains("a=candidate:"));
+        assert!(!offer.contains("m=audio"));
+        let (publishing, mut published) = mpsc::unbounded_channel();
+        let (sdp, publisher) = dc_whip::Publisher::answer(
+            &offer, "camera test".to_owned(), None, publishing,
+        ).await.unwrap();
+        answer.send(sdp).unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                match published.recv().await.expect("publisher event") {
+                    dc_whip::Event::Connected { .. } => break,
+                    other => panic!("publisher failed before connecting: {other:?}"),
+                }
+            }
+        }).await.unwrap();
+        let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+        let y = [48u8; 32 * 32];
+        let uv = [128u8; 16 * 16];
+        let picture = YUVSlices::new((&y, &uv, &uv), (32, 32), (32, 16, 16));
+        let encoded = encoder.encode(&picture).unwrap().to_vec();
+        assert!(publisher.video(VideoFrame { data: encoded, timestamp: 0, keyframe: true }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match watched.recv().await.expect("viewer event") {
+                    SubEvent::Video { codec: VideoCodec::H264, keyframe: true, data, .. } => {
+                        assert!(!data.is_empty());
+                        break;
+                    }
+                    SubEvent::Connected | SubEvent::Track { .. } => {}
+                    other => panic!("unexpected camera event: {other:?}"),
+                }
+            }
+        }).await.unwrap();
+        viewer.stop().await;
+    }
+
+    #[test]
+    fn viewer_changes_count_active_peers_once_and_exclude_our_connection() {
+        use participant_info::State;
+        let participant = |identity: &str, state: State| ParticipantInfo {
+            sid: identity.to_owned(),
+            identity: identity.to_owned(),
+            state: state as i32,
+            ..Default::default()
+        };
+        let existing = participant("existing", State::Active);
+        let own = participant("us", State::Active);
+        let mut viewers = Viewers::new(&JoinResponse {
+            participant: Some(own.clone()),
+            other_participants: vec![existing.clone()],
+            ..Default::default()
+        });
+        assert_eq!(viewers.update(&[existing, own, participant(PUBLISHER_IDENTITY, State::Active)]), None);
+        assert_eq!(viewers.update(&[participant("new", State::Joining)]), None);
+        assert_eq!(viewers.update(&[participant("new", State::Active)]), Some((1, 2)));
+        assert_eq!(viewers.update(&[participant("new", State::Active)]), None);
+        assert_eq!(viewers.update(&[participant("new", State::Disconnected)]), Some((2, 1)));
+    }
 
     #[test]
     fn the_offer_names_the_announced_tracks() {

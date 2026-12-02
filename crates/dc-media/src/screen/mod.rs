@@ -25,9 +25,10 @@ use crate::{Error, Picture, Result};
 
 pub use audio::{AudioCapture, AudioChunk};
 pub use settings::{
-    BITRATE_HIGH, BITRATE_MIN, BITRATE_STANDARD, FRAME_RATES, MAX_HEIGHT, MAX_WIDTH, Resolution,
-    Settings, SourceId, StreamQuality, max_bitrate, offered_frame_rates, offered_resolutions,
-    output_size, preset_box, required_quality, software_rate_change,
+    BITRATE_HIGH, BITRATE_MIN, BITRATE_OVERRIDE_MAX, BITRATE_OVERRIDE_MIN, BITRATE_STANDARD,
+    FRAME_RATES, MAX_FPS, MAX_HEIGHT, MAX_WIDTH, Overrides, Resolution, Settings, SourceId,
+    StreamQuality, max_bitrate, offered_frame_rates, offered_resolutions, output_size, preset_box,
+    required_quality, software_rate_change,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use worker::{PREVIEW_WIDTH, Worker};
@@ -131,18 +132,29 @@ impl Worker {
     }
 
     pub fn set_bitrate(&self, _bitrate: u32) {}
+    pub fn hold(&self, _held: bool) {}
     pub fn force_keyframe(&self) {}
     pub fn set_local_sink(&self, _sink: Option<LocalSink>) {}
     pub fn take_preview(&self) -> Option<Picture> {
         None
     }
-    /// A share never starts here, so it is never held.
-    pub fn hold(&self, _held: bool) {}
+    pub fn backend(&self) -> Option<crate::Backend> {
+        None
+    }
+    pub fn fell_back(&self) -> bool {
+        false
+    }
     pub fn soundshare_failed(&self) -> bool {
         false
     }
+    pub fn captured(&self) -> u64 {
+        0
+    }
+    pub fn encoded(&self) -> u64 {
+        0
+    }
     pub fn finished(&self) -> bool {
-        false
+        true
     }
     pub fn error(&self) -> Option<String> {
         None

@@ -40,13 +40,158 @@ fn current() -> Option<Settings> {
     crate::plugins::with(settings_of)
 }
 
-/// `UsrbgApiReturn`.
+/// Entries per etag index block (1 offset per 64 users instead of 1 per user).
+const ETAG_BLOCK: usize = 64;
+const TAG_MASK: u8 = 0b1100_0000;
+const LEN_MASK: u8 = 0b0011_1111;
+const TAG_RAW: u8 = 0b0000_0000;
+const TAG_HEX_LOWER: u8 = 0b0100_0000;
+const TAG_HEX_UPPER: u8 = 0b1000_0000;
+const TAG_RAW_LONG: u8 = 0b1100_0000;
+
+fn hex_nibble_lower(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex_nibble_upper(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_etag(out: &mut Vec<u8>, etag: &str) {
+    let bytes = etag.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= LEN_MASK as usize {
+        if bytes.iter().all(|&b| hex_nibble_lower(b).is_some()) {
+            out.push(TAG_HEX_LOWER | (bytes.len() as u8));
+            for pair in bytes.chunks(2) {
+                let hi = hex_nibble_lower(pair[0]).unwrap_or(0);
+                let lo = pair.get(1).and_then(|&b| hex_nibble_lower(b)).unwrap_or(0);
+                out.push((hi << 4) | lo);
+            }
+            return;
+        }
+        if bytes.iter().all(|&b| hex_nibble_upper(b).is_some()) {
+            out.push(TAG_HEX_UPPER | (bytes.len() as u8));
+            for pair in bytes.chunks(2) {
+                let hi = hex_nibble_upper(pair[0]).unwrap_or(0);
+                let lo = pair.get(1).and_then(|&b| hex_nibble_upper(b)).unwrap_or(0);
+                out.push((hi << 4) | lo);
+            }
+            return;
+        }
+    }
+    if bytes.len() <= LEN_MASK as usize {
+        out.push(TAG_RAW | (bytes.len() as u8));
+        out.extend_from_slice(bytes);
+    } else {
+        out.push(TAG_RAW_LONG);
+        let mut len = bytes.len();
+        loop {
+            let mut b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(bytes);
+    }
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        value |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= usize::BITS {
+            return None;
+        }
+    }
+}
+
+fn skip_etag(buf: &[u8], pos: &mut usize) -> Option<()> {
+    let header = *buf.get(*pos)?;
+    *pos += 1;
+    let payload = match header & TAG_MASK {
+        TAG_RAW => (header & LEN_MASK) as usize,
+        TAG_HEX_LOWER | TAG_HEX_UPPER => ((header & LEN_MASK) as usize).div_ceil(2),
+        TAG_RAW_LONG => read_varint(buf, pos)?,
+        _ => return None,
+    };
+    *pos = pos.checked_add(payload)?;
+    Some(())
+}
+
+fn decode_etag(buf: &[u8], mut pos: usize) -> Option<String> {
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let header = *buf.get(pos)?;
+    pos += 1;
+    match header & TAG_MASK {
+        TAG_RAW => {
+            let len = (header & LEN_MASK) as usize;
+            let slice = buf.get(pos..pos + len)?;
+            std::str::from_utf8(slice).ok().map(str::to_owned)
+        }
+        TAG_RAW_LONG => {
+            let len = read_varint(buf, &mut pos)?;
+            let slice = buf.get(pos..pos + len)?;
+            std::str::from_utf8(slice).ok().map(str::to_owned)
+        }
+        tag @ (TAG_HEX_LOWER | TAG_HEX_UPPER) => {
+            let len = (header & LEN_MASK) as usize;
+            let bytes = buf.get(pos..pos + len.div_ceil(2))?;
+            let table = if tag == TAG_HEX_LOWER { LOWER } else { UPPER };
+            let mut out = String::with_capacity(len);
+            for i in 0..len {
+                let b = bytes[i / 2];
+                let nibble = if i % 2 == 0 { b >> 4 } else { b & 0x0f };
+                out.push(table[nibble as usize] as char);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// `UsrbgApiReturn`. The list names every user with a banner (about a hundred thousand), so it is kept packed: the
+/// ids sorted, and etags nibble-packed in 64-entry blocks without a per-user offset table.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Data {
     endpoint: String,
     bucket: String,
     prefix: String,
-    users: std::collections::HashMap<Id, String>,
+    users: Box<[Id]>,
+    /// Start offset in `etags` for every `ETAG_BLOCK`-th entry in `users`.
+    block_offsets: Box<[u32]>,
+    etags: Box<[u8]>,
+}
+
+impl Data {
+    fn etag(&self, user: Id) -> Option<String> {
+        let index = self.users.binary_search(&user).ok()?;
+        let mut pos = *self.block_offsets.get(index / ETAG_BLOCK)? as usize;
+        for _ in 0..(index % ETAG_BLOCK) {
+            skip_etag(&self.etags, &mut pos)?;
+        }
+        decode_etag(&self.etags, pos)
+    }
 }
 
 thread_local! {
@@ -55,21 +200,36 @@ thread_local! {
 }
 
 fn parse(body: &Value) -> Option<Data> {
+    let mut pairs: Vec<(Id, &str)> = body["users"]
+        .as_object()?
+        .iter()
+        .filter_map(|(id, etag)| Some((id.parse().ok()?, etag.as_str()?)))
+        .collect();
+    pairs.sort_unstable_by_key(|(id, _)| *id);
+    pairs.dedup_by_key(|(id, _)| *id);
+    let mut users = Vec::with_capacity(pairs.len());
+    let mut block_offsets = Vec::with_capacity(pairs.len().div_ceil(ETAG_BLOCK));
+    let mut etags = Vec::with_capacity(pairs.len() * 14);
+    for (idx, (id, etag)) in pairs.into_iter().enumerate() {
+        if idx % ETAG_BLOCK == 0 {
+            block_offsets.push(u32::try_from(etags.len()).ok()?);
+        }
+        encode_etag(&mut etags, etag);
+        users.push(id);
+    }
     Some(Data {
         endpoint: body["endpoint"].as_str()?.to_owned(),
         bucket: body["bucket"].as_str()?.to_owned(),
         prefix: body["prefix"].as_str()?.to_owned(),
-        users: body["users"]
-            .as_object()?
-            .iter()
-            .filter_map(|(id, etag)| Some((id.parse().ok()?, etag.as_str()?.to_owned())))
-            .collect(),
+        users: users.into_boxed_slice(),
+        block_offsets: block_offsets.into_boxed_slice(),
+        etags: etags.into_boxed_slice(),
     })
 }
 
 /// `getImageUrl`.
 fn image_url(data: &Data, user: Id) -> Option<String> {
-    let etag = data.users.get(&user)?;
+    let etag = data.etag(user)?;
     Some(format!(
         "{}/{}/{}{user}?{etag}",
         data.endpoint, data.bucket, data.prefix
@@ -185,10 +345,12 @@ mod tests {
     fn banners_follow_the_list_and_nitro_first() {
         let data = parse(&json!({
             "endpoint": "https://e", "bucket": "b", "prefix": "p/",
-            "users": {"5": "tag"}
+            "users": {"9": "nine", "5": "tag", "7": ""}
         }))
         .unwrap();
         assert_eq!(image_url(&data, 5).as_deref(), Some("https://e/b/p/5?tag"));
+        assert_eq!(image_url(&data, 9).as_deref(), Some("https://e/b/p/9?nine"));
+        assert_eq!(image_url(&data, 7).as_deref(), Some("https://e/b/p/7?"));
         assert_eq!(image_url(&data, 6), None);
         let mut state = State::default();
         assert_eq!(settings_of(&state), None);
@@ -200,5 +362,37 @@ mod tests {
                 voice_background: true
             })
         );
+    }
+
+    #[test]
+    fn packed_etags_roundtrip_hex_arbitrary_and_multi_block() {
+        let mut users = serde_json::Map::new();
+        let long_etag = "x".repeat(90);
+        let cases: Vec<(Id, String)> = (0..150u64)
+            .map(|i| {
+                let etag = match i % 6 {
+                    0 => format!("{i:032x}"),
+                    1 => format!("{i:017x}"),
+                    2 => format!("{i:016X}"),
+                    3 => String::new(),
+                    4 => format!("non-hex-{i}-ü"),
+                    _ => long_etag.clone(),
+                };
+                (1000 + i * 3, etag)
+            })
+            .collect();
+        for (id, etag) in &cases {
+            users.insert(id.to_string(), Value::String(etag.clone()));
+        }
+        let data = parse(&json!({
+            "endpoint": "https://e", "bucket": "b", "prefix": "p/",
+            "users": users
+        }))
+        .unwrap();
+        assert_eq!(data.block_offsets.len(), 3);
+        for (id, etag) in &cases {
+            assert_eq!(data.etag(*id).as_deref(), Some(etag.as_str()));
+        }
+        assert_eq!(data.etag(1001), None);
     }
 }

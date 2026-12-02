@@ -1,10 +1,9 @@
-//! The OS credential store holds the login token, never a file. Windows Credential Manager, generic credentials.
+//! The OS credential store holds the login token. Windows Credential Manager, generic credentials; on Linux the Secret
+//! Service, or a sealed file when the session has none (`credentials/linux.rs`).
 //!
 //! Adapted from Serein (MIT OR Apache-2.0): `apps/desktop/src/credentials.rs` and `crates/platform/src/login_keyring.rs`.
 //! Kept from there: one worker thread orders every read, write and delete, each waits at most five seconds, a late
-//! answer is dropped, and a token read back is validated before it is used. Left out: the plaintext fallback. The
-//! Linux store is the freedesktop Secret Service (gnome-keyring, KWallet) through the `keyring` crate, one entry per
-//! name under the app's service — the path the DECISIONS.md note left out when gravecord was Windows only.
+//! answer is dropped, and a token read back is validated before it is used. Left out: the plaintext fallback.
 
 use dc_proto::secrets::Token;
 use std::sync::mpsc;
@@ -17,6 +16,39 @@ use zeroize::Zeroize;
 
 /// The service name every entry lives under.
 pub const SERVICE: &str = "gravecord";
+/// The environment variable naming a separate profile: its own credential service and its own data folder, so a
+/// second copy of the app keeps its login apart from the installed one's.
+pub const PROFILE_VAR: &str = "GRAVECORD_PROFILE";
+
+/// The profile `GRAVECORD_PROFILE` names: 1 to 32 ASCII letters, digits, `-` or `_`, other than the names the
+/// app's own folders and services use (`capture`, `plugins`). Anything else is no profile.
+pub fn profile() -> Option<&'static str> {
+    static PROFILE: OnceLock<Option<String>> = OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            std::env::var(PROFILE_VAR)
+                .ok()
+                .filter(|name| valid_profile(name))
+        })
+        .as_deref()
+}
+
+fn valid_profile(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && !["capture", "plugins"].contains(&name.to_ascii_lowercase().as_str())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The service name of a profile's entries: `gravecord-<profile>`, or [`SERVICE`] without one.
+pub fn service_for(profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!("{SERVICE}-{profile}"),
+        None => SERVICE.to_owned(),
+    }
+}
+
 /// The entry of the account the app opens with.
 pub const ACTIVE: &str = "session";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,8 +148,9 @@ pub struct Store {
 }
 
 impl Store {
+    /// The app's entries: [`SERVICE`], or the profile's own service when `GRAVECORD_PROFILE` names one.
     pub fn app() -> Self {
-        Self::new(SERVICE)
+        Self::new(service_for(profile()))
     }
 
     pub fn new(service: impl Into<String>) -> Self {
@@ -219,52 +252,42 @@ mod native {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as native;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod native {
-    use super::{CredentialError, SERVICE};
+    use super::CredentialError;
 
-    /// The session's Secret Service entry for `name` (gnome-keyring, KWallet). A session without a
-    /// secret service daemon has no store.
-    fn entry(name: &str) -> Result<keyring::Entry, CredentialError> {
-        keyring::Entry::new(SERVICE, name).map_err(|error| {
-            tracing::debug!("credential store unavailable: {error}");
-            CredentialError::NoStore
-        })
+    pub fn read(_: &str) -> Result<Option<Vec<u8>>, CredentialError> {
+        Err(CredentialError::NoStore)
     }
-
-    pub fn read(name: &str) -> Result<Option<Vec<u8>>, CredentialError> {
-        match entry(name)?.get_password() {
-            Ok(password) => Ok(Some(password.into_bytes())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => {
-                tracing::debug!("credential store read failed: {error}");
-                Err(CredentialError::Unavailable)
-            }
-        }
+    pub fn write(_: &str, _: &[u8]) -> Result<(), CredentialError> {
+        Err(CredentialError::NoStore)
     }
-
-    pub fn write(name: &str, value: &[u8]) -> Result<(), CredentialError> {
-        let password = std::str::from_utf8(value).map_err(|_| CredentialError::Invalid)?;
-        entry(name)?.set_password(password).map_err(|error| {
-            tracing::debug!("credential store write failed: {error}");
-            CredentialError::Unavailable
-        })
-    }
-
-    pub fn delete(name: &str) -> Result<(), CredentialError> {
-        match entry(name)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => {
-                tracing::debug!("credential store delete failed: {error}");
-                Err(CredentialError::Unavailable)
-            }
-        }
+    pub fn delete(_: &str) -> Result<(), CredentialError> {
+        Err(CredentialError::NoStore)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_has_its_own_service() {
+        assert_eq!(service_for(None), "gravecord");
+        assert_eq!(service_for(Some("qr-test")), "gravecord-qr-test");
+        assert!(valid_profile("qr-test_2"));
+        assert!(!valid_profile(""));
+        assert!(!valid_profile("plugins"));
+        assert!(!valid_profile("Capture"));
+        assert!(!valid_profile("a/b"));
+        assert!(!valid_profile("..\\x"));
+        assert!(!valid_profile(&"x".repeat(33)));
+    }
 
     #[test]
     fn clean_drops_quotes_and_refuses_junk() {

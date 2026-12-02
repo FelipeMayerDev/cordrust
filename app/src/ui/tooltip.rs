@@ -29,6 +29,17 @@ pub(super) enum Side {
     Right,
 }
 
+impl Side {
+    fn opposite(self) -> Self {
+        match self {
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum Body {
     Text(SharedString),
@@ -42,6 +53,14 @@ pub(super) enum Body {
     /// A direct message on the server rail (module 396655 `tN`): its name, then who is in its call, streaming or in
     /// an Activity, and whether it is muted.
     DirectMessage(Id),
+    /// Not in the pinned client: UserVoiceShow's `VoiceChannelTooltip` (`plugin_hooks/user_voice_show.rs`): "In Voice
+    /// Chat", the channel, then the speaker (locked or not) and the avatars of who is in it (`UserSummaryItem`, 18px,
+    /// at most 13).
+    VoiceChannel {
+        channel: SharedString,
+        locked: bool,
+        members: Vec<Id>,
+    },
     /// Module 683063 `u` with a server's 24px icon as its asset and no body (`richTooltipContent_xlDuA-`: 8px by
     /// 12px inside, the icon 8px before a `body-sm/medium` title, up to 272px wide): the voice invite card's channel.
     GuildTitle {
@@ -295,6 +314,11 @@ struct Placed {
     scale: f32,
     /// Optional shake offset (`568602.b`).
     shake: (f32, f32),
+    /// The caret for the opposite side, when the tooltip may turn to it where its own side has no room (module
+    /// 508382's `autoFlip`: floating-ui's `flip` with `viewportPadding` as its padding).
+    inverted: Option<AnyElement>,
+    /// Set in prepaint: the tooltip turned to the opposite side.
+    flipped: bool,
 }
 
 impl IntoElement for Placed {
@@ -306,7 +330,7 @@ impl IntoElement for Placed {
 }
 
 impl Element for Placed {
-    type RequestLayoutState = (LayoutId, LayoutId);
+    type RequestLayoutState = (LayoutId, LayoutId, Option<LayoutId>);
     type PrepaintState = gpui::Point<Pixels>;
 
     fn id(&self) -> Option<ElementId> {
@@ -326,13 +350,17 @@ impl Element for Placed {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let body = self.body.request_layout(window, cx);
         let caret = self.caret.request_layout(window, cx);
+        let inverted = self
+            .inverted
+            .as_mut()
+            .map(|inverted| inverted.request_layout(window, cx));
         let style = Style {
             position: Position::Absolute,
             display: Display::Flex,
             ..Style::default()
         };
-        let layout = window.request_layout(style, [body, caret], cx);
-        (layout, (body, caret))
+        let layout = window.request_layout(style, [body, caret].into_iter().chain(inverted), cx);
+        (layout, (body, caret, inverted))
     }
 
     fn prepaint(
@@ -340,28 +368,48 @@ impl Element for Placed {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
-        (body, caret): &mut Self::RequestLayoutState,
+        (body, caret, inverted): &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
         let laid_body = window.layout_bounds(*body);
-        let laid_caret = window.layout_bounds(*caret);
+        let room = match self.side {
+            Side::Top => {
+                self.anchor.top() - self.spacing - laid_body.size.height >= px(VIEWPORT_PADDING)
+            }
+            Side::Bottom => {
+                self.anchor.bottom() + self.spacing + laid_body.size.height
+                    <= window.viewport_size().height - px(VIEWPORT_PADDING)
+            }
+            Side::Left | Side::Right => true,
+        };
+        self.flipped = !room && self.inverted.is_some();
+        let (side, laid_caret) = match (self.flipped, *inverted) {
+            (true, Some(inverted)) => (self.side.opposite(), window.layout_bounds(inverted)),
+            _ => (self.side, window.layout_bounds(*caret)),
+        };
         let origin = place(
             self.anchor,
             laid_body.size,
-            self.side,
+            side,
             self.spacing,
             window.viewport_size(),
         );
         let shake = point(px(self.shake.0), px(self.shake.1));
         let origin = point(origin.x + shake.x, origin.y + shake.y);
         let placed = Bounds::new(origin, laid_body.size);
-        let caret_at = caret_origin(self.anchor, placed, self.side);
+        // A web view under the tooltip steps aside while it shows (`web_frames.rs`).
+        super::web_frames::cover(window.window_handle().window_id(), placed);
+        let caret_at = caret_origin(self.anchor, placed, side);
         window.with_element_offset(origin - laid_body.origin, |window| {
             self.body.prepaint(window, cx);
         });
+        let shown = match self.inverted.as_mut() {
+            Some(inverted) if self.flipped => inverted,
+            _ => &mut self.caret,
+        };
         window.with_element_offset(caret_at - laid_caret.origin, |window| {
-            self.caret.prepaint(window, cx);
+            shown.prepaint(window, cx);
         });
         placed.center()
     }
@@ -376,27 +424,48 @@ impl Element for Placed {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let flipped = self.flipped;
         window.with_paint_scale(self.scale, *centre, |window| {
             self.body.paint(window, cx);
-            self.caret.paint(window, cx);
+            match self.inverted.as_mut() {
+                Some(inverted) if flipped => inverted.paint(window, cx),
+                _ => self.caret.paint(window, cx),
+            }
         });
     }
 }
 
-/// Not in the pinned client: a tooltip over `anchor` whose content its caller draws (BetterActivities' activity card,
-/// `plugin_hooks/better_activities.rs`), in the tooltip's box and caret, opening at once without the spring.
-pub(super) fn placed_content(anchor: Bounds<Pixels>, content: AnyElement) -> AnyElement {
+/// Shared floating wrapper for `placed_content` and `placed_card`.
+fn placed_box(anchor: Bounds<Pixels>, body: AnyElement) -> AnyElement {
     deferred(Placed {
         anchor,
         side: Side::Top,
         spacing: px(SPACING),
-        body: frame().child(content).into_any_element(),
+        body,
         caret: caret(Side::Top).into_any_element(),
         scale: 1.,
         shake: (0., 0.),
+        inverted: Some(caret(Side::Bottom).into_any_element()),
+        flipped: false,
     })
-    .with_priority(10)
+    .with_priority(200)
     .into_any_element()
+}
+
+/// Not in the pinned client: a tooltip over `anchor` whose content its caller draws,
+/// in the tooltip's box and caret, opening at once without the spring. It opens below
+/// the anchor when there is no room above (`autoFlip` of module 508382).
+pub(super) fn placed_content(anchor: Bounds<Pixels>, content: AnyElement) -> AnyElement {
+    placed_box(anchor, frame_unbounded().child(content).into_any_element())
+}
+
+/// Like [`placed_content`], sized for richer embedded card tooltips with uniform 8px outer inset
+/// (`7px` padding + `1px` border) around the card and no `MAX_WIDTH` clamp.
+pub(super) fn placed_card(anchor: Bounds<Pixels>, content: AnyElement) -> AnyElement {
+    placed_box(
+        anchor,
+        frame_unbounded().p(px(7.)).child(content).into_any_element(),
+    )
 }
 
 fn caret(side: Side) -> impl IntoElement {
@@ -429,12 +498,11 @@ fn caret_colored(side: Side, fill: &'static str, stroke: Option<&'static str>) -
         .children(stroke.map(|s| layer("icons/tooltip_caret_stroke.svg", s)))
 }
 
-fn frame() -> gpui::Div {
+fn frame_unbounded() -> gpui::Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .max_w(px(MAX_WIDTH))
         // A 1px inset shadow in the original, so the border comes out of the padding.
         .px(px(11.))
         .py(px(7.))
@@ -452,6 +520,10 @@ fn frame() -> gpui::Div {
         .font_family(SANS)
         .font_features(kerning())
         .text_color(color("--text-default"))
+}
+
+fn frame() -> gpui::Div {
+    frame_unbounded().max_w(px(MAX_WIDTH))
 }
 
 fn hex(token: &str) -> String {
@@ -568,6 +640,17 @@ impl Root {
                 .size_full(),
             )
             .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
+                if *inside
+                    && super::plugin_hooks::declutter::hides_button_tooltips()
+                    && matches!(
+                        tip.body,
+                        Body::Text(_) | Body::Muted(_) | Body::Shortcut(..)
+                    )
+                {
+                    this.tip_pending = None;
+                    this.tip = None;
+                    return;
+                }
                 let window = window.window_handle().window_id();
                 let menu_open = this.menu.is_some()
                     || this.context.open.is_some()
@@ -620,6 +703,13 @@ impl Root {
             }))
     }
 
+    pub(super) fn hovered_rail_guild(&self) -> Option<Id> {
+        match &self.tip.as_ref()?.tip.body {
+            Body::Guild(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     fn tip_body(&self, body: &Body) -> Option<AnyElement> {
         Some(match body {
             Body::Text(text) => frame()
@@ -627,7 +717,18 @@ impl Root {
                 .line_height(px(18.))
                 .font_weight(FontWeight(500.))
                 .text_center()
-                .child(div().max_w(px(MAX_WIDTH - 24.)).child(text.clone()))
+                .child(div().max_w(px(MAX_WIDTH - 24.)).child(
+                    // A name or status with emoji in it shows Discord's pictures (`.emoji`, 1.375em).
+                    match self.emoji_text(
+                        text,
+                        (14., 500., 19.25),
+                        18.,
+                        super::hsla("--text-default"),
+                    ) {
+                        Some(line) => line.into_any_element(),
+                        None => text.clone().into_any_element(),
+                    },
+                ))
                 .into_any_element(),
             Body::Green(text) => frame()
                 .bg(color("--green-360"))
@@ -676,6 +777,62 @@ impl Root {
             Body::DirectMessage(channel) => frame()
                 .child(self.dm_tooltip_body(*channel))
                 .into_any_element(),
+            Body::VoiceChannel {
+                channel,
+                locked,
+                members,
+            } => {
+                let avatars: Vec<AnyElement> = members
+                    .iter()
+                    .take(13)
+                    .enumerate()
+                    .map(|(index, user)| {
+                        let picture = self.stores.users.get(user).and_then(|user| {
+                            self.images.get(&super::avatar_source(user).0).cloned()
+                        });
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(color("--brand-500"))
+                            .when(index > 0, |avatar| avatar.ml(px(-4.)))
+                            .when_some(picture, |avatar, picture| {
+                                avatar.child(img(picture).size(px(18.)).rounded_full())
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                frame()
+                    .max_w(px(MAX_WIDTH))
+                    .flex_col()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(700.))
+                    .child("In Voice Chat")
+                    .child(channel.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .path(if *locked {
+                                        "icons/plugin_uvs_locked.svg"
+                                    } else {
+                                        "icons/plugin_uvs_speaker.svg"
+                                    })
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .text_color(color("--interactive-icon-default")),
+                            )
+                            .child(div().flex().children(avatars)),
+                    )
+                    .into_any_element()
+            }
             Body::GuildTitle { guild, title } => {
                 let picture = self.images.get(&format!("guild:{guild}")).cloned();
                 let acronym = self
@@ -860,7 +1017,13 @@ impl Root {
                 count,
                 burst,
             } => {
-                let names = super::reaction_tip::names(self.fetched.get(fetch_key)?);
+                let names = super::reaction_tip::names_with(self.fetched.get(fetch_key)?, |user| {
+                    self.smyn_first_name(
+                        user,
+                        self.guild,
+                        super::plugin_hooks::show_me_your_name::Place::Reactions,
+                    )
+                });
                 let text = super::reaction_tip::text(label, &names, *count, burst.is_some())?;
                 let image = self.images.get(emoji).cloned();
                 // `reactionTooltipInner_5l5ajC` (or `burstReactionTooltipMessage_5l5ajC`): the emoji and the sentence.
@@ -933,11 +1096,13 @@ impl Root {
                     ),
                     _ => None,
                 };
-                let framed = || match (&counts, &paused) {
-                    (None, None) => frame(),
-                    _ => frame().flex_col().items_start(),
-                };
-                framed()
+                let rows = self.rail_voice_lines(Some(*id), &self.guild_voice_rows(guild));
+                let muted = self.stores.guild_settings.guilds.get(id).filter(|s| {
+                    dc_state::guild_settings::mute_active(s.muted, s.mute_end, chrono::Utc::now())
+                });
+                frame()
+                    .flex_col()
+                    .items_start()
                     .child(
                         div()
                             .max_w(px(MAX_WIDTH - 24.))
@@ -951,6 +1116,18 @@ impl Root {
                             }))
                             .child(div().min_w(px(0.)).line_clamp(2).child(guild.name.clone())),
                     )
+                    .children(rows.into_iter().map(|row| div().mt(px(8.)).child(row)))
+                    .children(muted.map(|s| {
+                        div()
+                            .mt(px(4.))
+                            .text_size(px(12.))
+                            .text_color(color("--text-muted"))
+                            .child(
+                                s.mute_end
+                                    .map(super::notify::muted_until)
+                                    .unwrap_or_else(|| dc_intl::t!("fpKdS1").to_owned()),
+                            )
+                    }))
                     .children(paused)
                     .children(counts)
                     .into_any_element()
@@ -1052,8 +1229,10 @@ impl Root {
                             0.95 + 0.05 * progress
                         },
                         shake: active.tip.shake,
+                        inverted: None,
+                        flipped: false,
                     })
-                    .with_priority(10)
+                    .with_priority(200)
                     .into_any_element(),
                 )
             })
@@ -1115,5 +1294,80 @@ mod tests {
             viewport,
         );
         assert_eq!(origin.x, px(192.));
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+mod layout_tests {
+    use super::frame_unbounded;
+    use gpui::{
+        Bounds, Context, IntoElement, Pixels, Render, Window, canvas, div, prelude::*, px, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    type Probe = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+    fn probe(slot: Probe) -> impl IntoElement {
+        canvas(move |bounds, _, _| slot.set(Some(bounds)), |_, _, _, _| {})
+            .absolute()
+            .inset_0()
+    }
+
+    struct UnboundedFrameProbe {
+        card_outer: Probe,
+        card_inner: Probe,
+        wide_outer: Probe,
+    }
+
+    impl Render for UnboundedFrameProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            frame_unbounded()
+                                .p(px(7.))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(252.))
+                                        .h(px(120.))
+                                        .child(probe(self.card_inner.clone())),
+                                ),
+                        )
+                        .child(probe(self.card_outer.clone())),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .child(frame_unbounded().child(div().w(px(280.)).h(px(24.))))
+                        .child(probe(self.wide_outer.clone())),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn unbounded_tooltip_frame_fits_cards_and_wide_content_without_clipping(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (card_outer, card_inner, wide_outer) =
+            (Probe::default(), Probe::default(), Probe::default());
+        let view = UnboundedFrameProbe {
+            card_outer: card_outer.clone(),
+            card_inner: card_inner.clone(),
+            wide_outer: wide_outer.clone(),
+        };
+        cx.open_window(size(px(600.), px(400.)), |_, _| view);
+        cx.run_until_parked();
+        let card_outer = card_outer.get().expect("card frame laid out");
+        let card_inner = card_inner.get().expect("card inner laid out");
+        let wide_outer = wide_outer.get().expect("wide frame laid out");
+        assert_eq!(card_outer.size.width, px(268.));
+        assert!(card_inner.right() <= card_outer.right());
+        assert_eq!(wide_outer.size.width, px(304.));
     }
 }

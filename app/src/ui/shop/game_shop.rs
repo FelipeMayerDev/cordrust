@@ -3,7 +3,7 @@
 //! `sq`): the pages with their section lists, the store listings behind the sku ids, and the pricing map. The cards are
 //! module 869099, the header module 980780, the page background module 953331 `es`.
 //!
-//! Not built (BLOCKED.md): the sku modal a card opens (module 317560), the purchase and gift flows behind the hover
+//! Not built: the sku modal a card opens (module 317560), the purchase and gift flows behind the hover
 //! buttons, the wishlist tooltip, the leaderboard, promotion banners and the hover animation of the cards.
 use super::{HEADER, Menu, Root, Tab};
 use crate::parity::Parity;
@@ -1187,7 +1187,7 @@ impl Root {
                                 .absolute()
                                 .left_0()
                                 .bottom(px(20. + 4.))
-                                .child(pill("In-game item")),
+                                .child(pill(dc_intl::tr("In-game item"))),
                         )
                         .children(label_icon.map(|image| {
                             img(image)
@@ -1341,7 +1341,7 @@ impl Root {
                 }),
             )
             .on_click(cx.listener(move |_, _, _, _| {
-                // A card opens the sku modal of module 317560, which is not built (BLOCKED.md).
+                // A card opens the sku modal of module 317560, which is not built.
             }))
             .into_any_element()
     }
@@ -1723,6 +1723,8 @@ impl Root {
             gpui::deferred(
                 div()
                     .id("coupon-complete-backdrop")
+                    // A web view under the backdrop steps aside while it shows (`web_frames.rs`).
+                    .child(super::super::web_frames::layer_probe())
                     .absolute()
                     .inset_0()
                     .bg(rgba(0x000000b3))
@@ -1818,7 +1820,7 @@ impl Root {
                             .text_size(px(10.))
                             .font_weight(gpui::FontWeight(700.))
                             .text_color(color("--white"))
-                            .child("NEW"),
+                            .child(dc_intl::t("PHioKd")),
                     )
                 })
                 .on_mouse_down(
@@ -2012,7 +2014,7 @@ impl Root {
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight(700.))
                             .text_color(color("--white"))
-                            .child("NEW"),
+                            .child(dc_intl::t("PHioKd")),
                     )
                     .child(
                         div()

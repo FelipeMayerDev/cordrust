@@ -18,7 +18,17 @@ const WIDTH: f32 = 560.;
 const BOOKMARKS_PICTURE: &str = "https://cdn.discordapp.com/assets/content/bd0327359da757ec3765798e53afa43e172da33e2255bf985c3667f9ff57c8cb.svg";
 const SCHEDULED_PICTURE: &str = "https://cdn.discordapp.com/assets/content/c5582c3bbb97001b8a0f4686a09a93c734eef416f3d0e3c83eba4b6e8bbee2c2.svg";
 const WUMPUS_AVATAR: &str = "https://cdn.discordapp.com/assets/content/2532e8cd0600ccfbc61ff81c21959bde90a6645d0e71644a92f6cde5bfc48439.png";
-const MAX_HEIGHT: f32 = 576.;
+/// `.container_uTMZTY`: `max-height: 70vh`, `80vh` in a window 800px tall or less, `85vh` at 700px or less.
+fn max_height(window_height: f32) -> f32 {
+    window_height
+        * if window_height <= 700. {
+            0.85
+        } else if window_height <= 800. {
+            0.8
+        } else {
+            0.7
+        }
+}
 pub(super) const MENTIONS_KEY: &str = "inbox-mentions";
 
 /// RecentMentionsStore's filter (`recentMentionFilterSettings` in local storage): @everyone and role mentions on by
@@ -84,6 +94,8 @@ const TUTORIAL_SEEN: &str = "inbox-unreads-tutorial-seen";
 const JOIN_ARROW: &str = "https://discordapp.com/assets/8b9de960da063cb9.svg";
 /// USER_JOIN.
 const USER_JOIN: u64 = 7;
+/// THREAD_CREATED: no Jump button on its row (`n0` of module 713024).
+const THREAD_CREATED: u64 = 18;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum InboxTab {
@@ -93,6 +105,8 @@ pub(crate) enum InboxTab {
     Bookmarks,
     Reminders,
     Scheduled,
+    /// Not in the pinned client: KeywordNotify's log (`plugin_hooks/keyword_notify.rs`).
+    Keywords,
 }
 
 /// One saved message from the saved-messages answer: the message and its reminder time, if any.
@@ -212,6 +226,23 @@ impl Root {
         }
     }
 
+    /// `deleteRecentMention` (module 378939): `DELETE /users/@me/mentions/{id}` and `RECENT_MENTION_DELETE`, which
+    /// drops the message from the list at once.
+    pub(super) fn delete_recent_mention(&mut self, message: Id, cx: &mut Context<Self>) {
+        let _ = self.requests.send(crate::net::Request::Rest {
+            key: None,
+            method: reqwest::Method::DELETE,
+            route: format!("/users/@me/mentions/{message}"),
+            body: None,
+        });
+        let id = message.to_string();
+        if let Some(Value::Array(list)) = self.fetched.get_mut(MENTIONS_KEY)
+            && drop_mentions(list, &[id.as_str()])
+        {
+            cx.notify();
+        }
+    }
+
     fn fetch_mentions(&mut self) {
         let _ = self.requests.send(crate::net::Request::Fetch {
             key: MENTIONS_KEY.to_owned(),
@@ -317,7 +348,7 @@ impl Root {
             .flex_col()
             .child(row(
                 "mentions-filter-everyone",
-                "Include @everyone mentions",
+                dc_intl::tr("Include @everyone mentions"),
                 filter.everyone,
                 MentionFilter {
                     everyone: !filter.everyone,
@@ -326,7 +357,7 @@ impl Root {
             ))
             .child(row(
                 "mentions-filter-roles",
-                "Include @role mentions",
+                dc_intl::tr("Include @role mentions"),
                 filter.roles,
                 MentionFilter {
                     roles: !filter.roles,
@@ -336,7 +367,7 @@ impl Root {
             .when(in_guild, |this| {
                 this.child(row(
                     "mentions-filter-servers",
-                    "Include all servers",
+                    dc_intl::tr("Include all servers"),
                     filter.all_servers,
                     MentionFilter {
                         all_servers: !filter.all_servers,
@@ -374,7 +405,11 @@ impl Root {
     }
 
     /// `channelHeader_8ZcKCk`: the guild's 32px icon, a chevron, `#name` over "guild › category", and the buttons.
-    fn inbox_channel_header(&self, message: &Message, buttons: Vec<AnyElement>) -> AnyElement {
+    pub(in crate::ui) fn inbox_channel_header(
+        &self,
+        message: &Message,
+        buttons: Vec<AnyElement>,
+    ) -> AnyElement {
         let guild: Option<&Guild> = self.stores.guilds.iter().find(|guild| {
             guild
                 .channels
@@ -478,6 +513,17 @@ impl Root {
 
     /// `singleMessage_0JZW4Z`: the message as the list draws a group's first line, 72px in, 12px above and below.
     fn inbox_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let content = self.content(message);
+        self.inbox_message_with(message, content, cx)
+    }
+
+    /// The same, with the content drawn by the caller.
+    pub(in crate::ui) fn inbox_message_with(
+        &self,
+        message: &Message,
+        content: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let jump = message.clone();
         let avatar = self.images.get(&avatar_source(&message.author).0).cloned();
         let time = super::settings::prefs::clock(&message.local_time());
@@ -523,11 +569,11 @@ impl Root {
                             .child(time),
                     ),
             )
-            .child(self.content(message))
+            .child(content)
             .into_any_element()
     }
 
-    fn inbox_button(
+    pub(in crate::ui) fn inbox_button(
         &self,
         id: String,
         name: &'static str,
@@ -738,7 +784,7 @@ impl Root {
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("You made it through everything!"),
+                    .child(dc_intl::tr("You made it through everything!")),
             )
             .child(
                 div()
@@ -750,7 +796,7 @@ impl Root {
                             .line_height(px(18.67))
                             .font_weight(FontWeight(500.))
                             .text_color(color("--text-feedback-positive"))
-                            .child("Protip:"),
+                            .child(dc_intl::tr("Protip:")),
                     )
                     .child(
                         div()
@@ -758,9 +804,9 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-default"))
-                            .child(
+                            .child(dc_intl::tr(
                                 "Whenever someone mentions you it will be saved here for 7 days.",
-                            ),
+                            )),
                     ),
             )
             .into_any_element()
@@ -816,12 +862,26 @@ impl Root {
         &self,
         picture: &str,
         title: &'static str,
-        before: &'static str,
-        action: &'static str,
-        after: &'static str,
+        runs: Vec<(String, Option<Box<str>>)>,
         demo: AnyElement,
     ) -> AnyElement {
         let image = self.images.get(picture).cloned();
+        let mut full = String::new();
+        let mut highlights = Vec::new();
+        for (part, tag) in runs {
+            let start = full.len();
+            full.push_str(&part);
+            if tag.as_deref() == Some("$b") {
+                highlights.push((
+                    start..full.len(),
+                    gpui::HighlightStyle {
+                        font_weight: Some(FontWeight(600.)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let subtitle = gpui::StyledText::new(full).with_highlights(highlights);
         // The upsell pages keep no scrollbar gutter: 528 wide, 16px from both sides.
         div()
             .mr(px(-8.))
@@ -851,17 +911,12 @@ impl Root {
                 div()
                     .mb(px(16.))
                     .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
                     .text_center()
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-subtle"))
-                    .child(before)
-                    .child(div().font_weight(FontWeight(600.)).child(action))
-                    .child(after),
+                    .child(subtitle),
             )
             .child(div().w_full().child(demo))
             .into_any_element()
@@ -933,11 +988,13 @@ impl Root {
                                 div()
                                     .line_height(px(22.))
                                     .text_color(color("--text-default"))
-                                    .child("Concert tickets go on sale Friday at 10am!"),
+                                    .child(dc_intl::tr(
+                                        "Concert tickets go on sale Friday at 10am!",
+                                    )),
                             ),
                     )
-                    .child(line("wait, did you see this"))
-                    .child(line("the setlist for tonight looks unreal")),
+                    .child(line(dc_intl::tr("wait, did you see this")))
+                    .child(line(dc_intl::tr("the setlist for tonight looks unreal"))),
             )
             .child(
                 div()
@@ -945,17 +1002,18 @@ impl Root {
                     .left(px(301.))
                     .top(px(52.))
                     .child(Self::demo_menu([
-                        ("inbox_bookmark", "Bookmark Message", true),
-                        ("menu_create_reminder", "Create Reminder", false),
+                        ("inbox_bookmark", dc_intl::tr("Bookmark Message"), true),
+                        ("menu_create_reminder", dc_intl::tr("Create Reminder"), false),
                     ])),
             )
             .into_any_element();
         self.upsell(
             "inbox:bookmarks",
             dc_intl::tr("Collect your favorite memories"),
-            "Right-click any message and pick\u{a0}",
-            dc_intl::tr("Bookmark Message"),
-            ". Find it here, for your eyes only.",
+            dc_intl::format_runs(
+                "legvTg",
+                &[("itemName", dc_intl::tr("Bookmark Message").into())],
+            ),
             demo,
         )
     }
@@ -963,8 +1021,10 @@ impl Root {
     fn scheduled_empty(&self) -> AnyElement {
         let channel = self
             .current_channel()
-            .map(|channel| format!("Message #{}", channel.name))
-            .unwrap_or_else(|| "Message".to_owned());
+            .map(|channel| {
+                dc_intl::format("4c+CAx", &[("channel", format!("#{}", channel.name).into())])
+            })
+            .unwrap_or_else(|| dc_intl::tr("Message").to_owned());
         let demo = div()
             .mt(px(16.))
             .h(px(107.))
@@ -974,8 +1034,8 @@ impl Root {
                     .mb(px(-5.))
                     .w(px(161.44))
                     .child(Self::demo_menu([
-                        ("inbox_upload", "Upload a File", false),
-                        ("inbox_schedule", "Schedule Message", true),
+                        ("inbox_upload", dc_intl::tr("Upload a File"), false),
+                        ("inbox_schedule", dc_intl::tr("Schedule Message"), true),
                     ])),
             )
             .child(
@@ -1012,9 +1072,7 @@ impl Root {
         self.upsell(
             "inbox:scheduled",
             dc_intl::tr("Send it at the perfect moment"),
-            "Draft your message then click the plus button and pick\u{a0}",
-            dc_intl::tr("Schedule Message"),
-            "\u{a0}to choose when to send. We'll handle the rest.",
+            dc_intl::format_runs("FAn5lu", &[]),
             demo,
         )
     }
@@ -1051,14 +1109,16 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Stay up to date with latest messages!"),
+                            .child(dc_intl::tr("Stay up to date with latest messages!")),
                     )
                     .child(
                         div()
                             .text_size(px(14.))
                             .line_height(px(18.))
                             .text_color(color("--text-default"))
-                            .child("Unread messages from all your unmuted channels will show up here. Time to get to that zero inbox!"),
+                            .child(dc_intl::tr(
+                                "Unread messages from all your unmuted channels will show up here. Time to get to that zero inbox!",
+                            )),
                     )
                     .child(
                         div().mt(px(8.)).flex().child(
@@ -1088,8 +1148,65 @@ impl Root {
             .into_any_element()
     }
 
-    /// A message of an unread card: a join line with the green arrow, or the message as the list draws it.
+    /// A message of an unread card: a join line with the green arrow, or the message as the list draws it, with the
+    /// Jump button (`messageContainer_gtuI7R`, module 713024 `n1`) on every message but a thread's start (`n0`).
     fn unread_message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.unread_message_body(message, cx);
+        if message.kind == THREAD_CREATED {
+            return row;
+        }
+        let jump = message.clone();
+        let group = SharedString::from(format!("inbox-unread-{}", message.id));
+        div()
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
+            .child(row)
+            .child(
+                // `.jumpButton_gduzfv` (design/dom/popouts/inbox: 47x26 at 8px from the message's top and end): 4px 8px,
+                // a 1px `--border-subtle` edge, 4px corners, `--background-surface-high` (`-higher` on hover) and
+                // `--shadow-medium`; the text is `body-xs/medium` in `--text-default`, `--interactive-text-hover` on
+                // hover. The row's top margin collapses through this box, as it does in the official list, so the
+                // 8px are measured from the message itself.
+                div()
+                    .id(SharedString::from(format!(
+                        "inbox-unread-jump-{}",
+                        message.id
+                    )))
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-high"))
+                    .shadow(vec![super::shadow_medium()])
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .font_weight(FontWeight(500.))
+                    .text_color(color("--text-default"))
+                    .hover(|style| {
+                        style
+                            .bg(color("--background-surface-higher"))
+                            .text_color(color("--interactive-text-hover"))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.inbox = None;
+                        this.jump_to_message_checked(&jump, cx);
+                    }))
+                    .child(dc_intl::t("k5WiPf")),
+            )
+            .into_any_element()
+    }
+
+    /// The row of `unread_message`.
+    fn unread_message_body(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
         if message.kind == USER_JOIN {
             let (before, after) = Self::join_line(message);
             let arrow = self.images.get("inbox:join").cloned();
@@ -1110,16 +1227,16 @@ impl Root {
                     div()
                         .py(px(2.))
                         .flex()
+                        .flex_wrap()
                         .line_height(px(22.))
-                        .text_color(color("--text-muted"))
-                        .child(before)
-                        .child(
-                            div()
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(message.author.display_name().to_owned()),
-                        )
-                        .child(after)
+                        .text_color(color("--channels-default"))
+                        .child(super::dm::spaced(&before))
+                        .child(self.system_username(
+                            format!("inbox-join-name-{}", message.id),
+                            &message.author,
+                            cx,
+                        ))
+                        .child(super::dm::spaced(&after))
                         .child(
                             div()
                                 .ml(px(4.))
@@ -1361,15 +1478,25 @@ impl Root {
                 list.iter()
                     .map(|message| {
                         let jump = message.clone();
-                        let buttons = vec![self.inbox_button(
-                            format!("mention-jump-{}", message.id),
-                            "inbox_jump",
-                            cx,
-                            move |this, cx| {
-                                this.inbox = None;
-                                this.jump_to_message_checked(&jump, cx);
-                            },
-                        )];
+                        let id = message.id;
+                        // Module 713024: Jump to Message, then Mark As Read (`deleteRecentMention`).
+                        let buttons = vec![
+                            self.inbox_button(
+                                format!("mention-jump-{}", message.id),
+                                "inbox_jump",
+                                cx,
+                                move |this, cx| {
+                                    this.inbox = None;
+                                    this.jump_to_message_checked(&jump, cx);
+                                },
+                            ),
+                            self.inbox_button(
+                                format!("mention-read-{}", message.id),
+                                "inbox_mark_read",
+                                cx,
+                                move |this, cx| this.delete_recent_mention(id, cx),
+                            ),
+                        ];
                         div()
                             .mb(px(16.))
                             .rounded(px(12.))
@@ -1541,6 +1668,7 @@ impl Root {
                         .collect()
                 }
             }
+            InboxTab::Keywords => self.keyword_notify_page_cards(cx),
             InboxTab::Unreads => {
                 let mut list = Vec::new();
                 if crate::storage::get(TUTORIAL_SEEN).is_none() {
@@ -1579,7 +1707,10 @@ impl Root {
             (
                 InboxTab::Reminders,
                 if reminders > 0 {
-                    format!("Reminders ({reminders})")
+                    dc_intl::format(
+                        "5en8ya",
+                        &[("count", dc_intl::Arg::Num(reminders as f64))],
+                    )
                 } else {
                     dc_intl::tr("Reminders").to_owned()
                 },
@@ -1587,6 +1718,13 @@ impl Root {
             (InboxTab::Scheduled, dc_intl::tr("Scheduled").to_owned()),
         ]
         .into_iter()
+        // Not in the pinned client: KeywordNotify's tab after Scheduled (`plugin_hooks/keyword_notify.rs`).
+        .chain(self.keyword_notify_tab().then(|| {
+            (
+                InboxTab::Keywords,
+                super::plugin_hooks::KEYWORD_TAB_LABEL.to_owned(),
+            )
+        }))
         .map(|(which, label)| {
             let selected = which == tab;
             div()
@@ -1626,7 +1764,7 @@ impl Root {
         })
         .collect();
         let page = self.inbox_page(tab, cx);
-        let max_h = MAX_HEIGHT.min((self.viewport.1 - 52.).max(240.));
+        let max_h = max_height(self.viewport.1);
         let popout = div()
             .parity("inbox")
             .id("inbox")
@@ -1684,6 +1822,9 @@ impl Root {
                                             },
                                         )),
                                 )
+                            })
+                            .when(tab == InboxTab::Keywords, |this| {
+                                this.child(self.keyword_notify_clear_all(cx))
                             })
                             .when(tab == InboxTab::Unreads, |this| {
                                 this.child(div().mr(px(8.)).child(self.inbox_button_shift(
@@ -1868,6 +2009,15 @@ fn drop_mentions(list: &mut Vec<Value>, ids: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inbox_height_follows_the_window_breakpoints() {
+        // design/dom/popouts/inbox: 576 in the 720px window.
+        assert_eq!(max_height(720.), 576.);
+        assert_eq!(max_height(800.), 640.);
+        assert_eq!(max_height(1080.), 756.);
+        assert_eq!(max_height(500.), 425.);
+    }
 
     #[test]
     fn deleted_messages_leave_the_mentions_list() {

@@ -23,6 +23,10 @@ use tracing::{debug, info};
 use super::Update;
 use crate::plugins::fockytv::{Notice, Settings, Share};
 
+mod camera;
+pub(super) use camera::camera;
+pub(crate) use camera::{CameraMode, CameraRequest};
+
 /// How long the watch room has to take the socket (`connect_within`): the live carries on without its room when it
 /// is slow, and the room tries again on its own.
 const ROOM_CONNECT: Duration = Duration::from_secs(10);
@@ -74,7 +78,7 @@ struct Mirror {
     /// any more); what is told then is lost, as the original loses a sound sent while it is still connecting.
     sounds: mpsc::UnboundedSender<Out>,
     /// The P2P viewers' sessions, fed as the server's is. Dropped with the mirror, so they end with the stream.
-    viewers: Mutex<Vec<Viewer>>,
+    viewers: Arc<Mutex<Vec<Viewer>>>,
     /// When the stream's sound last spoke, for the guard that keeps an announced audio line from staying quiet
     /// while the soundshare has not started.
     last_real_audio: Mutex<Option<Instant>>,
@@ -87,6 +91,7 @@ struct Viewer {
     /// Which of the live's sessions this is, so the end of one a new offer replaced is not taken for this one's.
     id: u64,
     session: Arc<Session>,
+    connected: bool,
 }
 
 /// The live of our Go Live, while one is going.
@@ -129,7 +134,7 @@ pub(crate) fn go_live(
         preview_asked: AtomicBool::new(false),
         previews: watch::channel(None).0,
         sounds,
-        viewers: Mutex::new(Vec::new()),
+        viewers: Arc::default(),
         last_real_audio: Mutex::new(None),
     });
     controls.set_mirror(Some(mirror.clone()));
@@ -205,6 +210,7 @@ async fn live(
             base_url: server.to_owned(),
             room: key.clone(),
             audio: share.audio,
+            video_source: dc_livekit::VideoSource::Screen,
             width: share.width,
             height: share.height,
             max_bitrate: share.bitrate,
@@ -218,7 +224,7 @@ async fn live(
     // members it is over.
     let (ended, mut p2p_ended) = mpsc::unbounded_channel();
     let mut p2p = P2pRoom {
-        mirror: mirror.clone(),
+        viewers: Arc::downgrade(&owner.viewers),
         room: owner.sounds.clone(),
         members: Vec::new(),
         on: crate::plugins::fockytv::p2p_on(),
@@ -235,11 +241,20 @@ async fn live(
     }
 
     let (mut connected, mut told_closed) = (false, false);
+    let mut server_viewers = 0;
+    let viewer_change = |before, after| {
+        if before != after && mirror.strong_count() != 0 {
+            let _ = updates.send(Update::PluginFockyTvViewers {
+                channel: share.channel, before, after,
+            });
+        }
+    };
     // The room comes with the live, and its side of the talk comes here. The clicks go with the room once it is
     // up; the ones told before ride in the channel until then.
     let (room_told, mut room_receive) = mpsc::unbounded_channel();
     let (mut room, mut room_clicks) = (None, Some(room_clicks));
     loop {
+        let direct_before = p2p.active_viewers();
         tokio::select! {
             event = received.recv() => match event {
                 Some(dc_livekit::Event::Connected) => {
@@ -286,6 +301,12 @@ async fn live(
                 }
                 // The mirror's own requests are polled (`take_keyframe_request`); this one needs nothing here.
                 Some(dc_livekit::Event::KeyframeRequested) => {}
+                Some(dc_livekit::Event::Viewers { before, after }) => {
+                    server_viewers = after;
+                    if connected {
+                        viewer_change(before + direct_before, after + direct_before);
+                    }
+                }
                 Some(dc_livekit::Event::Ended) | None => break,
             },
             told = told.recv(), if !told_closed => match told {
@@ -315,6 +336,9 @@ async fn live(
             Some((nick, id, event)) = p2p_ended.recv() => p2p.session_event(&nick, id, event),
             _ = p2p_switch.tick() => p2p.switched(crate::plugins::fockytv::p2p_on()),
         }
+        if connected {
+            viewer_change(server_viewers + direct_before, server_viewers + p2p.active_viewers());
+        }
     }
     p2p.switched(false);
 }
@@ -322,7 +346,7 @@ async fn live(
 /// A live's P2P side (protocol v1, `dc_fockytv::jam`): the room's members, whether the live takes offers, and its way
 /// to the room.
 struct P2pRoom {
-    mirror: Weak<Mirror>,
+    viewers: Weak<Mutex<Vec<Viewer>>>,
     room: mpsc::UnboundedSender<Out>,
     /// The room's members but us, as the room tells them.
     members: Vec<String>,
@@ -335,6 +359,12 @@ struct P2pRoom {
 }
 
 impl P2pRoom {
+    fn active_viewers(&self) -> usize {
+        self.viewers.upgrade().map_or(0, |viewers| {
+            locked(&viewers).iter().filter(|viewer| viewer.connected).count()
+        })
+    }
+
     fn send(&self, line: String) {
         let _ = self.room.send(Out::Line(line));
     }
@@ -351,8 +381,8 @@ impl P2pRoom {
         for member in &self.members {
             self.send(jam::p2p(kind, member));
         }
-        if !on && let Some(mirror) = self.mirror.upgrade() {
-            locked(&mirror.viewers).clear();
+        if !on && let Some(viewers) = self.viewers.upgrade() {
+            locked(&viewers).clear();
         }
     }
 
@@ -388,6 +418,7 @@ impl P2pRoom {
                     info!(viewer = %from, "fockytv p2p: bye from the viewer, its session is dropped");
                 }
             }
+            jam::P2p::Ready { .. } | jam::P2p::Answer { .. } | jam::P2p::Unavailable { .. } => {}
         }
     }
 
@@ -401,13 +432,13 @@ impl P2pRoom {
         if !self.on {
             return self.refuse(&from, "off");
         }
-        let Some(mirror) = self.mirror.upgrade() else {
+        let Some(viewers) = self.viewers.upgrade() else {
             return self.refuse(&from, "no-live");
         };
         self.end_session(&from, None);
-        let full = locked(&mirror.viewers).len() >= P2P_VIEWERS;
+        let full = locked(&viewers).len() >= P2P_VIEWERS;
         // The stream holds the mirror; the answer's wait must not.
-        drop(mirror);
+        drop(viewers);
         if full {
             return self.refuse(&from, "full");
         }
@@ -420,17 +451,18 @@ impl P2pRoom {
                 return self.refuse(&from, "error");
             }
         };
-        let Some(mirror) = self.mirror.upgrade() else {
+        let Some(viewers) = self.viewers.upgrade() else {
             return self.refuse(&from, "no-live");
         };
         self.opened += 1;
         let id = self.opened;
-        locked(&mirror.viewers).push(Viewer {
+        locked(&viewers).push(Viewer {
             nick: from.clone(),
             id,
             session,
+            connected: false,
         });
-        drop(mirror);
+        drop(viewers);
         info!(viewer = %from, length = answer.len(), "fockytv p2p: answer sent");
         self.send(jam::p2p_answer(&from, &answer));
         let ended = self.ended.clone();
@@ -450,10 +482,10 @@ impl P2pRoom {
 
     /// Drops `nick`'s session (only session `id`, when given): whether there was one. Dropping the handle ends it.
     fn end_session(&self, nick: &str, id: Option<u64>) -> bool {
-        let Some(mirror) = self.mirror.upgrade() else {
+        let Some(viewers) = self.viewers.upgrade() else {
             return false;
         };
-        let mut viewers = locked(&mirror.viewers);
+        let mut viewers = locked(&viewers);
         let before = viewers.len();
         viewers.retain(|viewer| viewer.nick != nick || id.is_some_and(|id| viewer.id != id));
         viewers.len() != before
@@ -463,7 +495,14 @@ impl P2pRoom {
     /// the viewer told; the end of one already dropped says nothing more.
     fn session_event(&self, nick: &str, id: u64, event: Event) {
         match event {
-            Event::Connected { .. } => info!(viewer = %nick, "fockytv p2p: the viewer is connected"),
+            Event::Connected { .. } => {
+                if let Some(viewers) = self.viewers.upgrade()
+                    && let Some(viewer) = locked(&viewers).iter_mut().find(|viewer| viewer.id == id)
+                {
+                    viewer.connected = true;
+                    info!(viewer = %nick, "fockytv p2p: the viewer is connected");
+                }
+            }
             Event::Failed(failure) => info!(viewer = %nick, ?failure, "fockytv p2p: the session failed"),
             Event::Ended { .. } => {
                 if self.end_session(nick, Some(id)) {
@@ -734,13 +773,19 @@ fn lives(updates: mpsc::UnboundedSender<Update>) {
                     }
                 }
             }
-            let changed = {
+            let added = {
                 let mut lives = locked(&crate::plugins::fockytv::LIVES);
-                let changed = *lives != next;
-                *lives = next;
-                changed
+                if *lives == next {
+                    None
+                } else {
+                    let added = next.keys().filter(|key| !lives.contains_key(*key)).cloned().collect();
+                    *lives = next;
+                    Some(added)
+                }
             };
-            if changed && updates.send(Update::PluginFockyTvPresence).is_err() {
+            if let Some(added) = added
+                && updates.send(Update::PluginFockyTvLives(added)).is_err()
+            {
                 return;
             }
             tokio::time::sleep(LIVES_POLL).await;
@@ -788,6 +833,9 @@ pub(crate) fn watch(
                 () = controls.stopped() => break DisconnectReason::Requested,
                 event = received.recv() => match event {
                     Some(SubEvent::Connected) => { send(StreamEvent::Connected); }
+                    Some(SubEvent::Viewers { before, after }) => {
+                        send(StreamEvent::Viewers { before, after });
+                    }
                     Some(SubEvent::Video { codec, data, rtp_time, keyframe, .. }) => {
                         if !live && keyframe {
                             live = true;

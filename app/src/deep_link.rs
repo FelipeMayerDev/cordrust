@@ -80,8 +80,39 @@ pub fn parse_protocol(url: &str) -> Option<Link> {
     })
 }
 
-/// A link to the web app: `https://discord.com/channels/...` on discord.com, ptb, canary or discordapp.com.
+/// The short hosts (`INVITE_HOST`, `GIFT_CODE_HOST`, `GUILD_TEMPLATE_HOST`) and the place of the app a
+/// `https://<host>/<code>` link stands for. Only a single `[a-zA-Z0-9-]+` segment counts (`N` of module 486889), so
+/// `discord.gg/channels/...` is not a place of the app.
+///
+/// Not in the pinned client for the gift and template hosts: its link click (module 697794) opens those two in the
+/// browser, whose page then hands `/gifts/<code>` or `/template/<code>` back to the app. Here the app opens them
+/// directly, as it does for `discord.com/template/<code>` links.
+const SHORT_HOSTS: [(&str, &str); 3] = [
+    ("discord.gg", "/invite/"),
+    ("discord.gift", "/gifts/"),
+    ("discord.new", "/template/"),
+];
+
+fn short_host_link(url: &str) -> Option<Link> {
+    let parsed = dc_state::coded_links::parse_url(url);
+    if !matches!(parsed.protocol.as_deref(), Some("http:" | "https:")) {
+        return None;
+    }
+    SHORT_HOSTS.iter().find_map(|(host, place)| {
+        let code = dc_state::coded_links::short_host_code(url, host)?;
+        Some(Link {
+            path: format!("{place}{code}"),
+            query: parsed.query.clone().unwrap_or_default(),
+        })
+    })
+}
+
+/// A link to the web app: `https://discord.com/channels/...` on discord.com, ptb, canary or discordapp.com, or a
+/// short host link (`SHORT_HOSTS`).
 pub fn parse_web(url: &str) -> Option<Link> {
+    if let Some(link) = short_host_link(url.trim()) {
+        return Some(link);
+    }
     let url = url.trim();
     let rest = strip_scheme(url, "https://").or_else(|| strip_scheme(url, "http://"))?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -131,7 +162,8 @@ pub enum Route {
     GuildPage { guild: u64, name: String },
     /// `/users/<id>`.
     User(u64),
-    /// `/invite/<code>`, `/app/invite-with-guild-onboarding/<code>`.
+    /// `/invite/<code>`, `/app/invite-with-guild-onboarding/<code>`: the invite key (`fB` of module 21599, the code
+    /// with the query's `event`, `channel` and `message`).
     Invite(String),
     /// `/gifts/<code>`, `/app/gifts/<code>`.
     Gift(String),
@@ -176,6 +208,15 @@ pub enum Route {
 
 fn id(segment: &str) -> Option<u64> {
     segment.parse().ok()
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.split('#').next().unwrap_or(value))
+        .filter(|value| !value.is_empty())
 }
 
 /// The web router's table (`eC`), for the places a desktop link can lead to.
@@ -248,8 +289,14 @@ pub fn route(link: &Link) -> Route {
         }
         ["users", user] => id(user).map_or_else(other, Route::User),
         ["invite", code, ..] | ["app", "invite-with-guild-onboarding", code] => {
-            Route::Invite((*code).to_owned())
+            let search = (!link.query.is_empty()).then(|| format!("?{}", link.query));
+            Route::Invite(dc_state::coded_links::invite_key(code, search.as_deref()))
         }
+        ["invite-proxy", channel] => id(channel).map_or_else(other, |channel| Route::Channel {
+            guild: None,
+            channel,
+            message: query_param(&link.query, "messageId").and_then(id),
+        }),
         ["gifts", code, ..] | ["app", "gifts", code] => Route::Gift((*code).to_owned()),
         ["template", code, ..] => Route::Template((*code).to_owned()),
         ["settings", section] => Route::Settings {
@@ -424,10 +471,53 @@ pub fn register_protocol() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// The desktop entry that hands `<protocol>://` links to `exe` on Linux: what a package's `.desktop` file declares
+/// (`MimeType=x-scheme-handler/<protocol>`), with the same `--url -- <link>` arguments as the Windows command.
+#[cfg(unix)]
+pub fn desktop_entry(protocol: &str, exe: &Path) -> String {
+    let dir = exe.parent().unwrap_or(Path::new(""));
+    format!(
+        "[Desktop Entry]\nType=Application\nName=gravecord\nComment=Text and voice chat for gamers.\n\
+         Exec=\"{}\" --url -- %u\nIcon={}\nTerminal=false\nCategories=Network;InstantMessaging;\n\
+         MimeType=x-scheme-handler/{protocol};\nStartupWMClass=gravecord\n",
+        exe.display(),
+        dir.join("gravecord.png").display(),
+    )
+}
+
+/// The desktop entry's file name under `applications`.
+#[cfg(unix)]
+pub const DESKTOP_FILE: &str = "gravecord.desktop";
+
+/// Writes [`desktop_entry`] for the running executable to `$XDG_DATA_HOME/applications` (else
+/// `~/.local/share/applications`) and makes it the handler of the scheme with `xdg-mime`. Never called from a capture
+/// run or a test.
+#[cfg(unix)]
+pub fn register_protocol() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share")))
+        .ok_or_else(|| std::io::Error::other("no home folder"))?;
+    let dir = data.join("applications");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(DESKTOP_FILE), desktop_entry(PROTOCOL, &exe))?;
+    let scheme = format!("x-scheme-handler/{PROTOCOL}");
+    // Both are optional parts of a desktop: without them the file alone is still found by most launchers.
+    let _ = std::process::Command::new("xdg-mime")
+        .args(["default", DESKTOP_FILE, &scheme])
+        .status();
+    let _ = std::process::Command::new("update-desktop-database")
+        .arg(&dir)
+        .status();
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn register_protocol() -> std::io::Result<()> {
     Err(std::io::Error::other(
-        "protocol registration is Windows only",
+        "protocol registration is not available on this platform",
     ))
 }
 
@@ -565,6 +655,47 @@ mod tests {
             }
         );
         assert!(matches!(link("discord://-/channels/x/20"), Route::Other(_)));
+        assert_eq!(
+            link("discord:///invite-proxy/20"),
+            Route::Channel {
+                guild: None,
+                channel: 20,
+                message: None
+            }
+        );
+        assert_eq!(
+            link("discord:///invite-proxy/20?messageId=99"),
+            Route::Channel {
+                guild: None,
+                channel: 20,
+                message: Some(99)
+            }
+        );
+        assert!(matches!(link("discord:///invite-proxy/bad"), Route::Other(_)));
+    }
+
+    #[test]
+    fn short_hosts_stand_for_their_places() {
+        assert_eq!(
+            link("https://discord.gg/abc-1"),
+            Route::Invite("abc-1".to_owned())
+        );
+        assert_eq!(
+            link("http://www.discord.gg/abc?event=1234567890123456789"),
+            Route::Invite("abc?event=1234567890123456789".to_owned())
+        );
+        assert_eq!(
+            link("https://discord.gift/G1ft"),
+            Route::Gift("G1ft".to_owned())
+        );
+        assert_eq!(
+            link("https://discord.new/Tmpl"),
+            Route::Template("Tmpl".to_owned())
+        );
+        // Only one segment: these are not places of the app.
+        assert!(parse_web("https://discord.gg/channels/1/2").is_none());
+        assert!(parse_web("https://discord.gift/").is_none());
+        assert!(parse_web("https://promos.discord.gg/x").is_none());
     }
 
     #[test]
@@ -579,6 +710,11 @@ mod tests {
             Route::Invite("xyz".to_owned())
         );
         assert_eq!(link("discord://-/gifts/g1"), Route::Gift("g1".to_owned()));
+        // An invite keeps the event of its query.
+        assert_eq!(
+            link("https://discord.com/invite/abc?event=1234567890123456789&x=1"),
+            Route::Invite("abc?event=1234567890123456789".to_owned())
+        );
         assert_eq!(
             link("discord://-/template/t1"),
             Route::Template("t1".to_owned())
@@ -687,6 +823,27 @@ mod tests {
         );
         assert_eq!(url_from_args(args(&["discord://-/users/3"])), None);
         assert_eq!(url_from_args(args(&["g.exe", "--start-minimized"])), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_desktop_entry_hands_the_scheme_to_the_executable() {
+        let entry = desktop_entry("discord", Path::new("/opt/gravecord/gravecord"));
+        assert!(entry.starts_with("[Desktop Entry]\n"));
+        assert!(entry.contains("\nExec=\"/opt/gravecord/gravecord\" --url -- %u\n"));
+        assert!(entry.contains("\nMimeType=x-scheme-handler/discord;\n"));
+        assert!(entry.contains("\nIcon=/opt/gravecord/gravecord.png\n"));
+        // What the launch reads back from `Exec`.
+        let args = [
+            "/opt/gravecord/gravecord",
+            "--url",
+            "--",
+            "discord://-/channels/1/2",
+        ];
+        assert_eq!(
+            url_from_args(args.map(str::to_owned)).as_deref(),
+            Some("discord://-/channels/1/2")
+        );
     }
 
     #[test]

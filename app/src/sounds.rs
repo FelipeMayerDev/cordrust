@@ -8,7 +8,7 @@
 //! the per-sound switches; the hooks that play events do (`useSound`, module 596339: `isSoundDisabled(sound)` first,
 //! volume 0.4), and the Preview Sound links do not.
 //!
-//! The files are not bundled (DECISIONS.md): each is fetched once from `https://discord.com/assets/<file>`, kept under
+//! The files are not bundled: each is fetched once from `https://discord.com/assets/<file>`, kept under
 //! `%LOCALAPPDATA%\gravecord\sounds` and decoded in memory. Capture runs play nothing and fetch nothing; they only keep a
 //! trace of what would have played, for the harness.
 
@@ -193,6 +193,9 @@ impl SoundpackState {
 
 /// `getSoundpack()`.
 pub fn current_pack() -> Pack {
+    if crate::ui::equi_tweaks_disable_holiday() {
+        return Pack::Classic;
+    }
     SoundpackState::load().soundpack
 }
 
@@ -399,12 +402,192 @@ fn streamer_sounds_disabled() -> bool {
             .unwrap_or(true)
 }
 
+fn external_cache() -> &'static Mutex<HashMap<String, Arc<Decoded>>> {
+    static EXT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Decoded>>>> = OnceLock::new();
+    EXT_CACHE.get_or_init(Mutex::default)
+}
+
+fn external_disk_path(cache_name: &str) -> Option<std::path::PathBuf> {
+    if cache_name.is_empty()
+        || !cache_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    storage::data_dir().map(|dir| dir.join("sounds").join("plugins").join(cache_name))
+}
+
+fn start_decoded_playback(
+    decoded: Arc<Decoded>,
+    volume: f32,
+    output: Output,
+    looped: bool,
+    handle: &Handle,
+) {
+    let multiplier = crate::ui::plugin_hooks::notification_volume_factor();
+    match (looped, multiplier) {
+        (true, Some(factor)) => {
+            dc_voice::sound::play_looped_scaled(decoded, volume, factor, output, handle)
+        }
+        (false, Some(factor)) => {
+            dc_voice::sound::play_scaled(decoded, volume, factor, output, handle)
+        }
+        (true, None) => dc_voice::sound::play_looped(decoded, volume, output, handle),
+        (false, None) => dc_voice::sound::play(decoded, volume, output, handle),
+    }
+}
+
+pub(crate) fn play_decoded(decoded: Arc<Decoded>, volume: f32) -> Handle {
+    let handle = Handle::new();
+    if streamer_sounds_disabled()
+        || storage::is_capture_run()
+        || std::env::var_os("GRAVECORD_INERT").is_some()
+    {
+        return handle;
+    }
+    start_decoded_playback(
+        decoded,
+        volume.clamp(0.0, 2.0),
+        Output::Default,
+        false,
+        &handle,
+    );
+    handle
+}
+
+pub(crate) fn load_external_cached(cache_name: &str, url: &str) -> Result<Arc<Decoded>, String> {
+    if let Some(decoded) = external_cache()
+        .lock()
+        .ok()
+        .and_then(|files| files.get(cache_name).cloned())
+    {
+        return Ok(decoded);
+    }
+    if let Some(bytes) = external_disk_path(cache_name).and_then(|p| std::fs::read(p).ok())
+        && let Ok(decoded) = dc_voice::sound::decode_any(bytes)
+    {
+        let arc = Arc::new(decoded);
+        if let Ok(mut files) = external_cache().lock() {
+            files.insert(cache_name.to_owned(), arc.clone());
+        }
+        return Ok(arc);
+    }
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    let runtime = RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or("no runtime")?;
+    let fetch_url = url.to_owned();
+    let bytes = runtime.block_on(async move {
+        let fetch = dc_http::download::Fetch {
+            max_bytes: MAX_BYTES,
+            timeout: Some(std::time::Duration::from_secs(20)),
+            redirects: 5,
+            https_redirects: true,
+        };
+        dc_http::download::get(&fetch_url, fetch)
+            .await
+            .map(|f| f.bytes)
+            .map_err(|e| e.to_string())
+    })?;
+    let decoded = dc_voice::sound::decode_any(bytes.clone()).map_err(str::to_owned)?;
+    if let Some(path) = external_disk_path(cache_name) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    let arc = Arc::new(decoded);
+    if let Ok(mut files) = external_cache().lock() {
+        files.insert(cache_name.to_owned(), arc.clone());
+    }
+    Ok(arc)
+}
+
+pub(crate) fn play_external_cached(cache_name: &str, url: &str, volume: f32) -> Handle {
+    let handle = Handle::new();
+    if streamer_sounds_disabled()
+        || storage::is_capture_run()
+        || std::env::var_os("GRAVECORD_INERT").is_some()
+    {
+        return handle;
+    }
+    if let Some(decoded) = external_cache()
+        .lock()
+        .ok()
+        .and_then(|files| files.get(cache_name).cloned())
+    {
+        start_decoded_playback(decoded, volume, Output::Default, false, &handle);
+        return handle;
+    }
+    let cache_key = cache_name.to_owned();
+    let fetch_url = url.to_owned();
+    let waiting = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("gravecord-plugin-sound".into())
+        .spawn(move || {
+            if let Ok(decoded) = load_external_cached(&cache_key, &fetch_url)
+                && !waiting.is_stopped()
+            {
+                start_decoded_playback(decoded, volume, Output::Default, false, &waiting);
+            }
+        });
+    handle
+}
+
+fn play_local_file(
+    path: &std::path::Path,
+    volume: f32,
+    output: Output,
+    looped: bool,
+    handle: &Handle,
+) {
+    let key = format!("file:{}", path.display());
+    if let Some(decoded) = external_cache()
+        .lock()
+        .ok()
+        .and_then(|files| files.get(&key).cloned())
+    {
+        start_decoded_playback(decoded, volume, output, looped, handle);
+        return;
+    }
+    let path_buf = path.to_path_buf();
+    let waiting = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("gravecord-custom-sound".into())
+        .spawn(move || {
+            let Ok(bytes) = std::fs::read(&path_buf) else {
+                return;
+            };
+            let Ok(decoded) = dc_voice::sound::decode_any(bytes) else {
+                return;
+            };
+            let arc = Arc::new(decoded);
+            if let Ok(mut files) = external_cache().lock() {
+                files.insert(key, arc.clone());
+            }
+            if !waiting.is_stopped() {
+                start_decoded_playback(arc, volume, output, looped, &waiting);
+            }
+        });
+}
+
 /// `Ak(sound, volume, undefined, undefined, { outputChannel })`: play a sound now (as soon as its file is here).
 pub fn play_with(sound: &str, volume: f32, output: Output) -> Handle {
     play_inner(sound, volume, output, false)
 }
 
-fn play_inner(sound: &str, volume: f32, output: Output, looped: bool) -> Handle {
+fn play_inner(sound: &str, mut volume: f32, output: Output, looped: bool) -> Handle {
     let handle = Handle::new();
     if streamer_sounds_disabled() {
         debug!(sound, "sound suppressed by streamer mode");
@@ -417,24 +600,27 @@ fn play_inner(sound: &str, volume: f32, output: Output, looped: bool) -> Handle 
     if storage::is_capture_run() || std::env::var_os("GRAVECORD_INERT").is_some() {
         return handle;
     }
-    let name = pack_sound(current_pack(), sound);
-    let Some(file) = asset_file(name) else {
+    let mut name = pack_sound(current_pack(), sound).to_owned();
+    if let Some(custom) = crate::ui::plugin_hooks::custom_sounds::resolve_for_playback(sound) {
+        volume = (volume * custom.volume_factor).clamp(0.0, 2.0);
+        if let Some(path) = custom.file_path {
+            play_local_file(std::path::Path::new(&path), volume, output, looped, &handle);
+            return handle;
+        }
+        if let Some(mapped) = custom.mapped_sound {
+            name = mapped;
+        }
+    }
+    let Some(file) = asset_file(&name) else {
         debug!(sound, "no sound file for this name");
         return handle;
-    };
-    let start_playback = move |decoded: Arc<Decoded>, h: &Handle| {
-        if looped {
-            dc_voice::sound::play_looped(decoded, volume, output, h);
-        } else {
-            dc_voice::sound::play(decoded, volume, output, h);
-        }
     };
     let cached = cache()
         .lock()
         .ok()
         .and_then(|files| files.get(file).cloned());
     if let Some(decoded) = cached {
-        start_playback(decoded, &handle);
+        start_decoded_playback(decoded, volume, output, looped, &handle);
         return handle;
     }
     let waiting = handle.clone();
@@ -447,7 +633,7 @@ fn play_inner(sound: &str, volume: f32, output: Output, looped: bool) -> Handle 
                     files.insert(file, decoded.clone());
                 }
                 if !waiting.is_stopped() {
-                    start_playback(decoded, &waiting);
+                    start_decoded_playback(decoded, volume, output, looped, &waiting);
                 }
             }
             Err(error) => warn!(file, "sound unavailable: {error}"),
@@ -616,9 +802,6 @@ pub(crate) fn fetch_url_limited(url: &str, max_bytes: usize) -> Result<Vec<u8>, 
 /// A file from a URL and its `Content-Type` (empty when the answer names none).
 pub(crate) fn fetch_url_typed(url: &str, max_bytes: usize) -> Result<(Vec<u8>, String), String> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    // One client for Discord's hosts (the bare one these requests always used) and one, plain, for any other.
-    static DISCORD: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    static OTHER: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let runtime = RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -629,52 +812,27 @@ pub(crate) fn fetch_url_typed(url: &str, max_bytes: usize) -> Result<(Vec<u8>, S
         })
         .as_ref()
         .ok_or("no runtime")?;
-    let client = if dc_http::plain::is_discord_url(url) {
-        &DISCORD
-    } else {
-        &OTHER
-    };
-    let client = client
-        .get_or_init(|| {
-            dc_http::plain::builder_for(url)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .clone()?;
     let url = url.to_owned();
     runtime.block_on(async move {
         let asked = std::time::Instant::now();
-        let mut response = client
-            .get(dc_proto::replay::rewrite(&url).as_ref())
-            .send()
+        let fetch = dc_http::download::Fetch {
+            max_bytes,
+            timeout: Some(std::time::Duration::from_secs(20)),
+            redirects: 0,
+            https_redirects: false,
+        };
+        let file = dc_http::download::get(&url, fetch)
             .await
             .map_err(|error| error.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("status {}", response.status()));
-        }
-        let kind = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        if response
-            .content_length()
-            .is_some_and(|size| size > max_bytes as u64)
-        {
-            return Err("file too large".to_owned());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            if chunk.len() > max_bytes - bytes.len() {
-                return Err("file too large".to_owned());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        dc_proto::replay::record_http("GET", &url, 200, Some(&kind), asked.elapsed(), &bytes);
-        Ok((bytes, kind))
+        dc_proto::replay::record_http(
+            "GET",
+            &url,
+            200,
+            Some(&file.content_type),
+            asked.elapsed(),
+            &file.bytes,
+        );
+        Ok((file.bytes, file.content_type))
     })
 }
 
@@ -846,7 +1004,7 @@ mod tests {
             last_experiment: Some(event.experiment.to_owned()),
         };
         assert_eq!(soundpack_update(&halloween, event, true), None);
-        // The owner switched back to classic during the event: it is not forced again.
+        // The user switched back to classic during the event: it is not forced again.
         let chose_classic = SoundpackState {
             soundpack: Pack::Classic,
             last_experiment: Some(event.experiment.to_owned()),

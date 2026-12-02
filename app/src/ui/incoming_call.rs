@@ -107,7 +107,8 @@ impl RingAudio {
                 .map(|time| time.subsec_nanos())
                 .unwrap_or(0);
             let played = if name == "call_ringing" {
-                ring_variant(nanos % 1000 + 1, nanos / 1000)
+                super::plugin_hooks::secret_ringtone::ringtone_override(nanos / 1000)
+                    .unwrap_or_else(|| ring_variant(nanos % 1000 + 1, nanos / 1000))
             } else {
                 name
             };
@@ -140,7 +141,10 @@ impl Root {
             .calls
             .get_incoming_calls(gated)
             .iter()
-            .any(|call| !self.dm_call_in(Some(call.channel)));
+            .any(|call| {
+                !self.dm_call_in(Some(call.channel))
+                    && !self.call_ignored(call.channel, call.sender)
+            });
         let outgoing = self.call.as_ref().is_some_and(|call| {
             call.guild == 0
                 && self
@@ -163,6 +167,42 @@ impl Root {
         crate::sounds::prefetch_call_sounds();
         let inputs = self.ring_inputs();
         self.ring_audio.reconcile(ring_sound(inputs));
+        if !self.dmc.incoming && inputs.incoming {
+            let gated = self.incoming_gated();
+            if let Some(call) = self
+                .stores
+                .calls
+                .get_incoming_calls(gated)
+                .iter()
+                .find(|call| {
+                    !self.dm_call_in(Some(call.channel))
+                        && !self.call_ignored(call.channel, call.sender)
+                })
+            {
+                let channel = self
+                    .stores
+                    .private_channels
+                    .iter()
+                    .find(|dm| dm.id == call.channel);
+                let caller = call
+                    .sender
+                    .and_then(|id| self.stores.users.get(&id))
+                    .map(|user| user.display_name().to_owned())
+                    .or_else(|| channel.map(|dm| self.private_channel_name(dm)))
+                    .unwrap_or_else(|| dc_intl::tr("Incoming Call").to_owned());
+                let video_mode = self
+                    .stores
+                    .voice_members(0, call.channel)
+                    .iter()
+                    .any(|state| state.self_video || state.self_stream);
+                let subtitle = if video_mode {
+                    dc_intl::tr("Incoming Video Call...")
+                } else {
+                    dc_intl::tr("Incoming Call...")
+                };
+                self.xs_overlay_on_call(&caller, subtitle);
+            }
+        }
         self.dmc.incoming = inputs.incoming;
         self.dmc.outgoing = inputs.outgoing;
         if inputs.incoming || inputs.outgoing {
@@ -223,6 +263,7 @@ impl Root {
             .iter()
             .filter(|call| {
                 !self.dm_call_in(Some(call.channel))
+                    && !self.call_ignored(call.channel, call.sender)
                     && !(viewing_uncovered && self.channel == Some(call.channel))
             })
             .cloned()
@@ -470,6 +511,8 @@ impl Root {
                 gpui::deferred(
                     div()
                         .id(gpui::SharedString::from(format!("incoming-call-{id}")))
+                        // A web view under the card steps aside while it shows (`web_frames.rs`).
+                        .child(super::web_frames::layer_probe())
                         .absolute()
                         .left(px(left))
                         .top(px(top))
@@ -494,24 +537,16 @@ impl Root {
                                 .child(super::voice_view::spinner())
                         }))
                         .children(picture.map(|image| {
-                            div().absolute().inset_0().child(
-                                gpui::img(image)
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
+                            div().absolute().inset_0().child(super::video_tiles::camera_frame(image))
                         }))
                         .children(preview.then(|| {
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(84.))
-                                .bg(gpui::linear_gradient(
+                            div().absolute().top_0().left_0().right_0().h(px(84.)).bg(
+                                gpui::linear_gradient(
                                     180.,
                                     gpui::linear_color_stop(gpui::rgba(0x18191cff), 0.),
                                     gpui::linear_color_stop(gpui::rgba(0x18191c00), 1.),
-                                ))
+                                ),
+                            )
                         }))
                         .children(preview.then(|| {
                             div()
@@ -539,8 +574,8 @@ impl Root {
                                 cx.notify();
                             }),
                         )
-                        .on_mouse_move(
-                            cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        .on_mouse_move(cx.listener(
+                            move |this, event: &gpui::MouseMoveEvent, _, cx| {
                                 if let Some(drag) = this.dmc.incoming_drag.as_mut()
                                     && drag.channel == id
                                     && !drag.moved
@@ -552,8 +587,8 @@ impl Root {
                                         cx.notify();
                                     }
                                 }
-                            }),
-                        )
+                            },
+                        ))
                         .on_mouse_up(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _: &gpui::MouseUpEvent, _, _| {
@@ -596,11 +631,13 @@ impl Root {
                                     btn.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.tip = None;
-                                        this.dmc.incoming_preview = None;
-                                        this.join_dm_call(id, true, cx);
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.tip = None;
+                                            this.dmc.incoming_preview = None;
+                                            this.join_dm_call(id, true, cx);
+                                        },
+                                    ))
                                 }))
                                 .child(
                                     join_btn
@@ -663,12 +700,12 @@ impl Root {
                                 let size = window.viewport_size();
                                 if let Some(drag) = this.dmc.incoming_drag.as_mut() {
                                     let delta = event.position - drag.pointer;
-                                    let card_w =
-                                        if this.dmc.incoming_preview == Some(drag.channel) {
-                                            475.
-                                        } else {
-                                            232.
-                                        };
+                                    let card_w = if this.dmc.incoming_preview == Some(drag.channel)
+                                    {
+                                        475.
+                                    } else {
+                                        232.
+                                    };
                                     // `maxX` / `maxY` of the draggable are the window's size.
                                     let x = (drag.from.0 + f32::from(delta.x))
                                         .clamp(0., (f32::from(size.width) - card_w).max(0.));

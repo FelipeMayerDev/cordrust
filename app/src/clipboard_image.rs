@@ -48,7 +48,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<RgbaImage> {
         .map(|picture| picture.to_rgba8())
 }
 
-/// Puts `picture` on the clipboard as `CF_DIB` and "PNG". In inert capture runs nothing is written: the owner's
+/// Puts `picture` on the clipboard as `CF_DIB` and "PNG". In inert capture runs nothing is written: the system
 /// clipboard is never touched by tests.
 #[cfg(windows)]
 pub(crate) fn write(picture: &RgbaImage) -> Result<(), &'static str> {
@@ -63,11 +63,6 @@ pub(crate) fn write(picture: &RgbaImage) -> Result<(), &'static str> {
     let png = png(picture).ok_or("PNG encoding failed")?;
     let dib = dib(picture);
     unsafe { set(&[(CF_DIB, &dib), (png_format()?, &png)]) }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn write(_picture: &RgbaImage) -> Result<(), &'static str> {
-    Err("clipboard images are written on Windows only")
 }
 
 #[cfg(windows)]

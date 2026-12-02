@@ -6,7 +6,7 @@
 //! stream can be shown, as soon as it is decoded.
 
 use super::Root;
-use super::video_tiles::{Key, Slots, render_image};
+use super::video_tiles::{Key, ShownSizes, Slots, render_image_fitted};
 use crate::net::Request;
 use dc_proto::op::Op;
 use dc_voice::{
@@ -24,13 +24,13 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The body of the Camera Unavailable alert: the official text when no camera was found (`bhqSWl`), otherwise what
 /// went wrong, so a camera which is listed but would not open is not reported as missing.
 fn camera_failure_text(reason: &str) -> String {
     if reason == dc_media::camera::NOT_FOUND {
-        "Uh oh, we can't detect any camera.".to_owned()
+        dc_intl::tr("Uh oh, we can't detect any camera.").to_owned()
     } else {
         reason.to_owned()
     }
@@ -63,10 +63,13 @@ fn synthetic_spec(text: &str) -> Option<(u32, u32, u32, u64)> {
     .then_some((width, height, fps, seconds))
 }
 
+/// A source's latest picture: its sequence number, the picture and the colour its stream declares.
+type Latest = (u64, Arc<dc_media::Picture>, dc_media::Colour);
+
 /// The latest picture of every source, written by decoder threads, with a sequence number per picture.
 #[derive(Default)]
 pub(super) struct Frames {
-    latest: Mutex<HashMap<Key, (u64, Arc<dc_media::Picture>)>>,
+    latest: Mutex<HashMap<Key, Latest>>,
     dirty: AtomicBool,
     seen: AtomicU64,
     /// Wakes the picture task. A wake with nobody waiting is kept for the next wait, so none is lost.
@@ -79,7 +82,10 @@ impl Frames {
         self.latest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((frame.user, frame.source), (seq, Arc::new(frame.picture)));
+            .insert(
+                (frame.user, frame.source),
+                (seq, Arc::new(frame.picture), frame.colour),
+            );
         if !self.dirty.swap(true, Ordering::AcqRel) {
             self.wake.notify_one();
         }
@@ -97,6 +103,22 @@ impl Frames {
             }
         })
         .await;
+    }
+
+    /// The size of the latest picture of a source.
+    fn size_of(&self, key: &Key) -> Option<(u32, u32)> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map(|(_, picture, _)| (picture.width, picture.height))
+    }
+
+    /// Wakes the picture task as a new picture would.
+    fn poke(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.wake.notify_one();
+        }
     }
 
     /// A picture arrived since the last call.
@@ -120,13 +142,13 @@ impl Frames {
         &self,
         slots: &mut Slots<Arc<RenderImage>>,
         paused: impl Fn(&Key) -> bool,
-    ) -> Vec<(Key, u64, Arc<dc_media::Picture>)> {
+    ) -> Vec<(Key, u64, Arc<dc_media::Picture>, dc_media::Colour)> {
         self.latest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(key, (seq, _))| !paused(key) && slots.wanted(**key, *seq))
-            .map(|(key, (seq, picture))| (*key, *seq, picture.clone()))
+            .filter(|(key, (seq, ..))| !paused(key) && slots.wanted(**key, *seq))
+            .map(|(key, (seq, picture, colour))| (*key, *seq, picture.clone(), *colour))
             .collect()
     }
 
@@ -145,7 +167,7 @@ impl Frames {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(user, source))
-            .map(|(_, picture)| picture.clone())
+            .map(|(_, picture, _)| picture.clone())
     }
 }
 
@@ -219,6 +241,12 @@ pub(super) struct Video {
     frames: Arc<Frames>,
     /// The gpui image of every source's latest picture.
     pub(super) images: Slots<Arc<RenderImage>>,
+    /// Where the views drew each source lately, so a picture is uploaded no larger than they need.
+    pub(super) shown: std::cell::RefCell<ShownSizes>,
+    /// The main window's device pixels per logical pixel, as of its last frame.
+    pub(super) scale: std::cell::Cell<f32>,
+    /// Sources a view now draws larger than their image was made for: their latest picture is converted again.
+    regrow: std::cell::RefCell<std::collections::HashSet<Key>>,
     pumping: bool,
     streams: HashMap<StreamKey, Live>,
     /// Owners whose streams we started watching in this call, kept across server-side `STREAM_DELETE`
@@ -269,6 +297,13 @@ impl Video {
 
     pub(super) fn clear_watched_owners(&mut self) {
         self.watched_owners.clear();
+    }
+
+    pub(super) fn sending_stream_key(&self) -> Option<StreamKey> {
+        self.streams
+            .iter()
+            .find(|(_, live)| live.last.role == Role::Send)
+            .map(|(key, _)| *key)
     }
 
     /// `describe` for capture logs: pictures received so far and the streams with their status.
@@ -428,6 +463,7 @@ impl Root {
         if self.call.is_none() {
             return;
         }
+        self.start_voice_tick(cx);
         let frames = self.video.frames.clone();
         frames.clear();
         self.video_release(cx);
@@ -467,6 +503,15 @@ impl Root {
         .detach();
     }
 
+    /// A native or FockyTV camera for a participant in this voice state.
+    pub(super) fn camera_in_voice_state(&self, state: &dc_state::VoiceState) -> bool {
+        state.self_video || self.call.as_ref().is_some_and(|call| {
+            call.channel == state.channel_id
+                && (call.fockytv_cameras.viewing(state.user_id)
+                    || (call.camera && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)))
+        })
+    }
+
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
     /// `Event::VideoState`), a stream is one we send or watch.
     fn video_source_live(&self, key: &Key) -> bool {
@@ -484,10 +529,11 @@ impl Root {
                 {
                     call.camera
                 } else {
-                    self.stores
-                        .voice_members(call.guild, call.channel)
-                        .iter()
-                        .any(|state| state.user_id == user && state.self_video)
+                    call.fockytv_cameras.viewing(user)
+                        || self.stores
+                            .voice_members(call.guild, call.channel)
+                            .iter()
+                            .any(|state| state.user_id == user && state.self_video)
                 }
             }
             VideoSource::Stream(owner) => self.video.streams.keys().any(|key| key.owner() == owner),
@@ -533,11 +579,21 @@ impl Root {
         let paused = |key: &Key| {
             pause_all || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
         };
-        for (key, seq, picture) in self.video.frames.pending(&mut self.video.images, paused) {
+        for key in self.video.regrow.take() {
+            self.video.images.redo(&key);
+        }
+        let now = std::time::Instant::now();
+        for (key, seq, picture, colour) in self.video.frames.pending(&mut self.video.images, paused)
+        {
+            let fit = self
+                .video
+                .shown
+                .borrow()
+                .fit(&key, picture.width, picture.height, now);
             cx.spawn(async move |this, cx| {
                 let image = cx
                     .background_executor()
-                    .spawn(async move { render_image(&picture) })
+                    .spawn(async move { render_image_fitted(&picture, fit, colour) })
                     .await;
                 let _ = this.update(cx, |root, cx| {
                     let had_image = image.is_some();
@@ -555,6 +611,40 @@ impl Root {
         }
     }
 
+    /// A view draws `key`'s picture this frame: `shown` in logical pixels of the main window, scaled to device pixels.
+    /// A popped-out call is another window, whose scale is not known here: its pictures stay whole. When the view
+    /// now needs more pixels than the shown image has (the tile grew, the stream was zoomed or focused), the latest
+    /// picture is converted again at once rather than with the next one, which a paused stream never sends.
+    pub(super) fn video_shown(&self, key: Key, shown: super::video_tiles::Shown) {
+        use super::video_tiles::Shown;
+        let scale = self.video.scale.get().max(1.);
+        let shown = match shown {
+            _ if self.call_popped_out() => Shown::Whole,
+            Shown::Contain(w, h) => Shown::Contain(w * scale, h * scale),
+            Shown::Whole => Shown::Whole,
+        };
+        let now = std::time::Instant::now();
+        let mut sizes = self.video.shown.borrow_mut();
+        sizes.note(key, shown, now);
+        let (Some((width, height)), Some(image)) = (
+            self.video.frames.size_of(&key),
+            self.video.images.image(&key),
+        ) else {
+            return;
+        };
+        let wanted = sizes
+            .fit(&key, width, height, now)
+            .unwrap_or((width, height));
+        let has = image.size(0);
+        // A pixel or two of rounding is not a size change.
+        if (has.width.0 as u32) + 2 < wanted.0 && (has.height.0 as u32) + 2 < wanted.1 {
+            drop(sizes);
+            if self.video.regrow.borrow_mut().insert(key) {
+                self.video.frames.poke();
+            }
+        }
+    }
+
     /// Every image goes back to gpui (the call ended).
     pub(super) fn video_release(&mut self, cx: &mut Context<Self>) {
         for image in self.video.images.clear() {
@@ -568,7 +658,7 @@ impl Root {
         let turning_on = self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted());
+            .is_some_and(|call| !call.camera_wanted());
         if turning_on && self.always_preview_video() {
             // "Always preview video": the modal opens first; its Turn On Camera calls `voice_camera_start`.
             self.open_camera_preview(cx);
@@ -582,13 +672,13 @@ impl Root {
         if self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted())
+            .is_some_and(|call| !call.camera_wanted())
         {
             self.voice_camera_toggle(cx);
         }
     }
 
-    fn voice_camera_toggle(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn voice_camera_toggle(&mut self, cx: &mut Context<Self>) {
         // The Test Video camera and the call's camera never share the device.
         self.camera_test_stop(cx);
         // The stored Video Background is on the engine before the camera opens.
@@ -597,15 +687,18 @@ impl Root {
             return;
         };
         let controls = &call.controls;
-        if controls.camera_wanted() {
+        if call.fockytv_cameras.publishing() {
+            self.fockytv_camera_stop();
+        } else if controls.camera_wanted() {
             controls.set_camera(None);
         } else {
-            let device = crate::storage::get("audio.video_device")
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .filter(|id| !id.is_empty())
-                .or_else(|| dc_voice::camera_devices().into_iter().next().map(|d| d.id))
-                .unwrap_or_default();
-            controls.set_camera(Some(device));
+            let devices = dc_voice::camera_devices();
+            let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
+            if self.fockytv_takes_go_live() {
+                self.fockytv_camera_start(device);
+            } else {
+                controls.set_camera(Some(device));
+            }
         }
         cx.notify();
     }
@@ -622,7 +715,7 @@ impl Root {
                     // `T` of VideoBackgroundStore (module 912630): video on in the channel with a background set.
                     call.used_background |= *camera && background;
                     if was != *camera {
-                        crate::sounds::play_event(if *camera { "camera_on" } else { "camera_off" });
+                        crate::sounds::play_event(super::voice_sounds::camera_sound(*camera));
                     }
                     let (guild, channel) = (call.guild, call.channel);
                     self.send_voice_state(guild, Some(channel));
@@ -630,6 +723,7 @@ impl Root {
                 true
             }
             dc_voice::Event::CameraFailed { reason } => {
+                debug!(%reason, "camera failed");
                 warn!("camera failed: {reason}");
                 self.camera_error = Some(camera_failure_text(reason));
                 true
@@ -700,7 +794,7 @@ impl Root {
         started: Started,
         cx: &mut Context<Self>,
     ) {
-        self.stream_start_with(source, started, None, cx);
+        self.stream_start_with(source, started, None, false, cx);
     }
 
     /// [`Self::stream_start`] as the replacement of a Go Live that was stopped for it, with what that one fed
@@ -710,6 +804,7 @@ impl Root {
         source: StreamSource,
         started: Started,
         carried: Option<Arc<dyn dc_voice::StreamMirror>>,
+        restarting: bool,
         cx: &mut Context<Self>,
     ) {
         let Some((me, session)) = self.stream_identity() else {
@@ -761,7 +856,7 @@ impl Root {
             // FockyTV on: the Go Live is captured here and goes only to FockyTV (the mirror), never to Discord.
             info!("stream: local (FockyTV)");
             if let Some(call) = &self.call {
-                let _ = self.requests.send(Request::StreamLocal {
+                let requested = self.requests.send(Request::StreamLocal {
                     key,
                     owner: me,
                     source,
@@ -769,6 +864,9 @@ impl Root {
                     controls: self.video.streams[&key].controls.clone(),
                     generation,
                 });
+                if requested.is_ok() && !restarting && !self.room(call.guild, channel).is_silent() {
+                    crate::sounds::play_event("stream_started");
+                }
             }
             cx.notify();
             return;
@@ -779,6 +877,7 @@ impl Root {
             data: streams::create(guild, channel, None),
         });
         self.stream_watchdog(key, generation, cx);
+        self.streamer_mode_on_stream(true);
         cx.notify();
     }
 
@@ -835,7 +934,7 @@ impl Root {
                         ..
                     }) = root.video.pending_restart.take()
                 {
-                    root.stream_start_with(source, started, mirror, cx);
+                    root.stream_start_with(source, started, mirror, true, cx);
                     root.vv.focus.tile = focus;
                 }
             });
@@ -1082,6 +1181,7 @@ impl Root {
                     layout: dc_media::Layout::Rgba,
                     data,
                 },
+                colour: dc_media::Colour::default(),
             });
         }
         cx.notify();
@@ -1229,13 +1329,16 @@ impl Root {
         }
     }
 
-    fn stream_stop_key(&mut self, key: StreamKey, cx: &mut Context<Self>) {
+    pub(super) fn stream_stop_key(&mut self, key: StreamKey, cx: &mut Context<Self>) {
         self.video.watched_owners.remove(&key.owner());
         let Some(mut live) = self.video.streams.remove(&key) else {
             return;
         };
         info!("stream: stop");
         live.controls.stop();
+        if live.last.role == Role::Send {
+            self.streamer_mode_on_stream(false);
+        }
         let _ = live.tracker.stopped();
         if !live.local {
             let _ = self.requests.send(Request::StreamOp {
@@ -1310,12 +1413,12 @@ impl Root {
         Some(super::modal::render_small(
             super::modal::Spec {
                 id: "camera-error-modal",
-                title: "Camera Unavailable".into(),
+                title: dc_intl::tr("Camera Unavailable").into(),
                 subtitle: Some(div().child(reason).into_any_element()),
                 body: None,
                 buttons: vec![super::modal::button(
                     "camera-error-okay",
-                    "Okay",
+                    dc_intl::tr("Okay"),
                     super::modal::Tone::Primary,
                     |this, _, _| this.camera_error = None,
                 )],
@@ -1339,10 +1442,13 @@ impl Root {
     /// when our camera is on.
     pub(super) fn choose_camera(&mut self, id: String, cx: &mut Context<Self>) {
         crate::storage::set("audio.video_device", Value::String(id.clone()));
-        if let Some(call) = &self.call
-            && call.controls.camera_wanted()
-        {
-            call.controls.set_camera(Some(id));
+        if let Some(call) = &self.call {
+            if call.fockytv_cameras.publishing() {
+                self.fockytv_camera_stop();
+                self.fockytv_camera_start(id);
+            } else if call.controls.camera_wanted() {
+                call.controls.set_camera(Some(id));
+            }
         }
         cx.notify();
     }
@@ -1645,8 +1751,17 @@ impl Root {
                 ..
             }) = self.video.pending_restart.take()
         {
-            self.stream_start_with(source, started, mirror, cx);
+            self.stream_start_with(source, started, mirror, true, cx);
             self.vv.focus.tile = focus;
+        }
+    }
+
+    pub(super) fn fockytv_publisher_viewer_sound(&self, channel: u64, before: usize, after: usize) {
+        if self.video.streams.iter().any(|(key, live)| {
+            key.channel() == channel && live.local && live.last.role == Role::Send
+        }) && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+        {
+            crate::sounds::play_event(sound);
         }
     }
 
@@ -1667,6 +1782,14 @@ impl Root {
         else {
             return;
         };
+        if let StreamEvent::Viewers { before, after } = event {
+            if live.last.status == StreamStatus::Live
+                && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+            {
+                crate::sounds::play_event(sound);
+            }
+            return;
+        }
         if let StreamEvent::Quality { height, fps } = event {
             live.remote_quality = Some((height, fps));
             cx.notify();
@@ -1793,10 +1916,20 @@ impl Root {
                 self.stream_was_full(key.to_string(), cx);
             }
             if let Some(live) = self.video.streams.remove(&key) {
-                // `STREAM_DELETE` (module 616356): ENDED unless unavailable or unauthorized; kept only for the
-                // stream on screen (`b !== r && w(r)`), and never in a Stage (module 566331 closes it there).
                 let focused =
                     self.vv.focus.tile == Some((key.owner(), super::video_tiles::TileKind::Stream));
+                if live.last.role == Role::Send {
+                    self.streamer_mode_on_stream(false);
+                    self.video.pending_restart = None;
+                    if focused {
+                        self.vv.focus.tile = None;
+                    }
+                    self.video.frames.retain(|&(user, source)| {
+                        !(user == key.owner() && source == VideoSource::Stream(key.owner()))
+                    });
+                }
+                // `STREAM_DELETE` (module 616356): ENDED unless unavailable or unauthorized; kept only for the
+                // stream on screen (`b !== r && w(r)`), and never in a Stage (module 566331 closes it there).
                 if !tell_gateway
                     && live.last.role == Role::Watch
                     && focused
@@ -1872,6 +2005,7 @@ mod tests {
                 layout: dc_media::Layout::Rgba,
                 data: vec![0; 16],
             },
+            colour: dc_media::Colour::default(),
         }
     }
 

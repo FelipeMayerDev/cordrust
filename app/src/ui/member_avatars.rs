@@ -136,6 +136,12 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub(super) fn active_image_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.frames
+            .values()
+            .flat_map(|frame| [Some(frame.avatar), frame.decoration].into_iter().flatten())
+    }
+
     fn decode(&mut self, source: &Image) -> Option<Arc<RgbaImage>> {
         self.decoded
             .entry(source.id())
@@ -455,6 +461,9 @@ impl Root {
         user: &'a User,
         guild: Option<Id>,
     ) -> Option<&'a AvatarDecoration> {
+        if super::plugin_hooks::declutter::hides_avatar_decoration() {
+            return None;
+        }
         let member = guild.and_then(|guild| self.stores.members.get(guild, user.id));
         AvatarDecoration::equipped(
             user.avatar_decoration.as_deref(),
@@ -611,14 +620,8 @@ impl Root {
             .iter()
             .filter_map(|(_, decoration)| decoration.as_ref()?.expires_at)
             .min_by(f64::total_cmp);
-        for (_, decoration) in members {
-            if let Some(decoration) = decoration {
-                self.request_image(
-                    format!("avatar-decoration:{}", decoration.sku_id),
-                    decoration.static_url(),
-                );
-            }
-        }
+        // Not in the pinned client: Decor asks who wears which of its decorations (`plugin_hooks/decor.rs`).
+        self.decor_prepare(members.iter().map(|(user, _)| *user), cx);
         let generation = {
             let mut cache = self.member_avatars.borrow_mut();
             if cache.expiry == expiry {
@@ -678,7 +681,17 @@ impl Root {
         status: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        self.decorated_avatar(user, status, Size::Profile, false, true, cx)
+        self.profile_avatar_in(user, self.guild, status, cx)
+    }
+
+    pub(super) fn profile_avatar_in(
+        &self,
+        user: &User,
+        guild: Option<Id>,
+        status: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.decorated_avatar_in(user, guild, status, Size::Profile, (false, true), cx)
             .parity("profile-avatar")
     }
 
@@ -743,14 +756,28 @@ impl Root {
         };
         let equipped = self.equipped_decoration_in(user, guild);
         let deco_sku = equipped.as_ref().map_or(0, |d| d.sku_id);
-        let decoration = equipped.and_then(|decoration| {
-            let key = format!("avatar-decoration:{}", decoration.sku_id);
-            let cached = self.images.get(&key).cloned();
-            if cached.is_none() {
-                self.want_image(key, decoration.static_url(), cx);
+        // Not in the pinned client: a Decor decoration in place of the account's (`plugin_hooks/decor.rs`).
+        let decor = super::plugin_hooks::decor_decoration(user.id);
+        let deco_sku = decor
+            .as_ref()
+            .map_or(deco_sku, |(key, _)| super::plugin_hooks::decor_tag(key));
+        let decoration = match decor {
+            Some((key, url)) => {
+                let cached = self.images.get(&key).cloned();
+                if cached.is_none() {
+                    self.want_image(key, url, cx);
+                }
+                cached
             }
-            cached
-        });
+            None => equipped.and_then(|decoration| {
+                let key = format!("avatar-decoration:{}", decoration.sku_id);
+                let cached = self.images.get(&key).cloned();
+                if cached.is_none() {
+                    self.want_image(key, decoration.static_url(), cx);
+                }
+                cached
+            }),
+        };
         let cache = self.member_avatars.clone();
         let user = user.id;
         let mut status = Status::parse(status, self.stores.presence.is_mobile_online(user));

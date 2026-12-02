@@ -12,6 +12,26 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Assets used by the same message renderer in the timeline, pins and forwarded copies.
+pub(super) fn attachment_preview_url(attachment: &Attachment) -> Option<String> {
+    let (width, height) = super::fit_media(
+        attachment.width.unwrap_or(1),
+        attachment.height.unwrap_or(1),
+    );
+    if attachment.is_image() {
+        Some(attachment_url(attachment, width, height))
+    } else if attachment.is_video() {
+        Some(if reqwest::Url::parse(&attachment.proxy_url).is_ok() {
+            scaled_image_url(&attachment.proxy_url, false, width, height)
+        } else {
+            attachment
+                .video_poster_url()
+                .unwrap_or_else(|| attachment.proxy_url.clone())
+        })
+    } else {
+        None
+    }
+}
+
 pub(super) fn wanted(
     message: &Message,
     animate_gifs: bool,
@@ -25,21 +45,7 @@ pub(super) fn wanted(
     media.extend(super::poll::wanted(message));
     media.extend(super::components::wanted(message));
     for attachment in &message.attachments {
-        let (width, height) = super::fit_media(
-            attachment.width.unwrap_or(1),
-            attachment.height.unwrap_or(1),
-        );
-        let url = if attachment.is_image() {
-            attachment_url(attachment, width, height)
-        } else if attachment.is_video() {
-            if reqwest::Url::parse(&attachment.proxy_url).is_ok() {
-                scaled_image_url(&attachment.proxy_url, false, width, height)
-            } else {
-                attachment
-                    .video_poster_url()
-                    .unwrap_or_else(|| attachment.proxy_url.clone())
-            }
-        } else {
+        let Some(url) = attachment_preview_url(attachment) else {
             continue;
         };
         media.push((format!("attachment:{}", attachment.id), url));
@@ -104,25 +110,37 @@ pub(super) fn wanted(
             }
         }
     }
+    // The emoji of the soundmoji chips (module 632760), from the sounds the message carries.
+    for sound in &message.extra.soundboard_sounds {
+        if let Some(id) = &sound.emoji_id {
+            media.push((
+                format!("custom:{id}"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+            ));
+        } else if let Some(name) = &sound.emoji_name
+            && let Some(file) = dc_tokens::emoji_file(name)
+        {
+            media.push((
+                format!("emoji:{name}"),
+                format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+            ));
+        }
+    }
     for reaction in &message.reactions {
-        if let Some(file) = dc_tokens::emoji_file(&reaction.name) {
+        if let Some(id) = reaction.emoji_id {
+            media.push((
+                format!("emoji-id:{id}"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48"),
+            ));
+        } else if let Some(file) = dc_tokens::emoji_file(&reaction.name) {
             media.push((
                 format!("emoji:{}", reaction.name),
                 format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
             ));
         }
     }
-    if let Some(forwarded) = &message.forwarded {
+    if let Some(copy) = message.forwarded_copy() {
         // `forwarded_block` renders this copy with the forwarding message's cache keys.
-        let copy = Message {
-            content: forwarded.content.clone(),
-            attachments: forwarded.attachments.clone(),
-            embeds: forwarded.embeds.clone(),
-            flags: forwarded.flags,
-            reactions: Vec::new(),
-            forwarded: None,
-            ..message.clone()
-        };
         media.extend(wanted(&copy, animate_gifs, animate_emoji));
     }
     media
@@ -220,6 +238,54 @@ pub(super) fn attachment_obscure_kind(
     None
 }
 
+/// The hidden spoiler of an `ObscureWrapper` of type `attachment` (module 302031 `S`, `880150.css`): a cover over the
+/// whole box (`spoilerContainer` with `--radius-sm` corners) holding the centred "SPOILER" warning, `padding: 8px 12px`,
+/// 20px corners, 15px semibold upper case on `--opacity-black-60` in `--primary-200`; under the pointer
+/// `--opacity-black-88` and `--white`. `blur` puts the media under it out of focus (`hiddenSpoiler`'s
+/// `--custom-message-attachment-spoiler-blur-radius`, 44px); without it the cover is the box's own
+/// `--spoiler-hidden-background` (a File component's card is `opacity: 0` while hidden, `fileHidden_aMNXbv`). The
+/// caller adds the click that reveals.
+pub(super) fn spoiler_cover(id: &str, blur: bool) -> gpui::Stateful<gpui::Div> {
+    let group = SharedString::from(format!("{id}-group"));
+    let cover = div()
+        .id(SharedString::from(id.to_owned()))
+        .group(group.clone())
+        .occlude()
+        .absolute()
+        .inset_0()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center();
+    let cover = if blur {
+        let mut tint = color("--spoiler-hidden-background");
+        if tint.a > 0.65 {
+            tint.a = 0.45;
+        }
+        cover.backdrop_blur(px(44.)).bg(tint)
+    } else {
+        cover
+            .bg(color("--spoiler-hidden-background"))
+            .hover(|style| style.bg(color("--spoiler-hidden-background-hover")))
+    };
+    cover.child(
+        div()
+            .id(SharedString::from(format!("{id}-label")))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(20.))
+            .bg(rgba(0x00000099))
+            .group_hover(group.clone(), |style| style.bg(rgba(0x000000e0)))
+            .text_size(px(15.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(600.))
+            .text_color(color("--primary-200"))
+            .group_hover(group, |style| style.text_color(color("--white")))
+            .child(dc_intl::t!("F+x38C").to_uppercase()),
+    )
+}
+
 pub(super) fn attachment_url(attachment: &Attachment, width: u32, height: u32) -> String {
     // Not in the pinned client: FixImagesQuality's full-resolution picture (`plugin_hooks.rs`).
     if let Some(url) = super::plugin_hooks::fixed_image_url(
@@ -281,6 +347,11 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
     let Ok(mut url) = reqwest::Url::parse(base) else {
         return base.to_owned();
     };
+    // Direct CDN assets use `?size=N` (486020 / ViewIcons) rather than media proxy `width=`/`height=` params;
+    // rewriting `?size=` to `width=`/`height=` causes the CDN to ignore sizing and return 128px.
+    if url.host_str() == Some("cdn.discordapp.com") {
+        return base.trim_end_matches(['?', '&']).to_owned();
+    }
     // A proxy URL may already describe a thumbnail. Replace its sizing parameters instead of sending two
     // widths (the proxy can keep the first), while retaining the attachment's signed query.
     let retained: Vec<(String, String)> = url
@@ -550,50 +621,17 @@ impl Root {
             (ObscureKind::SensitiveContent, false) => {
                 Some(self.attachment_sensitive_toggle_button(wrapper, cx))
             }
-            (ObscureKind::Spoiler, true) => {
-                let group = SharedString::from(format!("spoiler-group-{attachment_id}"));
-                let mut tint = color("--spoiler-hidden-background");
-                if tint.a > 0.65 {
-                    tint.a = 0.45;
-                }
-                Some(
-                    div()
-                        .id(SharedString::from(format!(
-                            "obscure-spoiler-{attachment_id}"
-                        )))
-                        .parity("attachment-spoiler-cover")
-                        .group(group.clone())
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(8.))
-                        .backdrop_blur(px(44.))
-                        .bg(tint)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reveal_spoiler_attachment(attachment_id, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(20.))
-                                .bg(rgba(0x00000099))
-                                .group_hover(group.clone(), |style| style.bg(rgba(0x000000e0)))
-                                .text_size(px(15.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(600.))
-                                .text_color(color("--primary-200"))
-                                .group_hover(group, |style| style.text_color(color("--white")))
-                                .child(dc_intl::t!("F+x38C").to_uppercase()),
-                        )
-                        .into_any_element(),
-                )
-            }
+            (ObscureKind::Spoiler, true) => Some(
+                spoiler_cover(&format!("obscure-spoiler-{attachment_id}"), true)
+                    // `parity` makes its element relative (capture builds): the cover goes back over the tile.
+                    .parity("attachment-spoiler-cover")
+                    .absolute()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reveal_spoiler_attachment(attachment_id, cx);
+                        cx.stop_propagation();
+                    }))
+                    .into_any_element(),
+            ),
             (ObscureKind::SensitiveContent, true) => Some(
                 div()
                     .id(SharedString::from(format!(
@@ -659,6 +697,11 @@ impl Root {
             Some(wrapper) => {
                 let key = format!("attachment:{}", attachment.id);
                 let poster = self.images.get(&key).cloned();
+                if poster.is_none()
+                    && let Some(url) = attachment_preview_url(attachment)
+                {
+                    self.images.want(key.clone(), url);
+                }
                 div()
                     .id(SharedString::from(format!("attachment-{}", attachment.id)))
                     .relative()
@@ -690,6 +733,11 @@ impl Root {
         let key = format!("attachment:{}", attachment.id);
         let hovered = key.clone();
         let image = self.images.get(&key).cloned();
+        if image.is_none()
+            && let Some(url) = attachment_preview_url(attachment)
+        {
+            self.images.want(key.clone(), url);
+        }
         let clicked = message.clone();
         let (url, media_key) = (attachment.url.clone(), key.clone());
         let (w, h) = size;
@@ -760,7 +808,7 @@ impl Root {
                     )
             }));
 
-        div()
+        let tile = div()
             .id(SharedString::from(format!("{id_prefix}-{}", attachment.id)))
             // The `<img>`'s or `<video>`'s `alt` (module 548146 `k` and `w`: the attachment's description) is its
             // accessible name.
@@ -793,6 +841,12 @@ impl Root {
                 // Not in the pinned client: where the viewer opens from (`motion/media_open.rs`).
                 this.child(self.anchor_probe(super::lightbox::source_key(&key)))
                     .children(self.alt_text_overlay(attachment, cx))
+                    .children(self.favorite_anything_star(
+                        format!("{id_prefix}-fav-any-{}", attachment.id),
+                        group.clone(),
+                        attachment,
+                        cx,
+                    ))
                     .children(favorite_target.map(|target| {
                         self.gif_favorite_button(
                             format!("{id_prefix}-gif-fav-{}", attachment.id),
@@ -820,8 +874,21 @@ impl Root {
                         }),
                     )
             })
-            .children(wrapper.and_then(|wrapper| self.attachment_obscure_overlay(wrapper, cx)))
-            .into_any_element()
+            .children(wrapper.and_then(|wrapper| self.attachment_obscure_overlay(wrapper, cx)));
+        if !hidden
+            && attachment.is_image()
+            && let Some(tip) = super::plugin_hooks::image_filename_tip(&attachment.url)
+        {
+            return self
+                .with_tip(
+                    format!("img-fn-att-{}", attachment.id),
+                    super::tooltip::Tip::body(super::tooltip::Body::Text(tip.into()), Side::Top),
+                    tile,
+                    cx,
+                )
+                .into_any_element();
+        }
+        tile.into_any_element()
     }
 }
 
@@ -832,7 +899,7 @@ impl Root {
     /// The Image component's error state (`N` of module 251843): the picture did not load. `imageErrorWrapper_W6wEGA`
     /// (a centred column, `--space-8` apart and above and below) with the illustration (`imageErrorIllustration`: at
     /// most 160 wide, contained, shrinking first) and "Image failed to load." (`body-sm/medium`, `text-subtle`).
-    fn image_failed(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn image_failed(&self, cx: &mut Context<Self>) -> AnyElement {
         let art = self.images.get(IMAGE_ERROR_ART).cloned();
         if art.is_none() {
             self.want_image(IMAGE_ERROR_ART.to_owned(), IMAGE_ERROR_ART.to_owned(), cx);
@@ -1502,6 +1569,8 @@ mod tests {
         let animated = image_url(&result, true, 960, 480);
         assert!(!animated.contains("format="));
         assert!(!animated.contains("quality="));
+        let cdn_avatar = "https://cdn.discordapp.com/avatars/1/abc.webp?size=1024";
+        assert_eq!(image_url(cdn_avatar, false, 512, 512), cdn_avatar);
     }
 
     fn sample_attachment(filename: &str, flags: u64, proxy_url: &str) -> Attachment {

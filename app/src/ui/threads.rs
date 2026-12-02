@@ -115,7 +115,7 @@ pub(super) fn short_ago(milliseconds: i64) -> String {
     } else if seconds < 2_592_000 {
         format!("{}d ago", seconds / 86_400)
     } else if seconds < 31_104_000 {
-        ">30d ago".to_owned()
+        dc_intl::t("kHo4Or").to_owned()
     } else {
         let then = chrono::Utc::now() - chrono::Duration::milliseconds(milliseconds);
         then.format("%B %-d, %Y").to_string()
@@ -405,6 +405,10 @@ impl Root {
         let threads = self.sidebar_threads(parent);
         let count = threads.len();
         let now = chrono::Utc::now();
+        let parent_nsfw = self
+            .current_guild()
+            .and_then(|g| g.channels.iter().find(|c| c.id == parent))
+            .is_some_and(|c| c.nsfw);
         threads
             .into_iter()
             .enumerate()
@@ -489,13 +493,24 @@ impl Root {
                                     color("--channels-default")
                                 })
                                 .child(div().flex_1().truncate().child(thread.name.clone()))
-                                .when(mentions > 0, |this| {
-                                    this.child(super::unread_badges::number(
+                                .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
+                                .children(
+                                    super::unread_badges::animated_number(
+                                        super::motion::key(&("thread-badge", id)),
                                         mentions,
                                         "--background-feedback-notification",
                                         None,
-                                    ))
-                                }),
+                                    )
+                                    .or_else(|| {
+                                        super::plugin_hooks::unread_count_badge::unread_pill_for_channel(
+                                            &self.stores,
+                                            guild,
+                                            id,
+                                            thread.is_muted(now),
+                                            mentions,
+                                        )
+                                    }),
+                                ),
                         ),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -533,7 +548,7 @@ impl Root {
             style.caret = super::hsla("--input-text-default");
             style.placeholder = super::hsla("--input-placeholder-text-default");
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder("Search for Thread Name".to_owned());
+            editor.set_placeholder(dc_intl::tr("Search for Thread Name").to_owned());
             editor
         });
         let events = cx.subscribe(&search, |this, editor, event: &EditorEvent, cx| {
@@ -743,12 +758,14 @@ impl Root {
         self.thread_browser = None;
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_placeholder("New Thread".to_owned());
+            editor.set_placeholder(dc_intl::tr("New Thread").to_owned());
             editor
         });
         let message = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_placeholder("Enter a message to start the conversation!".to_owned());
+            editor.set_placeholder(
+                dc_intl::tr("Enter a message to start the conversation!").to_owned(),
+            );
             editor
         });
         let name_events = cx.subscribe(&name, |this, editor, event: &EditorEvent, cx| {
@@ -867,6 +884,8 @@ impl Root {
                 content,
                 files: Vec::new(),
                 reply: None,
+                // As TRAFFIC/thread-create.json and thread-from-message.json record the first message.
+                context: Some(serde_json::json!({"location": "thread_creation"})),
             });
         }
         if let Some(guild) = created_in {
@@ -887,6 +906,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thread.id;
+        let parent = thread.parent_id;
         let guild = self.guild;
         let has_faces = self
             .stores
@@ -968,8 +988,12 @@ impl Root {
                             .child("\u{2022}"),
                     );
             }
-            row.child(div().flex_none().child(format!("Last active {since}")))
-                .into_any_element()
+            row.child(
+                div()
+                    .flex_none()
+                    .child(dc_intl::format("5Wk9+o", &[("time", since.into())])),
+            )
+            .into_any_element()
         } else if let Some(message) = last {
             // `D`: avatar, name, ": ", the content (16 px markup, clipped with an ellipsis), " • ", time.
             let author = self
@@ -1019,7 +1043,7 @@ impl Root {
             // `B`: "No recent messages  •  <time>".
             let since = ago(thread.last_message_id.unwrap_or(thread.id));
             line()
-                .child(format!("No recent messages\u{a0} \u{2022} \u{a0}{since}"))
+                .child(format!("{}\u{a0} \u{2022} \u{a0}{since}", dc_intl::t("Jmh6n9")))
                 .into_any_element()
         };
         // `U`: the thread's members, from `getMemberIdsPreview` and `getMemberCount` (at most 50 shown).
@@ -1083,6 +1107,13 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.thread_browser = None;
                 this.thread_modal = false;
+                // From the Threads popout a thread of the channel in view opens beside it (`openThreadAsSidebar`);
+                // from All Active Threads it opens as the channel.
+                // With Open threads in split view off it opens as the channel too.
+                if !show_channel_name && this.channel == Some(parent) && this.threads_split_view() {
+                    this.open_thread_side(id, cx);
+                    return;
+                }
                 if let Some(guild) = guild {
                     this.select(guild, Some(id));
                 }
@@ -1156,10 +1187,12 @@ impl Root {
     ) -> Option<AnyElement> {
         let browser = self.thread_browser.as_ref()?;
         let anchor = self.tip_anchors.borrow().get("header-threads").copied();
+        let (width, list_max) = browser_size(self.viewport);
         // The popout's right edge meets the Threads button's.
         let left = anchor
-            .map_or(416., |bounds| f32::from(bounds.right()) - 480.)
+            .map_or(416., |bounds| f32::from(bounds.right()) - width)
             .max(8.);
+        let card = width - 40.;
         let search_focused =
             gpui::Focusable::focus_handle(browser.search.read(cx), cx).is_focused(window);
         let query = browser.query.trim().to_lowercase();
@@ -1209,28 +1242,34 @@ impl Root {
                 .into_any_element()
         };
         if !joined.is_empty() {
-            list.push(heading(format!("{} joined threads", joined.len())));
+            list.push(heading(dc_intl::format(
+                "4E27fz",
+                &[("count", joined.len().to_string().into())],
+            )));
             list.extend(
                 joined
                     .iter()
-                    .map(|thread| self.thread_card(thread, false, 440., window, cx)),
+                    .map(|thread| self.thread_card(thread, false, card, window, cx)),
             );
         }
         if !others.is_empty() {
-            list.push(heading(format!("{} other active threads", others.len())));
+            list.push(heading(dc_intl::format(
+                "csPc4D",
+                &[("count", others.len().to_string().into())],
+            )));
             list.extend(
                 others
                     .iter()
-                    .map(|thread| self.thread_card(thread, false, 440., window, cx)),
+                    .map(|thread| self.thread_card(thread, false, card, window, cx)),
             );
         }
         if !archived.is_empty() {
             // Module 628707 `wUNQ+w`.
-            list.push(heading("older threads".to_owned()));
+            list.push(heading(dc_intl::t("wUNQ+w").to_owned()));
             list.extend(
                 archived
                     .iter()
-                    .map(|thread| self.thread_card(thread, false, 440., window, cx)),
+                    .map(|thread| self.thread_card(thread, false, card, window, cx)),
             );
         }
         let scroll = browser.scroll.clone();
@@ -1268,7 +1307,7 @@ impl Root {
                         .line_height(px(32.))
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-strong"))
-                        .child("There are no threads."),
+                        .child(dc_intl::tr("There are no threads.")),
                 )
                 .child(
                     div()
@@ -1276,7 +1315,9 @@ impl Root {
                         .text_center()
                         .line_height(px(20.))
                         .text_color(color("--text-default"))
-                        .child("Stay focused on a conversation with a thread - a temporary text channel."),
+                        .child(dc_intl::tr(
+                            "Stay focused on a conversation with a thread - a temporary text channel.",
+                        )),
                 )
                 .child(
                     div()
@@ -1295,38 +1336,47 @@ impl Root {
                         .font_weight(FontWeight(500.))
                         .text_color(color("--white"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_new_thread(window, cx)))
-                        .child("Create Thread"),
+                        .child(dc_intl::tr("Create Thread")),
                 )
                 .into_any_element()
         } else {
-            // With threads the popout is 400 tall: the 49px header and the list.
+            // With threads the list fills the popout's `min-height: 400px` under the 49px header and grows with its
+            // rows up to `max-height: 80vh`.
             div()
-                .id("threads-list")
-                .h(px(351.))
-                .overflow_y_scroll()
-                .track_scroll(&scroll)
-                // `j`: the next page is asked for when less than 200 px of the list remain below the view.
-                .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
-                    let near = this.thread_browser.as_ref().is_some_and(|browser| {
-                        let max = browser.scroll.max_offset().y;
-                        max + browser.scroll.offset().y < px(200.)
-                    });
-                    if near {
-                        this.thread_browser_load();
-                        cx.notify();
-                    }
-                }))
-                // Rows are x432..872 of the 416..896 panel: 16 left, 24 right (the scrollbar's 8 px gutter).
-                .pl(px(16.))
-                .pr(px(24.))
-                .children(list)
+                .relative()
+                .min_h(px(351.))
+                .max_h(px(list_max))
+                .child(
+                    div()
+                        .id("threads-list")
+                        .min_h(px(351.))
+                        .max_h(px(list_max))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        // `j`: the next page is asked for when less than 200 px of the list remain below the view.
+                        .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                            let near = this.thread_browser.as_ref().is_some_and(|browser| {
+                                let max = browser.scroll.max_offset().y;
+                                max + browser.scroll.offset().y < px(200.)
+                            });
+                            if near {
+                                this.thread_browser_load();
+                                cx.notify();
+                            }
+                        }))
+                        // Rows are x432..872 of the 416..896 panel: 16 left, 24 right (the scrollbar's 8 px gutter).
+                        .pl(px(16.))
+                        .pr(px(24.))
+                        .children(list),
+                )
+                .child(super::scrollbar::thin_vertical_fade(scroll))
                 .into_any_element()
         };
         let popout = div()
             .parity("thread-browser")
             .id("thread-browser")
             .occlude()
-            .w(px(480.))
+            .w(px(width))
             .rounded(px(8.))
             .bg(color("--background-surface-high"))
             .shadow(vec![gpui::BoxShadow {
@@ -1362,7 +1412,7 @@ impl Root {
                             .line_height(px(20.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-strong"))
-                            .child("Threads"),
+                            .child(dc_intl::tr("Threads")),
                     )
                     .child(
                         div()
@@ -1427,7 +1477,7 @@ impl Root {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_new_thread(window, cx)),
                             )
-                            .child("Create"),
+                            .child(dc_intl::tr("Create")),
                     ),
             )
             .child(body);
@@ -1501,7 +1551,7 @@ impl Root {
                     .line_height(px(24.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-strong"))
-                    .child("All Active Threads")
+                    .child(dc_intl::tr("All Active Threads"))
                     // The X is a 14 px glyph centred at (850.5, 84.5) of the golden: a 40 px button 8 px from the
                     // right edge and 7.5 px from the top of the modal.
                     .child(
@@ -1559,7 +1609,7 @@ impl Root {
                                 this.thread_modal = false;
                                 cx.notify();
                             }))
-                            .child("Close"),
+                            .child(dc_intl::tr("Close")),
                     ),
             );
         let pose = crate::ui::motion::modal_pose("active-threads");
@@ -1670,7 +1720,7 @@ impl Root {
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
-                                .child("New Thread"),
+                                .child(dc_intl::tr("New Thread")),
                         )
                         .child(
                             div()
@@ -1710,9 +1760,9 @@ impl Root {
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-strong"))
                                 .child(if from_message {
-                                    "Thread Name (Optional)"
+                                    dc_intl::tr("Thread Name (Optional)")
                                 } else {
-                                    "Thread Name"
+                                    dc_intl::tr("Thread Name")
                                 }),
                         )
                         .child(
@@ -1735,7 +1785,7 @@ impl Root {
                                     .line_height(px(20.))
                                     .font_weight(FontWeight(500.))
                                     .text_color(color("--text-strong"))
-                                    .child("Private Thread"),
+                                    .child(dc_intl::tr("Private Thread")),
                             )
                         })
                         .when(!from_message, |this| {
@@ -1779,7 +1829,9 @@ impl Root {
                                         div()
                                             .line_height(px(20.))
                                             .text_color(color("--text-default"))
-                                            .child("Only people you invite and moderators can see"),
+                                            .child(dc_intl::tr(
+                                                "Only people you invite and moderators can see",
+                                            )),
                                     ),
                             )
                         }),
@@ -1829,6 +1881,15 @@ impl Root {
     }
 }
 
+/// The thread browser's width and its list's tallest height for a window of `viewport` (width, height).
+/// `.browser_l-3BKx`: `width: 35vw` between `min-width: 480px` and `max-width: 600px`, and `max-height: 80vh`, of which
+/// the 49px header takes its share.
+fn browser_size(viewport: (f32, f32)) -> (f32, f32) {
+    let width = (viewport.0 * 0.35).clamp(480., 600.);
+    let list = (viewport.1 * 0.8 - 49.).max(351.);
+    (width, list)
+}
+
 /// The server a created thread belongs to: its own `guild_id`, else the one selected.
 fn created_thread_guild(body: &serde_json::Value, selected: Option<Id>) -> Option<Id> {
     body["guild_id"]
@@ -1846,6 +1907,21 @@ mod created_tests {
         let body = json!({"id": "9", "guild_id": "55"});
         assert_eq!(created_thread_guild(&body, Some(7)), Some(55));
         assert_eq!(created_thread_guild(&json!({"id": "9"}), Some(7)), Some(7));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::browser_size;
+
+    #[test]
+    fn the_browser_follows_the_window_between_its_limits() {
+        assert_eq!(browser_size((940., 500.)).0, 480.);
+        assert_eq!(browser_size((1280., 720.)), (480., 527.));
+        assert_eq!(browser_size((1600., 1000.)).0, 560.);
+        assert_eq!(browser_size((1920., 1080.)), (600., 815.));
+        // A short window keeps the list at the popout's 400px minimum.
+        assert_eq!(browser_size((940., 450.)).1, 351.);
     }
 }
 

@@ -12,7 +12,7 @@
 //! - A group's row in the DM list: the group avatar, the name, "{n} Members" under it, the close button on the right.
 //!
 //! Group DM states are not captured from the official client yet; sizes not in a module or its CSS follow the 1:1
-//! DM rows and are marked in `DECISIONS.md`.
+//! DM rows.
 
 use super::tooltip::{Side, Tip};
 use super::unread_dms::{avatar, group_icon};
@@ -181,11 +181,14 @@ impl Root {
                 .iter()
                 .take(2)
                 .map(|id| {
-                    self.stores
-                        .users
-                        .get(id)
-                        .and_then(|user| self.images.get(&avatar(user, 32).0))
-                        .cloned()
+                    self.stores.users.get(id).and_then(|user| {
+                        let (key, url) = avatar(user, 32);
+                        let found = self.images.get(&key).cloned();
+                        if found.is_none() {
+                            self.images.want(key, url);
+                        }
+                        found
+                    })
                 })
                 .collect();
             return div()
@@ -219,7 +222,11 @@ impl Root {
                 }))
                 .into_any_element();
         }
-        let image = self.images.get(&group_icon(channel).0).cloned();
+        let (key, url) = group_icon(channel);
+        let image = self.images.get(&key).cloned();
+        if image.is_none() {
+            self.images.want(key, url);
+        }
         div()
             .flex_none()
             .size(px(size))
@@ -261,16 +268,25 @@ impl Root {
         // Module 181254 `eX`: a group is typing when anyone but this account is, and online when any member is; the
         // typing pill is drawn in the online colour.
         let me = self.stores.current_user.as_ref().map(|user| user.id);
-        let typing = self
-            .stores
-            .typing_users(id, std::time::Instant::now())
-            .iter()
-            .any(|user| Some(*user) != me);
+        // Not in the pinned client: SilentTyping's `hideDmListTypingIndicators` (`plugin_hooks/silent_typing.rs`).
+        let typing = !super::plugin_hooks::silent_typing_hides_dm_list()
+            && self
+                .stores
+                .typing_users(id, std::time::Instant::now())
+                .iter()
+                .any(|user| Some(*user) != me);
         let online = channel
             .recipients
             .iter()
             .any(|user| self.stores.status(*user) == "online");
         let group = SharedString::from(format!("dm-row-{id}"));
+        // Not in the pinned client: MessagePeek's age of the last message (`plugin_hooks/message_peek.rs`).
+        let (peek_time, peek_inline) =
+            match self.message_peek_time(id, hovered, row_selected, timer.is_some()) {
+                Some((time, true)) => (None, Some(time)),
+                Some((time, false)) => (Some(time), None),
+                None => (None, None),
+            };
         div()
             .id(SharedString::from(format!("dm-{id}")))
             .on_mouse_up(
@@ -303,6 +319,9 @@ impl Root {
             .child(
                 div()
                     .id(SharedString::from(format!("dm-inner-{id}")))
+                    .relative()
+                    .overflow_hidden()
+                    .children(peek_time)
                     .h(px(42.))
                     .w(px(self.sidebar_row_width()))
                     .pl(px(8.))
@@ -346,32 +365,48 @@ impl Root {
                             .text_color(color(look.text))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .max_w_full()
                                     .min_w(px(0.))
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_size(px(16.))
-                                    .line_height(px(20.))
-                                    .font_weight(look.weight())
-                                    .child(self.private_channel_name(channel)),
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_size(px(16.))
+                                            .line_height(px(20.))
+                                            .font_weight(look.weight())
+                                            .when_some(
+                                                super::plugin_hooks::custom_user_colors::dm_list_color_rgb(id),
+                                                |this, rgb| this.text_color(gpui::rgb(rgb)),
+                                            )
+                                            .child(self.private_channel_name(channel)),
+                                    )
+                                    .children(peek_inline),
                             )
                             // Not in the pinned client: MessagePeek's last message in place of the member count
                             // (`plugin_hooks/message_peek.rs`).
-                            .children(match self.message_peek(channel, false) {
-                                super::plugin_hooks::Peek::Keep => Some(
-                                    div()
-                                        .mt(px(-2.))
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(500.))
-                                        .child(member_count_text(channel))
-                                        .into_any_element(),
-                                ),
-                                super::plugin_hooks::Peek::Empty => None,
-                                super::plugin_hooks::Peek::Line(line) => {
-                                    Some(div().mt(px(-2.)).child(line).into_any_element())
-                                }
-                            }),
+                            .children(
+                                match self
+                                    .message_peek(channel, None, false, hovered, look.text, cx)
+                                {
+                                    super::plugin_hooks::Peek::Keep => Some(
+                                        div()
+                                            .mt(px(-2.))
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight(500.))
+                                            .child(member_count_text(channel))
+                                            .into_any_element(),
+                                    ),
+                                    super::plugin_hooks::Peek::Empty => None,
+                                    super::plugin_hooks::Peek::Line(line) => {
+                                        Some(div().mt(px(-2.)).child(line).into_any_element())
+                                    }
+                                },
+                            ),
                     )
                     .children(timer.filter(|_| !hovered).map(|start| {
                         div()
@@ -748,7 +783,9 @@ impl Root {
     /// The member list beside a group (`membersWrap_86es0b`): "Members\u{2014}n", a row per person (the owner with a
     /// crown) and the "Invite to Group DM" button under them while there is room for more.
     pub(super) fn group_members_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.group_members_shown() {
+        let closing =
+            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::GroupMembers);
+        if !self.group_members_shown() && !closing {
             return None;
         }
         let channel = self.current_dm()?;
@@ -1454,13 +1491,8 @@ impl Root {
                     .collect();
                 let spec = dc_state::message_window::FetchSpec {
                     channel: group,
-                    before: None,
-                    after: None,
                     limit: 50,
-                    jump: None,
-                    truncate: false,
-                    last_message_id: None,
-                    started_ms: 0,
+                    ..Default::default()
                 };
                 self.group_members = true;
                 self.select_home(Some(group));

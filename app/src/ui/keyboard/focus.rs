@@ -367,6 +367,9 @@ impl Root {
                 self.forward.is_some(),
                 self.invite.is_some(),
                 self.create_channel.is_some(),
+                // Report Issue: its first step has no field, so a letter typed there must not reach
+                // the composer behind it.
+                self.report_issue.is_some(),
                 self.report.is_some(),
                 self.member_action.is_some(),
                 self.group_edit.is_some(),
@@ -421,6 +424,9 @@ impl Root {
                 self.guild_events.is_some(),
                 self.keys.help.is_some(),
                 self.keys.explainer.open,
+                // Not in the pinned client: MessageLoggerEnhanced's log view
+                // (`plugin_hooks/message_logger_enhanced.rs`).
+                super::super::plugin_hooks::message_logger_enhanced_view_open(),
             ]
             .into_iter()
             .filter(|open| *open)
@@ -856,7 +862,7 @@ impl Root {
             return true;
         }
         // An open autocomplete gets Tab before the browser-style tab order.
-        if keystroke.key == "tab" && typing && self.composer_key(keystroke, window, cx) {
+        if keystroke.key == "tab" && typing && self.composer_key(keystroke, false, window, cx) {
             return true;
         }
         if self.tab_key(keystroke, window, cx) {
@@ -867,6 +873,13 @@ impl Root {
             modal: self.modal_open() > 0,
             typing,
         };
+        // Not in the pinned client: QuickReply (`plugin_hooks/quick_reply.rs`) and ChannelTabs.
+        if self.channel_tabs_key(keystroke, facts.layers || facts.modal, cx) {
+            return true;
+        }
+        if self.quick_reply_key(keystroke, facts.layers || facts.modal, window, cx) {
+            return true;
+        }
         match route(keystroke, facts) {
             Route::Global(hit) => {
                 // Plain Escape reaches the chain after the overlays have had it (the end of the root handler).

@@ -84,6 +84,7 @@ pub(crate) enum FriendsTab {
     Online,
     All,
     Pending,
+    Implicit,
     Add,
 }
 
@@ -128,6 +129,7 @@ impl Root {
             "all" => FriendsTab::All,
             "online" => FriendsTab::Online,
             "pending" => FriendsTab::Pending,
+            "implicit" => FriendsTab::Implicit,
             "add" => FriendsTab::Add,
             _ => return "usage: friends all | online | pending | add".into(),
         };
@@ -484,6 +486,13 @@ impl Root {
                 };
                 (title, list)
             }
+            FriendsTab::Implicit => (
+                "IMPLICIT".to_owned(),
+                self.implicit_relationships_rows()
+                    .into_iter()
+                    .filter(|(user, _)| matches(user))
+                    .collect(),
+            ),
         }
     }
 
@@ -552,8 +561,24 @@ impl Root {
                 )
         };
         let subtitle = match kind {
-            RELATIONSHIP_INCOMING => dc_intl::tr("Incoming Friend Request").to_owned(),
-            RELATIONSHIP_OUTGOING => dc_intl::tr("Outgoing Friend Request").to_owned(),
+            RELATIONSHIP_INCOMING => {
+                let base = dc_intl::tr("Incoming Friend Request");
+                match super::plugin_hooks::sort_friends::date_suffix(
+                    self.stores.relationship_since.get(&id).map(String::as_str),
+                ) {
+                    Some(date) => format!("{base} — {date}"),
+                    None => base.to_owned(),
+                }
+            }
+            RELATIONSHIP_OUTGOING => {
+                let base = dc_intl::tr("Outgoing Friend Request");
+                match super::plugin_hooks::sort_friends::date_suffix(
+                    self.stores.relationship_since.get(&id).map(String::as_str),
+                ) {
+                    Some(date) => format!("{base} — {date}"),
+                    None => base.to_owned(),
+                }
+            }
             _ => status_label(&status).to_owned(),
         };
         let actions: Vec<AnyElement> = match kind {
@@ -780,6 +805,7 @@ impl Root {
     pub(super) fn friends_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.friends_tab;
         let requests = self.friend_request_count();
+        let implicit_tab = self.implicit_friends_tab_button(current == FriendsTab::Implicit, cx);
         let tab = |id: &'static str, label: &'static str, which: FriendsTab| {
             let active = current == which;
             div()
@@ -807,15 +833,16 @@ impl Root {
                     cx.listener(move |this, _, window, cx| this.set_friends_tab(which, window, cx)),
                 )
                 .child(label)
-                .when(which == FriendsTab::Pending && requests > 0, |tab| {
-                    tab.child(
-                        super::unread_badges::number(
-                            requests,
-                            "--badge-notification-background",
-                            Some("pending-request-badge"),
-                        )
-                        .ml(px(8.)),
+                .children(if which == FriendsTab::Pending {
+                    super::unread_badges::animated_number(
+                        super::motion::key("friends-pending-badge"),
+                        requests,
+                        "--badge-notification-background",
+                        Some("pending-request-badge"),
                     )
+                    .map(|badge| badge.ml(px(8.)))
+                } else {
+                    None
                 })
         };
         let adding = current == FriendsTab::Add;
@@ -857,6 +884,7 @@ impl Root {
             .when(self.stores.has_friends(), |header| {
                 header.child(tab("friends-all", dc_intl::tr("All"), FriendsTab::All))
             })
+            .children(implicit_tab)
             .when(self.has_pending(), |this| {
                 this.child(tab(
                     "friends-pending",
@@ -902,31 +930,70 @@ impl Root {
             // Module 596339 gives it the "New Group DM" tooltip (`HfOgA/`), below as module 753190 places it; the
             // icon brightens under the pointer as the other header tools.
             .child(
-                div().pl(px(8.)).pr(px(8.)).child(
-                    self.with_tip(
-                        "new-group-dm",
-                        Tip::text(dc_intl::t("HfOgA/"), Side::Bottom),
-                        div()
-                            .id("new-group-dm")
-                            .group("new-group-dm")
-                            .size(px(32.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.tip = None;
-                                this.open_group_dm_picker(window, cx);
-                            }))
-                            .child(
-                                icon("new_group", 20., "--text-muted")
-                                    .group_hover("new-group-dm", |style| {
-                                        style.text_color(color("--interactive-text-default"))
-                                    }),
-                            ),
-                        cx,
+                div()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .child(
+                        self.with_tip(
+                            "new-group-dm",
+                            Tip::text(dc_intl::t("HfOgA/"), Side::Bottom),
+                            div()
+                                .id("new-group-dm")
+                                .group("new-group-dm")
+                                .size(px(32.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.tip = None;
+                                    this.open_group_dm_picker(window, cx);
+                                }))
+                                .child(
+                                    icon("new_group", 20., "--text-muted").group_hover(
+                                        "new-group-dm",
+                                        |style| {
+                                            style.text_color(color("--interactive-text-default"))
+                                        },
+                                    ),
+                                ),
+                            cx,
+                        ),
+                    )
+                    .when(
+                        super::plugin_hooks::export_messages::export_contacts_on(),
+                        |bar| {
+                            bar.child(
+                                div().pl(px(8.)).child(
+                                    self.with_tip(
+                                        "export-contacts",
+                                        Tip::text("Export Contacts", Side::Bottom),
+                                        div()
+                                            .id("export-contacts")
+                                            .group("export-contacts")
+                                            .size(px(32.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.tip = None;
+                                                this.export_contacts(cx);
+                                            }))
+                                            .child(
+                                                icon("clips_download", 20., "--text-muted")
+                                                    .group_hover("export-contacts", |style| {
+                                                        style.text_color(color(
+                                                            "--interactive-text-default",
+                                                        ))
+                                                    }),
+                                            ),
+                                        cx,
+                                    ),
+                                ),
+                            )
+                        },
                     ),
-                ),
             )
     }
 
@@ -1092,6 +1159,7 @@ impl Root {
                             })),
                     ),
             )
+            .children(self.friend_codes_section(cx))
             .child(
                 div()
                     .pt(px(20.))
@@ -1178,6 +1246,7 @@ impl Root {
                 FriendsTab::Online => Some(dc_intl::t("v7HbiQ")),
                 FriendsTab::Pending => Some(dc_intl::t("aCYQ+P")),
                 FriendsTab::All => Some(dc_intl::t("Y4vMY8")),
+                FriendsTab::Implicit => Some("No implicit relationships found."),
                 FriendsTab::Add => None,
             };
             if let Some(note) = note {
@@ -1308,44 +1377,58 @@ impl Root {
                             .text_color(color("--text-default"))
                             .child(label),
                     )
-                    .child(
+                    .child({
+                        thread_local! {
+                            static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+                        }
+                        let scroll = SCROLL.with(Clone::clone);
                         div()
-                            .id("people-list")
+                            .relative()
                             .flex_1()
                             .w_full()
                             .min_w(px(0.))
                             .min_h(px(0.))
-                            .flex()
-                            .flex_col()
-                            .overflow_y_scroll()
-                            .children(people.iter().enumerate().map(|(index, (user, kind))| {
-                                // The Sent section's title (`sectionTitle_wVFOQW`, `title_lBh9qJ`: 16px above
-                                // and below, 24px in) before its first row when Received comes first.
-                                let (received, sent) = pending_section_counts(&people);
-                                let sent_title = self.friends_tab == FriendsTab::Pending
-                                    && received > 0
-                                    && index == received;
+                            .child(
                                 div()
-                                    .flex_none()
-                                    .when(sent_title, |rows| {
-                                        rows.child(
+                                    .id("people-list")
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .children(people.iter().enumerate().map(
+                                        |(index, (user, kind))| {
+                                            // The Sent section's title (`sectionTitle_wVFOQW`, `title_lBh9qJ`: 16px above
+                                            // and below, 24px in) before its first row when Received comes first.
+                                            let (received, sent) = pending_section_counts(&people);
+                                            let sent_title = self.friends_tab
+                                                == FriendsTab::Pending
+                                                && received > 0
+                                                && index == received;
                                             div()
-                                                .my(px(16.))
-                                                .ml(px(24.))
-                                                .mr(px(20.))
-                                                .text_size(px(14.))
-                                                .line_height(px(18.))
-                                                .font_weight(FontWeight(500.))
-                                                .text_color(color("--text-default"))
-                                                .child(dc_intl::t!(
-                                                    "npJsRl",
-                                                    count = sent.to_string()
-                                                )),
-                                        )
-                                    })
-                                    .child(self.person_row(user, *kind, index == 0, cx))
-                            })),
-                    )
+                                                .flex_none()
+                                                .when(sent_title, |rows| {
+                                                    rows.child(
+                                                        div()
+                                                            .my(px(16.))
+                                                            .ml(px(24.))
+                                                            .mr(px(20.))
+                                                            .text_size(px(14.))
+                                                            .line_height(px(18.))
+                                                            .font_weight(FontWeight(500.))
+                                                            .text_color(color("--text-default"))
+                                                            .child(dc_intl::t!(
+                                                                "npJsRl",
+                                                                count = sent.to_string()
+                                                            )),
+                                                    )
+                                                })
+                                                .child(self.person_row(user, *kind, index == 0, cx))
+                                        },
+                                    )),
+                            )
+                            .child(super::scrollbar::thin_vertical_fade(scroll))
+                    })
             })
             .into_any_element()
     }
@@ -1547,6 +1630,11 @@ fn pending_people_rows(
             user.display_name().to_lowercase(),
         )
     });
+    super::plugin_hooks::sort_friends::maybe_sort_pending(
+        &mut list,
+        &stores.relationship_since,
+        RELATIONSHIP_INCOMING,
+    );
     list
 }
 

@@ -54,7 +54,7 @@ impl Root {
         clips
     }
 
-    /// The game capture behind the Quick Bar is Windows-only; elsewhere there is no clip to show.
+    /// Without game capture there is no visible game, so no clip of one.
     #[cfg(not(windows))]
     fn clips_quick_bar_clips(&self) -> Vec<&Clip> {
         Vec::new()
@@ -79,7 +79,6 @@ impl Root {
         }
         let clips = self.clips_quick_bar_clips();
         let more = clips.len() > SLOTS;
-        // The visible game is the Windows game capture's; elsewhere the bar is empty and the facet is all.
         #[cfg(windows)]
         let game_facet = self
             .clips

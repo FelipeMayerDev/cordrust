@@ -393,9 +393,10 @@ impl Root {
         })) else {
             return;
         };
-        let proxy = format!("{url}{}", if url.contains('?') { "&" } else { "?" });
+        let proxy = url.trim_end_matches(['?', '&']).to_owned();
         let filename = filename_of(&original);
-        let animated = filename.to_ascii_lowercase().ends_with(".gif");
+        let animated =
+            filename.to_ascii_lowercase().ends_with(".gif") || url.contains("animated=true");
         let favorite = animated.then(|| super::gifs::FavoriteTarget {
             url: original.clone(),
             src: url.clone(),
@@ -488,11 +489,16 @@ impl Root {
             .as_ref()
             .filter(|open| !open.zoomed)
             .map(|open| open.items[open.index].key.clone());
-        if let Some(item) = current
-            && super::motion::media_open::begin_close(&item, super::motion::reduced())
-        {
-            cx.notify();
-            return;
+        if let Some(item) = current {
+            let now = self
+                .tip_anchors
+                .borrow()
+                .get(source_key(&item).as_str())
+                .copied();
+            if super::motion::media_open::begin_close(&item, super::motion::reduced(), now) {
+                cx.notify();
+                return;
+            }
         }
         self.close_lightbox_now(cx);
     }
@@ -517,6 +523,10 @@ impl Root {
             })
             .map(|delta| {
                 let item = &open.items[step(open.index, open.items.len(), *delta)];
+                let key = format!("lightbox:original:{}", item.key);
+                if open.plain {
+                    return (key, item.proxy.clone());
+                }
                 // Not in the pinned client: FixImagesQuality loads the original file (`plugin_hooks.rs`).
                 let fixed = (!item.is_video)
                     .then(|| {
@@ -529,7 +539,7 @@ impl Root {
                     })
                     .flatten();
                 (
-                    format!("lightbox:original:{}", item.key),
+                    key,
                     fixed.unwrap_or_else(|| {
                         super::media_image::image_url(
                             &item.proxy,
@@ -832,6 +842,24 @@ impl Root {
                 ),
                 cx,
             ))
+            .children((!item.is_video && super::plugin_hooks::remix_revived::on()).then(|| {
+                let remix_url = item.url.clone();
+                self.with_tip(
+                    "lightbox-remix-tip",
+                    super::tooltip::Tip::text("Remix Image", super::tooltip::Side::Bottom),
+                    self.lightbox_button(
+                        "lightbox-remix",
+                        "clips_pencil",
+                        move |this, _, cx| {
+                            let url = remix_url.clone();
+                            this.close_lightbox(cx);
+                            this.open_remix_from_url(url, cx);
+                        },
+                        cx,
+                    ),
+                    cx,
+                )
+            }))
             .child(self.with_tip(
                 "lightbox-open-tip",
                 super::tooltip::Tip::text(dc_intl::t("q5jLJB"), super::tooltip::Side::Bottom),

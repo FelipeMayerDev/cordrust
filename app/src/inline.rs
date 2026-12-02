@@ -1,6 +1,7 @@
 //! Inline layout: text runs and inline boxes on shared lines, with wrapping and hit testing. Message content, embeds and
 //! the composer render through this. `StyledText` cannot draw a box inside a run.
 
+use crate::bidi::{self, Bidi};
 use gpui::{
     App, Background, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element,
     ElementId, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla, Image, InspectorElementId,
@@ -14,10 +15,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BoxStyle {
     /// An icon before the text, with the room it takes.
     pub icon: Option<(SharedString, Pixels, Pixels)>,
+    /// A picture before the text, after the padding, as large as the room it takes (a soundmoji's emoji,
+    /// `soundmojiEmoji_t3sUMN`), drawn over the box.
+    pub picture: Option<(Arc<Image>, Pixels)>,
     pub padding_x: Pixels,
     pub height: Pixels,
     pub top: Pixels,
@@ -26,6 +30,81 @@ pub struct BoxStyle {
     pub radius: Pixels,
     pub text_line_height: Pixels,
     pub text_top: Pixels,
+    /// The box goes on into the piece before (`join_left`) or after (`join_right`) it: that side has no padding and
+    /// square corners, so several pieces draw as one box (a mention made of parts).
+    pub join_left: bool,
+    pub join_right: bool,
+    /// How far into its room the icon starts (a margin before it).
+    pub icon_inset: Pixels,
+    /// What the icon slot shows instead of the svg: a picture, or text on a disc (a server's acronym).
+    pub icon_art: Option<IconArt>,
+    /// Pieces of one group light up together while the pointer is over any of them.
+    pub group: Option<u64>,
+}
+
+/// A non-svg icon of a box: a picture with its corner radius, or a short text centred on a round background.
+#[derive(Clone)]
+pub enum IconArt {
+    Image(Arc<Image>, Pixels),
+    Text {
+        text: SharedString,
+        size: Pixels,
+        color: Hsla,
+        background: Hsla,
+        radius: Pixels,
+    },
+}
+
+impl BoxStyle {
+    /// The padding of the left and right sides, swapping joins when a right-to-left box reverses.
+    fn paddings_ordered(&self, reversed: bool) -> (Pixels, Pixels) {
+        let (join_left, join_right) = if reversed {
+            (self.join_right, self.join_left)
+        } else {
+            (self.join_left, self.join_right)
+        };
+        (
+            if join_left { px(0.) } else { self.padding_x },
+            if join_right { px(0.) } else { self.padding_x },
+        )
+    }
+
+    /// The padding of the left and right sides.
+    fn paddings(&self) -> (Pixels, Pixels) {
+        self.paddings_ordered(false)
+    }
+
+    fn corners_ordered(&self, reversed: bool) -> Corners<Pixels> {
+        let (join_left, join_right) = if reversed {
+            (self.join_right, self.join_left)
+        } else {
+            (self.join_left, self.join_right)
+        };
+        let (left, right) = (
+            if join_left { px(0.) } else { self.radius },
+            if join_right { px(0.) } else { self.radius },
+        );
+        Corners {
+            top_left: left,
+            bottom_left: left,
+            top_right: right,
+            bottom_right: right,
+        }
+    }
+}
+
+/// How a block of text sets its paragraphs: the direction they start in and the side its lines sit on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    /// Every paragraph starts left to right and sits on the left, as a block without `dir` does.
+    #[default]
+    Ltr,
+    /// Each paragraph takes the direction of its first strong character (`unicode-bidi: plaintext`) and stays on the
+    /// left (`text-align: left`), as the content of a cozy message does.
+    AutoLeft,
+    /// Each paragraph takes the direction of its first strong character and a right-to-left one sits on the right
+    /// (`text-align: start`), as the text of an embed does.
+    AutoStart,
 }
 
 #[derive(Clone)]
@@ -47,6 +126,8 @@ pub struct Piece {
     /// The text is drawn in a role's gradient colours (a role mention of the enhanced role styles, module 332173:
     /// the text sits in a `usernameGradient` span); the slide runs while the pointer is over the piece.
     pub gradient: Option<dc_state::RoleColors>,
+    /// WigglyText per-character wave (`style`, `intensity`, `glyph_index`).
+    pub wiggle: Option<(u8, f32, usize)>,
 }
 
 impl Piece {
@@ -76,11 +157,15 @@ struct SelectableBlock {
     epoch: u64,
 }
 
+pub const TIMESTAMP_BLOCK: u32 = u32::MAX;
+
 #[derive(Default)]
 pub struct Selection {
     anchor: Option<Position>,
     head: Option<Position>,
     dragging: bool,
+    /// The original double-clicked word, kept intact when the drag changes direction.
+    word_anchor: Option<(Position, Position)>,
     blocks: BTreeMap<(u64, u32), SelectableBlock>,
     epoch: u64,
 }
@@ -163,16 +248,54 @@ impl Selection {
         self.anchor = Some(at);
         self.head = Some(at);
         self.dragging = true;
+        self.word_anchor = None;
+    }
+
+    /// Double-click selects a word and keeps the held mouse ready to extend by whole words.
+    pub fn begin_word(&mut self, at: Position) {
+        let (start, end) = self.word_range(at);
+        self.select_range(start, end);
+        self.word_anchor = Some((start, end));
+        self.dragging = true;
+    }
+
+    fn word_range(&self, at: Position) -> (Position, Position) {
+        let (start, end) = self
+            .block_text(at.key)
+            .map_or((at.offset, at.offset), |text| {
+                Self::word_range_at(&text, at.offset)
+            });
+        (
+            Position {
+                offset: start,
+                ..at
+            },
+            Position { offset: end, ..at },
+        )
     }
 
     pub fn extend(&mut self, to: Position) {
-        if self.dragging {
+        if !self.dragging {
+            return;
+        }
+        if let Some((start, end)) = self.word_anchor {
+            let (anchor, head) = if to < start {
+                (end, self.word_range(to).0)
+            } else if to > end {
+                (start, self.word_range(to).1)
+            } else {
+                (start, end)
+            };
+            self.anchor = Some(anchor);
+            self.head = Some(head);
+        } else {
             self.head = Some(to);
         }
     }
 
     /// Shift+click extends an existing anchor (or starts from `to` if none yet).
     pub fn extend_click(&mut self, to: Position) {
+        self.word_anchor = None;
         if self.anchor.is_none() {
             self.anchor = Some(to);
         }
@@ -184,10 +307,12 @@ impl Selection {
         self.anchor = Some(from);
         self.head = Some(to);
         self.dragging = false;
+        self.word_anchor = None;
     }
 
     pub fn end(&mut self) {
         self.dragging = false;
+        self.word_anchor = None;
     }
 
     /// Clears only the active selection range (preserving registered selectable blocks across same-frame mouse events).
@@ -195,6 +320,7 @@ impl Selection {
         self.anchor = None;
         self.head = None;
         self.dragging = false;
+        self.word_anchor = None;
     }
 
     /// Clears both the active selection and all registered block geometry (e.g. when switching channels).
@@ -249,12 +375,9 @@ impl Selection {
                 offset: last_block.text.len(),
             }
         };
-        if self.head == Some(target) {
-            false
-        } else {
-            self.head = Some(target);
-            true
-        }
+        let before = (self.anchor, self.head);
+        self.extend(target);
+        before != (self.anchor, self.head)
     }
 
     pub fn word_range_at(text: &str, offset: usize) -> (usize, usize) {
@@ -288,6 +411,18 @@ impl Selection {
         (anchor != head).then(|| (min(anchor, head), max(anchor, head)))
     }
 
+    pub fn selected_timestamp(&self) -> Option<String> {
+        let (start, end) = self.range()?;
+        if start.key != end.key || start.key.1 != TIMESTAMP_BLOCK {
+            return None;
+        }
+        self.blocks
+            .get(&start.key)?
+            .text
+            .get(start.offset..end.offset)
+            .map(str::to_owned)
+    }
+
     /// The selected bytes of one block of `length` bytes.
     pub fn range_in(&self, key: (u64, u32), length: usize) -> Option<(usize, usize)> {
         let (start, end) = self.range()?;
@@ -310,11 +445,16 @@ struct Fragment {
     piece: usize,
     /// Byte offset of this fragment in the whole text.
     start: usize,
+    /// A boxed piece inside an odd BiDi run reverses visually, swapping its inner and outer seams.
+    join_reversed: bool,
 }
 
 /// The motion key of a piece's hover state: its text and where it sits on its line, so it holds across frames
 /// without growing when the list scrolls.
 fn hover_key(piece: &Piece, fragment: &Fragment) -> u64 {
+    if let Some(group) = piece.boxed.as_ref().and_then(|style| style.group) {
+        return crate::ui::motion::key(&("mention-group", group));
+    }
     crate::ui::motion::key(&(
         "mention",
         piece.text.as_str(),
@@ -330,6 +470,10 @@ pub struct Laid {
     width: Pixels,
     /// A line clamp left lines out.
     cut: bool,
+    /// The levels of the text when any of it is right to left.
+    bidi: Option<Rc<Bidi>>,
+    /// A line was moved to the right edge of the box.
+    right_aligned: bool,
 }
 
 /// `-webkit-line-clamp`: the lines past `lines` are left out and the last kept line ends in an ellipsis, cut further
@@ -362,7 +506,7 @@ fn clamp_lines(
         let text = fragment.shaped.text.trim_end().to_owned();
         let ellipsis = shape(piece, "\u{2026}", window).width;
         let room = limit - fragment.x;
-        let shaped = if fragment.shaped.x_for_index(text.len()) + ellipsis <= room {
+        let shaped = if visible_width(&fragment.shaped, text.len()) + ellipsis <= room {
             shape(piece, &format!("{text}\u{2026}"), window)
         } else {
             shorten_text(piece, &text, &fragment.shaped, room, window)
@@ -459,15 +603,16 @@ fn place(
     x: &mut Pixels,
     max_width: Option<Pixels>,
     fragment: (ShapedLine, usize, usize),
-    padding: Pixels,
+    padding: (Pixels, Pixels),
     icon: Pixels,
     hang_spaces: bool,
 ) {
     let (shaped, piece, start) = fragment;
-    let width = shaped.width + padding * 2. + icon;
+    let width = shaped.width + padding.0 + padding.1 + icon;
     // Collapsible spaces hang outside the line box; non-breaking spaces and inline boxes do not.
     let visible_width = if hang_spaces {
-        shaped.x_for_index(shaped.text.trim_end_matches([' ', '\t']).len())
+        let kept = shaped.text.trim_end_matches([' ', '\t']).len();
+        visible_width(&shaped, kept)
     } else {
         width
     };
@@ -480,13 +625,30 @@ fn place(
         shaped,
         x: *x,
         width,
-        text_offset: padding + icon,
+        text_offset: padding.0 + icon,
         line: laid.lines - 1,
         piece,
         start,
+        join_reversed: false,
     });
     laid.width = laid.width.max(*x + visible_width);
     *x += width;
+}
+
+/// `words`, cut again wherever the direction level changes.
+fn split_words<'a>(bidi: Option<&Bidi>, text: &'a str, offset: usize) -> Vec<(usize, &'a str)> {
+    let words = words(text);
+    let Some(bidi) = bidi else {
+        return words;
+    };
+    words
+        .into_iter()
+        .flat_map(|(at, word)| {
+            bidi.runs(word, offset + at)
+                .into_iter()
+                .map(move |(range, _)| (at + range.start, &word[range]))
+        })
+        .collect()
 }
 
 /// Splits an oversized word into scalar-aligned slices whose measured width stays within `limit`
@@ -527,7 +689,8 @@ fn split_long_word_slices(
 struct SegmentBox {
     max_width: Option<Pixels>,
     truncate: bool,
-    padding: Pixels,
+    /// Left and right.
+    padding: (Pixels, Pixels),
     icon: Pixels,
 }
 
@@ -544,14 +707,14 @@ fn lay_out_segment(
     let whole = shape(piece, seg_text, window);
     let fits = cfg
         .max_width
-        .is_none_or(|limit| *x + whole.width + cfg.padding * 2. + cfg.icon <= limit);
+        .is_none_or(|limit| *x + whole.width + (cfg.padding.0 + cfg.padding.1) + cfg.icon <= limit);
     if cfg.truncate && !fits {
         let limit = cfg.max_width.unwrap_or(px(0.));
         let shortened = shorten_text(
             piece,
             seg_text,
             &whole,
-            limit - *x - cfg.padding * 2.,
+            limit - *x - (cfg.padding.0 + cfg.padding.1) - cfg.icon,
             window,
         );
         place(
@@ -566,6 +729,28 @@ fn lay_out_segment(
         return true;
     }
     if fits || piece.boxed.is_some() || seg_text.is_empty() {
+        // Text that changes direction is cut where the level changes, so each part is one shaped fragment.
+        if piece.boxed.is_none()
+            && let Some(levels) = laid.bidi.clone()
+        {
+            let parts = levels.runs(seg_text, seg_offset);
+            if parts.len() > 1 {
+                let last = parts.len() - 1;
+                for (part, (range, _)) in parts.into_iter().enumerate() {
+                    let shaped = shape(piece, &seg_text[range.clone()], window);
+                    place(
+                        laid,
+                        x,
+                        None,
+                        (shaped, index, seg_offset + range.start),
+                        cfg.padding,
+                        cfg.icon,
+                        part == last,
+                    );
+                }
+                return false;
+            }
+        }
         place(
             laid,
             x,
@@ -577,10 +762,12 @@ fn lay_out_segment(
         );
         return false;
     }
-    for (at, word) in words(seg_text) {
+    let levels = laid.bidi.clone();
+    for (at, word) in split_words(levels.as_deref(), seg_text, seg_offset) {
         let shaped = shape(piece, word, window);
         let trimmed_len = word.trim_end_matches([' ', '\t']).len();
-        let word_visible = shaped.x_for_index(trimmed_len) + cfg.padding * 2. + cfg.icon;
+        let word_visible =
+            visible_width(&shaped, trimmed_len) + (cfg.padding.0 + cfg.padding.1) + cfg.icon;
         if let Some(limit) = cfg.max_width
             && word_visible > limit
         {
@@ -588,7 +775,8 @@ fn lay_out_segment(
                 laid.lines += 1;
                 *x = px(0.);
             }
-            let inner_limit = f32::from((limit - cfg.padding * 2. - cfg.icon).max(px(1.)));
+            let inner_limit =
+                f32::from((limit - (cfg.padding.0 + cfg.padding.1) - cfg.icon).max(px(1.)));
             let slices = split_long_word_slices(word, inner_limit, |sub| {
                 let trimmed = sub.trim_end_matches([' ', '\t']);
                 if trimmed.is_empty() {
@@ -629,10 +817,20 @@ fn lay_out(
     max_width: Option<Pixels>,
     truncate: bool,
     indent: Pixels,
+    direction: Direction,
     window: &Window,
 ) -> Laid {
+    let bidi = pieces
+        .iter()
+        .any(|piece| bidi::has_rtl(&piece.text))
+        .then(|| {
+            let whole: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+            Bidi::new(&whole, direction != Direction::Ltr).map(Rc::new)
+        })
+        .flatten();
     let mut laid = Laid {
         lines: 1,
+        bidi,
         ..Laid::default()
     };
     // `text-indent`: the first line starts this far in (the header of a compact message sits before it).
@@ -640,25 +838,48 @@ fn lay_out(
     let mut offset = 0;
     for (index, piece) in pieces.iter().enumerate() {
         if let Some((_, size)) = &piece.image {
+            if truncate && max_width.is_some_and(|limit| x + *size > limit) {
+                let ellipsis = shape(piece, "\u{2026}", window);
+                if max_width.is_none_or(|limit| x + ellipsis.width <= limit) {
+                    place(
+                        &mut laid,
+                        &mut x,
+                        None,
+                        (ellipsis, index, offset),
+                        (px(0.), px(0.)),
+                        px(0.),
+                        false,
+                    );
+                }
+                break;
+            }
             let empty = shape(piece, "", window);
             place(
                 &mut laid,
                 &mut x,
-                max_width,
+                if truncate { None } else { max_width },
                 (empty, index, offset),
-                px(0.),
+                (px(0.), px(0.)),
                 *size,
                 false,
             );
             offset += piece.text.len();
             continue;
         }
-        let padding = piece.boxed.as_ref().map_or(px(0.), |style| style.padding_x);
+        let padding = piece
+            .boxed
+            .as_ref()
+            .map_or((px(0.), px(0.)), BoxStyle::paddings);
         let icon = piece
             .boxed
             .as_ref()
             .and_then(|style| style.icon.as_ref())
-            .map_or(px(0.), |(_, _, room)| *room);
+            .map_or(px(0.), |(_, _, room)| *room)
+            + piece
+                .boxed
+                .as_ref()
+                .and_then(|style| style.picture.as_ref())
+                .map_or(px(0.), |(_, size)| *size);
         let cfg = SegmentBox {
             max_width,
             truncate,
@@ -703,6 +924,78 @@ fn lay_out(
     laid
 }
 
+/// Where each item of a line starts: items come in reading order with their levels and widths and are drawn in
+/// visual order from `start`, or against the right edge of a box `container` wide.
+fn line_positions(
+    levels: &[u8],
+    widths: &[Pixels],
+    start: Pixels,
+    container: Option<Pixels>,
+) -> Vec<Pixels> {
+    let mut x = match container {
+        Some(container) => container - widths.iter().fold(px(0.), |sum, width| sum + *width),
+        None => start,
+    };
+    let mut positions = vec![px(0.); widths.len()];
+    for at in bidi::visual_order(levels) {
+        positions[at] = x;
+        x += widths[at];
+    }
+    positions
+}
+
+/// Puts the fragments of each line in visual order, applies UAX #9 Rule L1 for trailing whitespace, reverses
+/// seam joins on right-to-left boxed pieces, and aligns right-to-left paragraphs to the right edge when `AutoStart`.
+fn order_lines(laid: &mut Laid, pieces: &[Piece], limit: Option<Pixels>, direction: Direction) {
+    let Some(bidi) = laid.bidi.clone() else {
+        return;
+    };
+    let container = limit.unwrap_or(laid.width);
+    let mut lines: Vec<Vec<usize>> = vec![Vec::new(); laid.lines];
+    for (at, fragment) in laid.fragments.iter().enumerate() {
+        if let Some(line) = lines.get_mut(fragment.line) {
+            line.push(at);
+        }
+    }
+    for members in lines.iter().filter(|members| !members.is_empty()) {
+        let first = &laid.fragments[members[0]];
+        let para_level = bidi.paragraph_level_at(first.start);
+        let right = direction == Direction::AutoStart && para_level % 2 == 1;
+        let mut levels: Vec<u8> = members
+            .iter()
+            .map(|at| bidi.level_at(laid.fragments[*at].start))
+            .collect();
+        for (slot, &at) in levels.iter_mut().zip(members.iter()).rev() {
+            let frag = &laid.fragments[at];
+            let piece = &pieces[frag.piece];
+            if piece.boxed.is_some()
+                || piece.image.is_some()
+                || frag.shaped.text.is_empty()
+                || !frag.shaped.text.chars().all(|c| matches!(c, ' ' | '\t'))
+            {
+                break;
+            }
+            *slot = para_level;
+        }
+        let widths: Vec<Pixels> = members.iter().map(|at| laid.fragments[*at].width).collect();
+        let positions = line_positions(&levels, &widths, first.x, right.then_some(container));
+        laid.right_aligned |= right;
+        for ((&at, &level), x) in members.iter().zip(&levels).zip(positions) {
+            let frag = &mut laid.fragments[at];
+            frag.x = x;
+            if level % 2 == 1
+                && let Some(style) = &pieces[frag.piece].boxed
+                && (style.join_left || style.join_right)
+            {
+                let (old_left, _) = style.paddings_ordered(frag.join_reversed);
+                let (new_left, _) = style.paddings_ordered(true);
+                frag.join_reversed = true;
+                frag.text_offset = frag.text_offset - old_left + new_left;
+            }
+        }
+    }
+}
+
 /// The longest prefix that fits with an ellipsis after it.
 fn shorten_text(
     piece: &Piece,
@@ -713,9 +1006,10 @@ fn shorten_text(
 ) -> ShapedLine {
     let ellipsis = shape(piece, "\u{2026}", window).width;
     let room = (width - ellipsis).max(px(0.));
+    let rtl = shaped_rtl(whole);
     let cut = caret_positions(whole)
         .into_iter()
-        .take_while(|(_, x)| *x <= room)
+        .take_while(|(_, x)| (if rtl { whole.width - *x } else { *x }) <= room)
         .last()
         .map_or(0, |(at, _)| at)
         .min(source.len());
@@ -753,6 +1047,7 @@ pub struct Inline {
     on_link_aux_click: Option<(Rc<Vec<bool>>, PieceClick)>,
     /// How far in the first line starts, measured when laid out.
     first_line_indent: Option<FirstLineIndent>,
+    direction: Direction,
 }
 
 /// The first line's indent, measured with the window's text system when the text is laid out.
@@ -835,10 +1130,17 @@ pub fn inline(pieces: Vec<Piece>, line_height: Pixels) -> Inline {
         on_piece_context: None,
         on_link_aux_click: None,
         first_line_indent: None,
+        direction: Direction::Ltr,
     }
 }
 
 impl Inline {
+    /// The direction paragraphs start in and the side their lines sit on.
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
     /// Starts the first line `indent` in (`text-indent`); the lines after it start at the left edge.
     pub fn first_line_indent(mut self, indent: FirstLineIndent) -> Self {
         self.first_line_indent = Some(indent);
@@ -952,8 +1254,9 @@ impl Inline {
                 continue;
             }
             let padding = fragment.text_offset;
-            let left = caret_x(&fragment.shaped, from.max(fragment.start) - fragment.start);
-            let right = caret_x(&fragment.shaped, to.min(end) - fragment.start);
+            let from_x = caret_x(&fragment.shaped, from.max(fragment.start) - fragment.start);
+            let to_x = caret_x(&fragment.shaped, to.min(end) - fragment.start);
+            let (left, right) = (from_x.min(to_x), from_x.max(to_x));
             let origin = point(
                 bounds.origin.x + fragment.x + padding + left,
                 bounds.origin.y + self.line_height * fragment.line as f32,
@@ -1006,7 +1309,19 @@ impl Inline {
                         continue;
                     }
                     let key = hover_key(&pieces[fragment.piece], fragment);
-                    let inside = over.flatten().is_some_and(|at| at == fragment.start);
+                    let group = pieces[fragment.piece]
+                        .boxed
+                        .as_ref()
+                        .and_then(|style| style.group);
+                    // The piece under the pointer, or another of its group (an empty piece shares its start with
+                    // the next one, so the piece index decides).
+                    let inside = over.flatten().is_some_and(|(at, piece)| {
+                        (at == fragment.start && piece == fragment.piece)
+                            || group.is_some_and(|group| {
+                                pieces[piece].boxed.as_ref().and_then(|style| style.group)
+                                    == Some(group)
+                            })
+                    });
                     if crate::ui::motion::hovered(key) != inside {
                         crate::ui::motion::set_hover(key, inside);
                         window.refresh();
@@ -1223,21 +1538,7 @@ impl Inline {
                         },
                     );
                 } else if event.click_count == 2 {
-                    let (from, to) = selection
-                        .block_text(down.key)
-                        .map_or((at.offset, at.offset), |text| {
-                            Selection::word_range_at(&text, at.offset)
-                        });
-                    selection.select_range(
-                        Position {
-                            key: down.key,
-                            offset: from,
-                        },
-                        Position {
-                            key: down.key,
-                            offset: to,
-                        },
-                    );
+                    selection.begin_word(at);
                 } else if event.modifiers.shift {
                     selection.extend_click(at);
                 } else {
@@ -1311,6 +1612,7 @@ impl Element for Inline {
         let truncate = self.truncate;
         let clamp = self.clamp.clone();
         let indent = self.first_line_indent.clone();
+        let direction = self.direction;
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
                 let limit = known.width.or(match available.width {
@@ -1320,12 +1622,13 @@ impl Element for Inline {
                 let indent = indent
                     .as_ref()
                     .map_or(px(0.), |indent| indent(window).max(px(0.)));
-                let mut result = lay_out(&pieces, limit, truncate, indent, window);
+                let mut result = lay_out(&pieces, limit, truncate, indent, direction, window);
                 if let Some((lines, cut)) = &clamp {
                     clamp_lines(&mut result, *lines, &pieces, limit, window);
                     cut.set(result.cut);
                 }
-                let width = if fill_width {
+                order_lines(&mut result, &pieces, limit, direction);
+                let width = if fill_width || result.right_aligned {
                     limit.map_or(result.width, |w| result.width.max(w))
                 } else {
                     result.width
@@ -1432,20 +1735,7 @@ impl Element for Inline {
             let mut recolored: Option<Hsla> = None;
             let (text_origin, text_height): (Point<Pixels>, Pixels) = match &piece.boxed {
                 Some(style) => {
-                    if let Some((path, icon_size, _)) = &style.icon {
-                        let at = point(
-                            left + style.padding_x,
-                            top + style.top + (style.height - *icon_size) / 2.,
-                        );
-                        let _ = window.paint_svg(
-                            Bounds::new(at, size(*icon_size, *icon_size)),
-                            path.clone(),
-                            None,
-                            TransformationMatrix::unit(),
-                            piece.color,
-                            cx,
-                        );
-                    }
+                    // The box goes under its icon: `.interactive:hover` paints an opaque `--brand-500`.
                     let (background, text) = match piece.hover {
                         Some((hover_background, hover_text)) => {
                             let key = hover_key(piece, fragment);
@@ -1475,12 +1765,97 @@ impl Element for Inline {
                             point(left, top + style.top),
                             size(fragment.width, style.height),
                         ),
-                        Corners::all(style.radius),
+                        style.corners_ordered(fragment.join_reversed),
                         Background::from(background),
                         Edges::all(px(1.)),
                         style.border,
                         BorderStyle::Solid,
                     ));
+                    if let Some((path, icon_size, _)) = &style.icon {
+                        let at = point(
+                            left + style.paddings_ordered(fragment.join_reversed).0 + style.icon_inset,
+                            top + style.top + (style.height - *icon_size) / 2.,
+                        );
+                        let area = Bounds::new(at, size(*icon_size, *icon_size));
+                        match &style.icon_art {
+                            Some(IconArt::Image(image, radius)) => {
+                                if let Some(data) = image.clone().use_render_image(window, cx) {
+                                    gpui::note_painted_image(window, image, &data);
+                                    let _ = window.paint_image(
+                                        area,
+                                        area,
+                                        Corners::all(*radius),
+                                        data,
+                                        0,
+                                        false,
+                                    );
+                                }
+                            }
+                            Some(IconArt::Text {
+                                text,
+                                size: text_size,
+                                color: text_color,
+                                background,
+                                radius,
+                            }) => {
+                                window.paint_quad(quad(
+                                    area,
+                                    Corners::all(*radius),
+                                    Background::from(*background),
+                                    Edges::all(px(0.)),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                                let mut run_piece = piece.clone();
+                                run_piece.size = *text_size;
+                                run_piece.color = *text_color;
+                                run_piece.underline = false;
+                                run_piece.strike = false;
+                                let line = window.text_system().shape_line(
+                                    text.clone(),
+                                    *text_size,
+                                    &[run_for(&run_piece, text.len())],
+                                    None,
+                                );
+                                let origin = point(
+                                    at.x + (*icon_size - line.width) / 2.,
+                                    at.y + (*icon_size - *text_size) / 2. - px(1.),
+                                );
+                                let _ = line.paint(
+                                    origin,
+                                    *text_size + px(2.),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            None => {
+                                let _ = window.paint_svg(
+                                    area,
+                                    path.clone(),
+                                    None,
+                                    TransformationMatrix::unit(),
+                                    // `color: currentColor` (module 232042): the icon takes the text's colour.
+                                    text,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    if let Some((image, image_size)) = &style.picture
+                        && let Some(data) = image.clone().use_render_image(window, cx)
+                    {
+                        gpui::note_painted_image(window, image, &data);
+                        let at = point(
+                            (left + style.padding_x).round(),
+                            (top + style.top + (style.height - *image_size) / 2.).round(),
+                        );
+                        let area = Bounds::new(at, gpui::size(*image_size, *image_size));
+                        let frame = crate::ui::frame_clock::frame_index(&data, window);
+                        let _ =
+                            window.paint_image(area, area, Corners::default(), data, frame, false);
+                    }
                     (
                         point(left + fragment.text_offset, top + style.text_top),
                         style.text_line_height,
@@ -1531,8 +1906,20 @@ impl Element for Inline {
                     shape(&shown, fragment.shaped.text.as_ref(), window)
                 })
             };
+            let wiggle_offset = if let Some((code, amp, glyph_idx)) = piece.wiggle
+                && !crate::ui::motion::reduced()
+                && let Some(style) = crate::plugins::wiggly_text::WiggleStyle::from_code(code)
+            {
+                window.request_animation_frame();
+                let time_secs = (crate::ui::motion::now() / 1000.0) as f32;
+                let (dx, dy) =
+                    crate::plugins::wiggly_text::glyph_offset(style, amp, time_secs, glyph_idx);
+                point(px(dx), px(dy))
+            } else {
+                point(px(0.), px(0.))
+            };
             let _ = shaped.as_ref().unwrap_or(&fragment.shaped).paint(
-                text_origin,
+                text_origin + wiggle_offset,
                 text_height,
                 TextAlign::Left,
                 None,
@@ -1566,9 +1953,88 @@ fn spread_ligatures(carets: &mut [(usize, Pixels)]) {
     }
 }
 
+/// Whether the line was shaped right to left: its run carries `rtl`, its glyphs walk backwards through the text, or
+/// a single-cluster line starts with a strong right-to-left character.
+fn shaped_rtl(line: &ShapedLine) -> bool {
+    if line.runs.iter().any(|run| run.rtl) {
+        return true;
+    }
+    let mut indices = line
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index));
+    match (indices.next(), indices.last()) {
+        (Some(first), Some(last)) if first != last => first > last,
+        _ => bidi::starts_rtl(line.text.as_ref()),
+    }
+}
+
+/// Visible width of a fragment keeping `kept` leading bytes (hanging any trailing collapsible spaces after `kept`).
+fn visible_width(shaped: &ShapedLine, kept: usize) -> Pixels {
+    if kept >= shaped.text.len() {
+        shaped.width
+    } else if shaped_rtl(shaped) {
+        shaped.width - caret_x(shaped, kept)
+    } else {
+        shaped.x_for_index(kept)
+    }
+}
+
+/// The x of every caret position of text shaped right to left. `glyphs` holds each glyph's text index and x in the
+/// order they are drawn, `width` is the line's, and `text` its text. A caret before a letter is on that letter's right
+/// edge, and the one after the last letter is on the left edge.
+fn rtl_caret_positions(
+    text: &str,
+    glyphs: &[(usize, Pixels)],
+    width: Pixels,
+) -> Vec<(usize, Pixels)> {
+    // (text index, left edge, right edge) of each cluster.
+    let mut clusters: Vec<(usize, Pixels, Pixels)> = Vec::new();
+    for (index, x) in glyphs {
+        match clusters.last_mut() {
+            Some(cluster) if cluster.0 == *index => {}
+            Some(cluster) => {
+                cluster.2 = *x;
+                clusters.push((*index, *x, width));
+            }
+            None => clusters.push((*index, *x, width)),
+        }
+    }
+    let end = clusters
+        .iter()
+        .map(|(_, left, _)| *left)
+        .fold(width, Pixels::min);
+    let mut next = end;
+    let mut carets = vec![(text.len(), end)];
+    for (at, _) in text.char_indices().rev() {
+        // A character inside a ligature has no glyph of its own: it shares its caret with the one after it.
+        let x = clusters
+            .iter()
+            .find(|cluster| cluster.0 == at)
+            .map_or(next, |cluster| cluster.2);
+        carets.push((at, x));
+        next = x;
+    }
+    carets.reverse();
+    spread_ligatures(&mut carets);
+    carets
+}
+
 /// The x of every caret position.
 fn caret_positions(line: &ShapedLine) -> Vec<(usize, Pixels)> {
     let text = line.text.as_ref();
+    if shaped_rtl(line) {
+        let glyphs: Vec<(usize, Pixels)> = line
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(|glyph| (glyph.index, glyph.position.x))
+            })
+            .collect();
+        return rtl_caret_positions(text, &glyphs, line.width);
+    }
     let mut carets: Vec<(usize, Pixels)> = text
         .char_indices()
         .map(|(at, _)| at)
@@ -1640,7 +2106,11 @@ impl Laid {
     }
 
     /// The start of the fragment under a point, when it is one with a hover look.
-    fn hover_piece_at(&self, position: Point<Pixels>, line_height: Pixels) -> Option<usize> {
+    fn hover_piece_at(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+    ) -> Option<(usize, usize)> {
         let line = (position.y / line_height).floor().max(0.) as usize;
         self.fragments
             .iter()
@@ -1649,12 +2119,15 @@ impl Laid {
                     && position.x >= fragment.x
                     && position.x < fragment.x + fragment.width
             })
-            .map(|fragment| fragment.start)
+            .map(|fragment| (fragment.start, fragment.piece))
     }
 
     pub fn index_at(&self, position: Point<Pixels>, line_height: Pixels) -> usize {
         let line = (position.y / line_height).floor().max(0.) as usize;
         let line = line.min(self.lines.saturating_sub(1));
+        if self.bidi.is_some() {
+            return self.index_at_reordered(position.x, line);
+        }
         let on_line = self
             .fragments
             .iter()
@@ -1672,9 +2145,76 @@ impl Laid {
     }
 }
 
+impl Laid {
+    /// The byte offset nearest to `x` on a line whose fragments are reordered visually.
+    fn index_at_reordered(&self, x: Pixels, line: usize) -> usize {
+        let on_line: Vec<&Fragment> = self
+            .fragments
+            .iter()
+            .filter(|fragment| fragment.line == line)
+            .collect();
+        let caret_in = |fragment: &Fragment, inside: Pixels| {
+            fragment.start + nearest_caret(&fragment.shaped, inside)
+        };
+        if let Some(fragment) = on_line
+            .iter()
+            .find(|fragment| x >= fragment.x && x < fragment.x + fragment.width)
+        {
+            return caret_in(
+                fragment,
+                (x - fragment.x - fragment.text_offset).max(px(0.)),
+            );
+        }
+        let Some(first) = on_line.first().copied() else {
+            return 0;
+        };
+        let para_rtl = self
+            .bidi
+            .as_ref()
+            .is_some_and(|b| b.paragraph_level_at(first.start) % 2 == 1);
+        let by_x = |a: &&&Fragment, b: &&&Fragment| {
+            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+        };
+        let leftmost = on_line.iter().min_by(by_x).copied().unwrap_or(first);
+        let rightmost = on_line.iter().max_by(by_x).copied().unwrap_or(first);
+        let line_start = on_line.iter().map(|f| f.start).min().unwrap_or(0);
+        let line_end = on_line
+            .iter()
+            .map(|f| f.start + f.shaped.text.len())
+            .max()
+            .unwrap_or(line_start);
+        if x < leftmost.x {
+            return if para_rtl { line_end } else { line_start };
+        }
+        if x >= rightmost.x + rightmost.width {
+            return if para_rtl { line_start } else { line_end };
+        }
+        on_line
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let da = (x - a.x).abs().min((x - (a.x + a.width)).abs());
+                let db = (x - b.x).abs().min((x - (b.x + b.width)).abs());
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map_or(line_start, |fragment| {
+                let inside =
+                    if (x - fragment.x).abs() <= (x - (fragment.x + fragment.width)).abs() {
+                        px(0.)
+                    } else {
+                        fragment.width
+                    };
+                caret_in(fragment, inside)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Position, Selection, one_line, spread_ligatures, words};
+    use super::{
+        Laid, Position, Selection, line_positions, one_line, rtl_caret_positions,
+        spread_ligatures, visible_width, words,
+    };
     use gpui::px;
 
     #[test]
@@ -1716,6 +2256,7 @@ mod tests {
                             is_emoji: false,
                         })
                         .collect(),
+                    rtl: false,
                 }],
                 ..Default::default()
             });
@@ -1736,7 +2277,7 @@ mod tests {
                 &mut x,
                 Some(px(10.)),
                 (shaped(text), 0, 0),
-                px(0.),
+                (px(0.), px(0.)),
                 px(0.),
                 hang_spaces,
             );
@@ -1749,7 +2290,7 @@ mod tests {
                     &mut x,
                     Some(px(10.)),
                     (shaped("next"), 0, 4),
-                    px(0.),
+                    (px(0.), px(0.)),
                     px(0.),
                     true,
                 );
@@ -1774,7 +2315,7 @@ mod tests {
             &mut x,
             Some(px(200.)),
             (gpui::ShapedLine::default(), 0, 0),
-            px(0.),
+            (px(0.), px(0.)),
             px(20.),
             false,
         );
@@ -2037,6 +2578,7 @@ mod tests {
                             is_emoji: false,
                         })
                         .collect(),
+                    rtl: false,
                 }],
                 ..Default::default()
             });
@@ -2049,10 +2591,13 @@ mod tests {
                     line: 0,
                     piece: 0,
                     start: 0,
+                    join_reversed: false,
                 }],
                 lines: 1,
                 width: px(text.len() as f32 * 10.),
                 cut: false,
+                bidi: None,
+                right_aligned: false,
             }))
         };
 
@@ -2082,5 +2627,265 @@ mod tests {
         // Backwards above first block clamps to start of first block.
         assert!(selection.drag_to_point(point(px(20.), px(40.))));
         assert_eq!(selection.range(), Some((at(10, 0, 0), at(10, 0, 2))));
+    }
+
+    #[test]
+    fn a_line_is_drawn_in_visual_order_from_where_it_starts() {
+        let widths = [px(10.), px(20.), px(30.)];
+        assert_eq!(
+            line_positions(&[0, 0, 0], &widths, px(5.), None),
+            [px(5.), px(15.), px(35.)]
+        );
+        assert_eq!(
+            line_positions(&[1, 1, 1], &widths, px(0.), None),
+            [px(50.), px(30.), px(0.)]
+        );
+        assert_eq!(
+            line_positions(&[1, 1, 1], &widths, px(0.), Some(px(100.))),
+            [px(90.), px(70.), px(40.)]
+        );
+        assert_eq!(
+            line_positions(
+                &[1, 2, 2, 1],
+                &widths.iter().chain(&[px(40.)]).copied().collect::<Vec<_>>(),
+                px(0.),
+                None,
+            ),
+            [px(90.), px(40.), px(60.), px(0.)]
+        );
+    }
+
+    #[test]
+    fn right_to_left_carets_sit_on_the_right_edge_of_the_letter_after_them() {
+        let glyphs = [(4, px(0.)), (2, px(10.)), (0, px(20.))];
+        assert_eq!(
+            rtl_caret_positions("ابج", &glyphs, px(30.)),
+            [(0, px(30.)), (2, px(20.)), (4, px(10.)), (6, px(0.))]
+        );
+    }
+
+    #[test]
+    fn right_to_left_ligatures_are_divided_between_their_letters() {
+        assert_eq!(
+            rtl_caret_positions("لا", &[(0, px(0.))], px(12.)),
+            [(0, px(12.)), (2, px(6.)), (4, px(0.))]
+        );
+    }
+
+    #[test]
+    fn visible_width_for_rtl_keeps_full_width_without_trailing_spaces_and_hangs_trailing_space() {
+        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, point};
+        use std::sync::Arc;
+        let text = "اب ";
+        let mut shaped = ShapedLine::default();
+        shaped.text = text.to_owned().into();
+        *shaped = Arc::new(LineLayout {
+            width: px(25.),
+            len: text.len(),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                rtl: true,
+                glyphs: vec![
+                    ShapedGlyph {
+                        id: GlyphId(0),
+                        position: point(px(0.), px(0.)),
+                        index: 4,
+                        is_emoji: false,
+                    },
+                    ShapedGlyph {
+                        id: GlyphId(1),
+                        position: point(px(5.), px(0.)),
+                        index: 2,
+                        is_emoji: false,
+                    },
+                    ShapedGlyph {
+                        id: GlyphId(2),
+                        position: point(px(15.), px(0.)),
+                        index: 0,
+                        is_emoji: false,
+                    },
+                ],
+            }],
+            ..Default::default()
+        });
+        assert_eq!(visible_width(&shaped, text.len()), px(25.));
+        assert_eq!(visible_width(&shaped, text.trim_end().len()), px(20.));
+    }
+
+    #[test]
+    fn index_at_reordered_handles_mixed_rtl_line_bounds_on_both_sides() {
+        use super::Fragment;
+        use crate::bidi::Bidi;
+        use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, point};
+        use std::rc::Rc;
+        use std::sync::Arc;
+        let text = "مرحبا hello";
+        let bidi = Rc::new(Bidi::new(text, true).unwrap());
+        let rtl_part = "مرحبا ";
+        let ltr_part = "hello";
+        let mut s_rtl = ShapedLine::default();
+        s_rtl.text = rtl_part.to_owned().into();
+        *s_rtl = Arc::new(LineLayout {
+            width: px(40.),
+            len: rtl_part.len(),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                rtl: true,
+                glyphs: vec![ShapedGlyph {
+                    id: GlyphId(0),
+                    position: point(px(0.), px(0.)),
+                    index: 0,
+                    is_emoji: false,
+                }],
+            }],
+            ..Default::default()
+        });
+        let mut s_ltr = ShapedLine::default();
+        s_ltr.text = ltr_part.to_owned().into();
+        *s_ltr = Arc::new(LineLayout {
+            width: px(30.),
+            len: ltr_part.len(),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                rtl: false,
+                glyphs: vec![ShapedGlyph {
+                    id: GlyphId(0),
+                    position: point(px(0.), px(0.)),
+                    index: 0,
+                    is_emoji: false,
+                }],
+            }],
+            ..Default::default()
+        });
+        let laid = Laid {
+            fragments: vec![
+                Fragment {
+                    shaped: s_rtl,
+                    x: px(30.),
+                    width: px(40.),
+                    text_offset: px(0.),
+                    line: 0,
+                    piece: 0,
+                    start: 0,
+                    join_reversed: false,
+                },
+                Fragment {
+                    shaped: s_ltr,
+                    x: px(0.),
+                    width: px(30.),
+                    text_offset: px(0.),
+                    line: 0,
+                    piece: 1,
+                    start: rtl_part.len(),
+                    join_reversed: false,
+                },
+            ],
+            lines: 1,
+            width: px(70.),
+            cut: false,
+            bidi: Some(bidi),
+            right_aligned: true,
+        };
+        assert_eq!(laid.index_at(point(px(100.), px(5.)), px(20.)), 0);
+        assert_eq!(laid.index_at(point(px(-10.), px(5.)), px(20.)), text.len());
+    }
+
+    #[test]
+    fn order_lines_applies_rule_l1_trailing_space_and_reverses_rtl_box_joins() {
+        use super::{BoxStyle, Direction, Fragment, Piece, order_lines};
+        use crate::bidi::Bidi;
+        use gpui::{FontId, GlyphId, Hsla, LineLayout, ShapedGlyph, ShapedLine, ShapedRun, font, point};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let shaped_part = |t: &str, rtl: bool, w: f32| {
+            let mut l = ShapedLine::default();
+            l.text = t.to_owned().into();
+            *l = Arc::new(LineLayout {
+                width: px(w),
+                len: t.len(),
+                runs: vec![ShapedRun {
+                    font_id: FontId(0),
+                    rtl,
+                    glyphs: vec![ShapedGlyph {
+                        id: GlyphId(0),
+                        position: point(px(0.), px(0.)),
+                        index: 0,
+                        is_emoji: false,
+                    }],
+                }],
+                ..Default::default()
+            });
+            l
+        };
+        let pieces = vec![
+            Piece {
+                text: "مرحبا".into(),
+                font: font("Segoe UI"),
+                size: px(14.),
+                color: Hsla::default(),
+                underline: false,
+                strike: false,
+                boxed: Some(BoxStyle {
+                    padding_x: px(4.),
+                    join_left: false,
+                    join_right: true,
+                    ..Default::default()
+                }),
+                image: None,
+                hover: None,
+                hover_underline: false,
+                gradient: None,
+                wiggle: None,
+            },
+            Piece {
+                text: " ".into(),
+                font: font("Segoe UI"),
+                size: px(14.),
+                color: Hsla::default(),
+                underline: false,
+                strike: false,
+                boxed: None,
+                image: None,
+                hover: None,
+                hover_underline: false,
+                gradient: None,
+                wiggle: None,
+            },
+        ];
+        let bidi = Rc::new(Bidi::new("مرحبا ", true).unwrap());
+        let mut laid = Laid {
+            fragments: vec![
+                Fragment {
+                    shaped: shaped_part("مرحبا", true, 30.),
+                    x: px(0.),
+                    width: px(34.),
+                    text_offset: px(4.),
+                    line: 0,
+                    piece: 0,
+                    start: 0,
+                    join_reversed: false,
+                },
+                Fragment {
+                    shaped: shaped_part(" ", false, 5.),
+                    x: px(34.),
+                    width: px(5.),
+                    text_offset: px(0.),
+                    line: 0,
+                    piece: 1,
+                    start: "مرحبا".len(),
+                    join_reversed: false,
+                },
+            ],
+            lines: 1,
+            width: px(39.),
+            cut: false,
+            bidi: Some(bidi),
+            right_aligned: false,
+        };
+        order_lines(&mut laid, &pieces, Some(px(100.)), Direction::AutoStart);
+        assert!(laid.fragments[0].join_reversed);
+        assert_eq!(laid.fragments[0].text_offset, px(0.));
+        assert_eq!(laid.fragments[1].x, px(61.));
     }
 }

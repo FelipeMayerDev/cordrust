@@ -34,6 +34,9 @@ pub(super) enum Tab {
     Wishlist,
     Friends,
     Servers,
+    GroupDms,
+    GitHub,
+    SongSpotlight,
 }
 
 /// The tabs of module 927071 (`e3`), in order: Board (always on own profile, else when the profile has valid widgets),
@@ -950,6 +953,169 @@ fn parse_custom_status(activities: &[Value]) -> Option<CustomStatus> {
 }
 
 impl Root {
+    /// Module 927071 `onOpenAvatar` (`"read-only"` only) through module 718019: the 120px avatar is a button
+    /// that shows the picture in the media viewer (module 305385: `getAvatarURL(guildId, 1024, !reducedMotion)` drawn
+    /// `min(1024, round(0.7 * min(window width, window height)))` square, without the media options) when the user
+    /// has a picture of their own, here or in the open server.
+    fn modal_avatar_button(
+        &self,
+        user: &dc_state::User,
+        guild: Option<Id>,
+        presence: &str,
+        viewable: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let avatar = self.modal_avatar(user, guild, presence, cx);
+        let url = viewable
+            .then(|| self.avatar_viewer_url(user, guild))
+            .flatten();
+        let Some(url) = url else {
+            return avatar.into_any_element();
+        };
+        div()
+            .id("full-profile-avatar-button")
+            .cursor_pointer()
+            .rounded_full()
+            .child(avatar)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                let size = window.viewport_size();
+                let side = (0.7 * f32::from(size.width).min(f32::from(size.height))).round() as u32;
+                let side = side.min(1024);
+                this.open_plain_picture(url.clone(), url.clone(), (side, side), cx);
+            }))
+            .into_any_element()
+    }
+
+    /// `getAvatarURL(guildId, 1024, animate)` of module 486020: the server avatar when the member has one, else the
+    /// account's; nothing for the default avatar.
+    fn avatar_viewer_url(&self, user: &dc_state::User, guild: Option<Id>) -> Option<String> {
+        let animate = !super::motion::reduced();
+        let side = super::cdn::side_for(1024., super::media_image::pixel_ratio()).clamp(1024, 2048);
+        let member = guild.and_then(|guild| {
+            let hash = self.stores.members.get(guild, user.id)?.avatar.clone()?;
+            Some(super::cdn::member_avatar(
+                guild, user.id, &hash, side, animate,
+            ))
+        });
+        member.or_else(|| {
+            let hash = user.avatar.as_deref()?;
+            Some(super::cdn::user_avatar(user.id, hash, side, animate))
+        })
+    }
+
+    pub(super) fn mutual_group_dms_panel(
+        &self,
+        groups: Vec<dc_state::PrivateChannel>,
+        row_hover: Rgba,
+        strong: Hsla,
+        default: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if groups.is_empty() {
+            return div()
+                .size_full()
+                .pt(px(20.))
+                .min_h(px(240.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(strong)
+                        .child("No Mutual Groups"),
+                )
+                .into_any_element();
+        }
+        div()
+            .pt(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(groups.into_iter().map(|group| {
+                let channel_id = group.id;
+                let title =
+                    super::plugin_hooks::mutual_group_dms::group_label(&self.stores, &group);
+                let member_count = group.recipients.len();
+                let icon_url = group.icon.as_ref().map(|hash| {
+                    format!(
+                        "https://cdn.discordapp.com/channel-icons/{channel_id}/{hash}.png?size=64"
+                    )
+                });
+                let icon_view = icon_url
+                    .and_then(|url| {
+                        self.images
+                            .get(&format!("group:{channel_id}:{url}"))
+                            .cloned()
+                    })
+                    .map_or_else(
+                        || {
+                            div()
+                                .size(px(36.))
+                                .rounded_full()
+                                .bg(color("--background-mod-subtle"))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(strong)
+                                .child(title.chars().next().map_or_else(
+                                    || "G".to_owned(),
+                                    |c| c.to_uppercase().to_string(),
+                                ))
+                                .into_any_element()
+                        },
+                        |image| img(image).size(px(36.)).rounded_full().into_any_element(),
+                    );
+                div()
+                    .id(SharedString::from(format!("mutual-group-dm-{channel_id}")))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_home(Some(channel_id));
+                        this.close_full_profile(cx);
+                        cx.notify();
+                    }))
+                    .child(icon_view)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(strong)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(default)
+                                    .child(dc_intl::format(
+                                        "pAQJsJ",
+                                        &[("count", dc_intl::Arg::Num(member_count as f64))],
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
     /// Capture only: `full-profile <user> [board|activity|wishlist]` opens someone's full profile, on a tab when named.
     #[cfg(feature = "capture")]
     pub(crate) fn script_full_profile(
@@ -965,6 +1131,9 @@ impl Root {
             Some("wishlist") => Some(Tab::Wishlist),
             Some("friends") => Some(Tab::Friends),
             Some("servers") => Some(Tab::Servers),
+            Some("group-dms") => Some(Tab::GroupDms),
+            Some("github") => Some(Tab::GitHub),
+            Some("song-spotlight") => Some(Tab::SongSpotlight),
             _ => None,
         };
         match tab {
@@ -1085,6 +1254,12 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = window;
+        self.open_full_profile_modal(user, cx);
+    }
+
+    /// [`Self::open_full_profile`] where no window is at hand (it needs none).
+    pub(super) fn open_full_profile_modal(&mut self, user: Id, cx: &mut Context<Self>) {
         self.status_popout = None;
         self.profile = None;
         if self.own_profile_edits_in_place(user) {
@@ -1174,7 +1349,6 @@ impl Root {
         self.request_profile_images(user);
         self.request_profile_cards(user);
         self.prefetch_known_wishlist(user);
-        let _ = window;
         cx.notify();
     }
 
@@ -1496,6 +1670,72 @@ impl Root {
         )
     }
 
+    /// A custom status' emoji at `size` px: the custom emoji's picture, or the unicode emoji's (its characters until
+    /// the picture arrives); nothing for a status without one.
+    pub(super) fn status_emoji(
+        &self,
+        id: Option<&str>,
+        name: Option<&str>,
+        animated: bool,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let characters = |name: &str| {
+            div()
+                .flex_none()
+                .text_size(px(size * 0.85))
+                .line_height(px(size))
+                .child(name.to_owned())
+                .into_any_element()
+        };
+        if let Some(eid) = id {
+            let animate = animated && self.pref_on("animate_emojis", true);
+            let key = if animate {
+                format!("custom-animated:{eid}")
+            } else {
+                format!("custom:{eid}")
+            };
+            let url = if animate {
+                format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=96&animated=true")
+            } else {
+                format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=96")
+            };
+            let fallback = if animate {
+                format!("custom:{eid}")
+            } else {
+                format!("custom-animated:{eid}")
+            };
+            return Some(
+                if let Some(pic) = self
+                    .images
+                    .get(&key)
+                    .or_else(|| self.images.get(&fallback))
+                    .cloned()
+                {
+                    img(pic).size(px(size)).flex_none().into_any_element()
+                } else {
+                    self.images.want(key, url);
+                    div().size(px(size)).flex_none().into_any_element()
+                },
+            );
+        }
+        let ename = name?;
+        let Some(file) = dc_tokens::emoji_file(ename) else {
+            return Some(characters(ename));
+        };
+        let key = format!("emoji:{ename}");
+        Some(if let Some(pic) = self.images.get(&key).cloned() {
+            img(pic).size(px(size)).flex_none().into_any_element()
+        } else {
+            self.want_image(
+                key,
+                format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+                cx,
+            );
+            characters(ename)
+        })
+    }
+
     /// The custom status bubble (`outer_rmCN9_`, at most 181px, its two thought dots trailing to the avatar) at
     /// `(left, top)` of the card, measured as `parity`: someone else's status, or this account's own (with "Add
     /// Status" when it has none) that opens the custom status editor.
@@ -1576,6 +1816,7 @@ impl Root {
                 )
                 .child(
                     div()
+                        .id("full-profile-add-status-label")
                         .text_size(px(14.))
                         .line_height(px(18.))
                         .text_color(subtle)
@@ -1589,51 +1830,13 @@ impl Root {
             Some(status) => {
                 let emoji_only = status.text.is_none();
                 let emoji_px = if emoji_only { 32. } else { 16. };
-                let emoji_el: Option<AnyElement> = if let Some(eid) = &status.emoji_id {
-                    let key = format!("custom:{eid}");
-                    let url = if status.emoji_animated {
-                        format!(
-                            "https://cdn.discordapp.com/emojis/{eid}.webp?size=96&animated=true"
-                        )
-                    } else {
-                        format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=96")
-                    };
-                    if let Some(pic) = self.images.get(&key).cloned() {
-                        Some(img(pic).size(px(emoji_px)).flex_none().into_any_element())
-                    } else {
-                        self.want_image(key, url, cx);
-                        Some(div().size(px(emoji_px)).flex_none().into_any_element())
-                    }
-                } else if let Some(ename) = &status.emoji_name {
-                    if let Some(file) = dc_tokens::emoji_file(ename) {
-                        let key = format!("emoji:{ename}");
-                        let url = format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN);
-                        if let Some(pic) = self.images.get(&key).cloned() {
-                            Some(img(pic).size(px(emoji_px)).flex_none().into_any_element())
-                        } else {
-                            self.want_image(key, url, cx);
-                            Some(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(emoji_px * 0.85))
-                                    .line_height(px(emoji_px))
-                                    .child(ename.clone())
-                                    .into_any_element(),
-                            )
-                        }
-                    } else {
-                        Some(
-                            div()
-                                .flex_none()
-                                .text_size(px(emoji_px * 0.85))
-                                .line_height(px(emoji_px))
-                                .child(ename.clone())
-                                .into_any_element(),
-                        )
-                    }
-                } else {
-                    None
-                };
+                let emoji_el = self.status_emoji(
+                    status.emoji_id.as_deref(),
+                    status.emoji_name.as_deref(),
+                    status.emoji_animated,
+                    emoji_px,
+                    cx,
+                );
                 let body = div()
                     .id(SharedString::from(format!(
                         "full-profile-status-bubble-{user}"
@@ -2872,12 +3075,41 @@ impl Root {
         });
         let me_id = self.stores.current_user.as_ref().map(|known| known.id);
         let me = me_id == Some(open_user);
-        let tab_list = profile_tabs(self.fetched.get(&format!("profile:{open_user}")), !me);
+        let profile_body = self.fetched.get(&format!("profile:{open_user}"));
+        let mut tab_list = profile_tabs(profile_body, !me);
+        let mutual_group_list = if !me
+            && !profile_body.is_some_and(stub_profile)
+            && super::plugin_hooks::mutual_group_dms::on()
+        {
+            let groups =
+                super::plugin_hooks::mutual_group_dms::mutual_groups(&self.stores, open_user);
+            tab_list.push(Tab::GroupDms);
+            groups
+        } else {
+            Vec::new()
+        };
+        if self.github_repos_should_show_tab(profile_body) {
+            tab_list.push(Tab::GitHub);
+        }
+        if self.song_spotlight_should_show_tab(open_user) {
+            tab_list.push(Tab::SongSpotlight);
+        }
         let tab = if explicit && tab_list.contains(&open_tab) {
             open_tab
         } else {
             tab_list.first().copied().unwrap_or(Tab::Activity)
         };
+        if tab == Tab::Servers {
+            let server_guild_ids: Vec<Id> = self
+                .fetched
+                .get(&format!("profile:{open_user}"))
+                .and_then(|body| body["mutual_guilds"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["id"].as_str()?.parse::<Id>().ok())
+                .collect();
+            self.prefetch_mutual_server_members(&server_guild_ids, open_user);
+        }
         let wishlist_panel = (tab == Tab::Wishlist)
             .then(|| self.full_profile_wishlist(open_user, me, &palette, window, cx));
         let open = self.full_profile.as_ref()?;
@@ -2913,11 +3145,19 @@ impl Root {
                 .unwrap_or(usize::MAX)
         });
         let (friend_count, server_count) = mutual_counts(body);
-        let display_name = open_guild
-            .and_then(|guild| self.stores.members.get(guild, id))
-            .and_then(|member| member.nick.as_deref())
-            .filter(|nick| !nick.is_empty())
-            .map_or_else(|| user.display_name().to_owned(), str::to_owned);
+        let display_name = self
+            .smyn_first_name(
+                &user,
+                open_guild,
+                super::plugin_hooks::show_me_your_name::Place::ProfilePopout,
+            )
+            .unwrap_or_else(|| {
+                open_guild
+                    .and_then(|guild| self.stores.members.get(guild, id))
+                    .and_then(|member| member.nick.as_deref())
+                    .filter(|nick| !nick.is_empty())
+                    .map_or_else(|| user.display_name().to_owned(), str::to_owned)
+            });
         let activity_name = display_name.clone();
         // `p?.private` (module 927071): the notice of module 501193 under the names.
         let private_profile = !me && body.is_some_and(|body| body["private"] == true);
@@ -3018,15 +3258,21 @@ impl Root {
                     .left(px(32.))
                     .top(px(80.))
                     .size(px(120.))
-                    .child(self.modal_avatar(&user, open_guild, &presence, cx)),
+                    .child(self.modal_avatar_button(&user, open_guild, &presence, !me, cx)),
             )
             .children(status_bubble);
+        let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
+        let has_platform = platform.is_some();
+        let has_pronouns = pronouns.is_some();
+        let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
         let names = div()
             .flex()
             .flex_col()
             .child(
                 div()
                     .h(px(32.))
+                    .flex()
+                    .items_center()
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .font_weight(FontWeight(600.))
@@ -3036,6 +3282,14 @@ impl Root {
                         display_name,
                         self.name_styles(&user, open_guild).as_ref(),
                         super::name_styles::Display::Animated,
+                    ))
+                    // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
+                    .children(self.more_user_tags_profile_tag(&user, open_guild))
+                    // Not in the pinned client: UserVoiceShow (`plugin_hooks/user_voice_show.rs`).
+                    .children(self.user_voice_indicator(
+                        user.id,
+                        super::plugin_hooks::VoicePlace::Profile,
+                        cx,
                     )),
             )
             .child(
@@ -3044,10 +3298,15 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap_x(px(if has_pronouns || has_platform || has_tag {
+                        6.
+                    } else {
+                        9.33
+                    }))
+                    .gap_y(px(2.))
                     .text_size(px(14.))
                     .line_height(px(18.))
-                    .text_color(default)
+                    .text_color(strong)
                     .child({
                         let (shown, concealed) = self.profile_username(&user);
                         self.streamer_tip(
@@ -3057,19 +3316,45 @@ impl Root {
                             cx,
                         )
                     })
-                    .when_some(pronouns, |this, pronouns| {
-                        this.child(div().size(px(4.)).rounded_full().bg(default))
-                            .child(pronouns)
+                    .when_some(platform, |this, icons| {
+                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                            .child(icons)
                     })
-                    .children(user.tag.as_ref().map(|tag| {
-                        self.profile_server_tag_button(
-                            tag,
-                            &palette,
-                            format!("full-profile-tag-{id}"),
-                            cx,
+                    .when_some(pronouns, |this, pronouns| {
+                        let tip = super::tooltip::Tip::text(
+                            dc_intl::t!("GI2A8C"),
+                            super::tooltip::Side::Top,
                         )
-                    }))
-                    .children(self.badge_pill("full-profile", id, &palette, cx)),
+                        .after(300);
+                        let target = div()
+                            .id(SharedString::from(format!("full-profile-pronouns-{id}")))
+                            .mr(px(2.))
+                            .child(pronouns);
+                        this.when(!has_platform, |row| {
+                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                        })
+                        .child(self.with_tip(
+                            format!("full-profile-pronouns-tip-{id}"),
+                            tip,
+                            target,
+                            cx,
+                        ))
+                    })
+                    .children(
+                        (!super::plugin_hooks::declutter::hides_clan_tag())
+                            .then_some(user.tag.as_ref())
+                            .flatten()
+                            .map(|tag| {
+                                self.profile_server_tag_button(
+                                    tag,
+                                    &palette,
+                                    format!("full-profile-tag-{id}"),
+                                    cx,
+                                )
+                            }),
+                    )
+                    .children(self.badge_pill("full-profile", id, &palette, cx))
+                    .children(self.timezones_profile_badge(format!("tz-full-{id}"), id, cx)),
             );
         let secondary_bg = palette.token("--control-secondary-background-default");
         let secondary_hover = palette.token("--control-secondary-background-hover");
@@ -3429,7 +3714,14 @@ impl Root {
                                 d.child(section(Some(dc_intl::t!("3fe7U5"))).child(conns))
                             })
                             // `ry`: the note shows on every profile, your own included.
-                            .child(section(Some(dc_intl::t!("mQKv+v"))).child(note_field)),
+                            .child(section(Some(dc_intl::t!("mQKv+v"))).child(note_field))
+                            // Not in the pinned client: ReviewDB (`plugin_hooks/review_db.rs`).
+                            .children(self.review_db_profile_section(
+                                id,
+                                user.display_name(),
+                                strong.into(),
+                                cx,
+                            )),
                     ),
             )
             .children(effect);
@@ -3485,6 +3777,18 @@ impl Root {
             })
             .when(tab_list.contains(&Tab::Servers), |this| {
                 this.child(tab_item(Tab::Servers, mutual_servers_label(server_count)))
+            })
+            .when(tab_list.contains(&Tab::GroupDms), |this| {
+                this.child(tab_item(
+                    Tab::GroupDms,
+                    super::plugin_hooks::mutual_group_dms::count_label(mutual_group_list.len()),
+                ))
+            })
+            .when(tab_list.contains(&Tab::GitHub), |this| {
+                this.child(tab_item(Tab::GitHub, "GitHub".to_owned()))
+            })
+            .when(tab_list.contains(&Tab::SongSpotlight), |this| {
+                this.child(tab_item(Tab::SongSpotlight, "Song Spotlight".to_owned()))
             });
         // `sn`: the empty tab's heading (`heading-sm/medium` `text-strong`) over one line (`body-sm/normal`), centred,
         // at most 320px wide (`empty_7q_A1n`, `textContainer_7q_A1n`), in the panel scroller's 20px top padding
@@ -3544,6 +3848,17 @@ impl Root {
                     cx,
                 )
             }
+            Tab::GroupDms => {
+                self.mutual_group_dms_panel(mutual_group_list, row_hover, strong, default, cx)
+            }
+            Tab::GitHub => self.github_repos_panel(
+                id,
+                self.fetched.get(&format!("profile:{id}")),
+                strong,
+                default,
+                cx,
+            ),
+            Tab::SongSpotlight => self.song_spotlight_tab_panel(id, cx),
             Tab::Friends if friend_count == Some(0) => mutual_empty(false),
             Tab::Servers if server_count == Some(0) => mutual_empty(true),
             Tab::Friends => div()
@@ -3563,7 +3878,11 @@ impl Root {
                         .get(&friend.id)
                         .cloned()
                         .unwrap_or_else(|| "offline".to_owned());
-                    let mobile = self.stores.presence.is_mobile_online(friend.id);
+                    let mobile = super::plugin_hooks::mobile_status(
+                        &self.stores,
+                        friend.id,
+                        self.stores.presence.is_mobile_online(friend.id),
+                    );
                     let subtext = self.mutual_friend_subtext(friend.id);
                     let leading = div()
                         .relative()
@@ -3591,7 +3910,9 @@ impl Root {
                     )
                     .aria_label(label)
                     .children(
-                        tag.as_ref()
+                        (!super::plugin_hooks::declutter::hides_clan_tag())
+                            .then_some(tag.as_ref())
+                            .flatten()
                             .map(|tag| self.profile_server_tag_pill(tag, &palette)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3641,6 +3962,8 @@ impl Root {
                         })
                         .when(known.icon.is_none(), |this| this.child(known.acronym()))
                         .into_any_element();
+                    let details =
+                        self.mutual_server_details("full-profile", guild, id, subtle, default, cx);
                     Some(
                         self.mutual_row(
                             SharedString::from(format!("full-profile-server-{guild}")),
@@ -3657,6 +3980,7 @@ impl Root {
                                 .text_color(subtle)
                                 .child(nick)
                         }))
+                        .children(details)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.full_profile = None;
                             this.select(guild, None);

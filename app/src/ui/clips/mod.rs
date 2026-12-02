@@ -10,12 +10,14 @@ mod model;
 mod panels;
 mod player;
 mod reminder;
+mod waveform;
 mod widgets;
 
 use super::*;
 pub(in crate::ui) use actions::ShareClip;
 pub(in crate::ui) use gallery::Facet;
 use gpui::deferred;
+#[cfg(windows)]
 pub(in crate::ui) use reminder::clip_session_key;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -220,6 +222,7 @@ impl Root {
                 Some("gallery".to_owned())
             }
             ["appid", id] => {
+                #[cfg(windows)]
                 if let Some(game) = self.clips.engine.game.as_mut() {
                     game.application_id = Some((*id).to_owned());
                 }

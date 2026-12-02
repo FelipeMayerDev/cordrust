@@ -45,6 +45,206 @@ pub enum Kind {
         name: String,
         id: u64,
     },
+    /// `<sound:guild:id>` (the soundboard rule of module 605275, `ds` of module 113051): a soundmoji. The span's text
+    /// stays the token as written, which is what shows wherever the sound cannot be drawn (`o.A` of 937862) and in
+    /// the rule sets that leave the rule out (reply previews, embeds' titles).
+    Sound {
+        guild: u64,
+        id: u64,
+    },
+    /// `<id:home|browse|customize|guide|linked-roles[:item]>` (the staticRouteLink rule, `P0V` of module 652215): a
+    /// server navigation chip. The rule draws one mention (`mainContent`, then a chevron and `itemContent` when the
+    /// item has a name), so it comes as three spans, one per part; the renderer draws the parts it has (with an item,
+    /// `Before` is the page and `Main` the item).
+    StaticRoute {
+        id: String,
+        item: Option<u64>,
+        part: Part,
+    },
+    /// A link to a channel or a message of Discord (`channelOrMessageUrl`, `V` of module 605275, over `BM` of module
+    /// 376943), or to a message of a thread (`mediaPostLink`, `H`, over `En`): a channel mention. `guild` is none for
+    /// `@me`. Three spans as for `StaticRoute`: what the mention shows before its chevron (`inContent`: the server,
+    /// or the channel of a message), the chevron, and the rest (`content`). The span's text is the link.
+    ChannelUrl {
+        guild: Option<u64>,
+        channel: u64,
+        message: Option<u64>,
+        /// The thread of a `mediaPostLink`.
+        thread: Option<u64>,
+        part: Part,
+    },
+}
+
+impl Span {
+    /// The source text the span stands for: a mention drawn from several spans gives it once, from its `Main` part
+    /// (each part carries the whole source).
+    pub fn source(&self) -> &str {
+        match &self.kind {
+            Kind::StaticRoute { part, .. } | Kind::ChannelUrl { part, .. }
+                if *part != Part::Main =>
+            {
+                ""
+            }
+            _ => &self.text,
+        }
+    }
+}
+
+/// One part of a mention drawn from several spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    Before,
+    Chevron,
+    Main,
+}
+
+/// `P0V`: `^<id:(home|browse|customize|guide|linked-roles)(?::(\d+))?>`.
+fn static_route(rest: &str) -> Option<(usize, String, Option<u64>)> {
+    let body = rest.strip_prefix("<id:")?;
+    let id = ["home", "browse", "customize", "guide", "linked-roles"]
+        .into_iter()
+        .find(|id| body.starts_with(id))?;
+    let after = &body[id.len()..];
+    let (item, tail) = match after.strip_prefix(':') {
+        Some(number) => {
+            let run = digits(number);
+            if run.is_empty() {
+                return None;
+            }
+            (run.parse().ok(), &number[run.len()..])
+        }
+        None => (None, after),
+    };
+    tail.starts_with('>')
+        .then(|| (rest.len() - tail.len() + 1, id.to_owned(), item))
+}
+
+/// The host part of `BM`/`En`: `(?:(?:canary\.|ptb\.)?discord(?:app)?.com|staging\.discord\.co)` after `https://`
+/// (the `.` before `com` is any character but a line break). The length includes `https://`.
+fn channel_url_host(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix("https://")?;
+    let scheme = "https://".len();
+    let mut at = 0;
+    if body.starts_with("canary.") {
+        at += 7;
+    } else if body.starts_with("ptb.") {
+        at += 4;
+    }
+    let main = body[at..].strip_prefix("discord").and_then(|tail| {
+        let (tail, extra) = match tail.strip_prefix("app") {
+            Some(after) => (after, 3),
+            None => (tail, 0),
+        };
+        let mut chars = tail.chars();
+        let any = chars.next().filter(|c| *c != '\n')?;
+        chars
+            .as_str()
+            .starts_with("com")
+            .then(|| scheme + at + 7 + extra + any.len_utf8() + 3)
+    });
+    main.or_else(|| {
+        body.starts_with("staging.discord.co")
+            .then(|| scheme + "staging.discord.co".len())
+    })
+}
+
+/// `\d+|[a-zA-Z-]+` at the start.
+fn route_segment(text: &str) -> &str {
+    let numbers = digits(text);
+    if !numbers.is_empty() {
+        return numbers;
+    }
+    let len = text
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic() || *b == b'-')
+        .count();
+    &text[..len]
+}
+
+/// What `V` makes of a link: its length, the server (none for `@me`), the channel and the message.
+type ChannelUrlMatch = (usize, Option<u64>, Option<u64>, Option<u64>);
+
+/// `V` over `BM`: `^https://<host>/channels/(\d+|@me)(?:/(\d+|[a-zA-Z-]+))?(?:/(\d+|[a-zA-Z-]+))?(?:\?([\w%=&+-]+))?`,
+/// refused when the second or third segment is not a number. Without a channel it stays a link (`G`). The match
+/// ends where the rule's regex does, so what follows (another segment, a `)`) is text again.
+fn channel_or_message_url(rest: &str) -> Option<ChannelUrlMatch> {
+    let host = channel_url_host(rest)?;
+    let mut at = host;
+    let tail = rest[at..].strip_prefix("/channels/")?;
+    at += "/channels/".len();
+    let guild_text = if tail.starts_with("@me") {
+        "@me"
+    } else {
+        let run = digits(tail);
+        if run.is_empty() {
+            return None;
+        }
+        run
+    };
+    at += guild_text.len();
+    let mut segments: Vec<&str> = Vec::new();
+    for _ in 0..2 {
+        let Some(after) = rest[at..].strip_prefix('/') else {
+            break;
+        };
+        let segment = route_segment(after);
+        if segment.is_empty() {
+            break;
+        }
+        at += 1 + segment.len();
+        segments.push(segment);
+    }
+    if segments
+        .iter()
+        .any(|segment| digits(segment).len() != segment.len())
+    {
+        return None;
+    }
+    if let Some(after) = rest[at..].strip_prefix('?') {
+        let len = after
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'=' | b'&' | b'+' | b'-')
+            })
+            .count();
+        if len > 0 {
+            at += 1 + len;
+        }
+    }
+    let guild = if guild_text == "@me" {
+        None
+    } else {
+        Some(guild_text.parse().ok()?)
+    };
+    let channel = segments.first().and_then(|id| id.parse().ok());
+    let message = segments.get(1).and_then(|id| id.parse().ok());
+    Some((at, guild, channel, message))
+}
+
+/// `H` over `En`: `^https://<host>/channels/(\d+)(?:/)(\d+)(?:/threads/)(\d+)(?:/)(\d+)`: the length, then the
+/// server, channel, thread and message.
+fn media_post_url(rest: &str) -> Option<(usize, [u64; 4])> {
+    let mut at = channel_url_host(rest)?;
+    at += rest[at..]
+        .strip_prefix("/channels/")
+        .map(|_| "/channels/".len())?;
+    let mut numbers = [0u64; 4];
+    for (index, number) in numbers.iter_mut().enumerate() {
+        let separator = match index {
+            0 => "",
+            2 => "/threads/",
+            _ => "/",
+        };
+        let after = rest[at..].strip_prefix(separator)?;
+        at += separator.len();
+        let run = digits(after);
+        if run.is_empty() {
+            return None;
+        }
+        *number = run.parse().ok()?;
+        at += run.len();
+    }
+    Some((at, numbers))
 }
 
 /// The name of a command mention: one to three words of 1 to 32 letters, numbers, `-` or `_` (Devanagari and Thai
@@ -161,6 +361,12 @@ fn code_block(source: &str) -> Option<(Option<String>, String, usize)> {
 }
 
 pub fn parse(source: &str) -> Vec<Block> {
+    parse_with(source, false)
+}
+
+/// Parses a message into blocks; when `fix_codeblock_gap` is true, also swallows an extra
+/// trailing newline after closing a fenced code block (FixCodeblockGap).
+pub fn parse_with(source: &str, fix_codeblock_gap: bool) -> Vec<Block> {
     let source = source.replace("\r\n", "\n");
     let mut blocks = Vec::new();
     let mut rest = source.as_str();
@@ -172,6 +378,9 @@ pub fn parse(source: &str) -> Vec<Block> {
             rest = rest[consumed..]
                 .strip_prefix('\n')
                 .unwrap_or(&rest[consumed..]);
+            if fix_codeblock_gap {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+            }
             list_ordered = None;
             continue;
         }
@@ -263,6 +472,16 @@ pub fn inline(source: &str) -> Vec<Span> {
 /// first line break shows. `masked_links` is `allowLinks`: off for a reply (module 234957), on for a thread's last
 /// message (module 679636).
 pub fn inline_reply(source: &str, masked_links: bool) -> Vec<Span> {
+    first_line(inline_reply_spans(source, masked_links))
+}
+
+/// `parseInlineReply` under `white-space: nowrap` (such as MessagePeek's `.truncated` span): line breaks collapse to a
+/// single space rather than cutting off the rest of the message.
+pub fn inline_reply_nowrap(source: &str, masked_links: bool) -> Vec<Span> {
+    collapse_newlines(inline_reply_spans(source, masked_links))
+}
+
+fn inline_reply_spans(source: &str, masked_links: bool) -> Vec<Span> {
     let source = source.replace("\r\n", "\n");
     let rules = Rules {
         mentions: true,
@@ -296,7 +515,46 @@ pub fn inline_reply(source: &str, masked_links: bool) -> Vec<Span> {
             }
         }
     }
-    first_line(spans)
+    spans
+}
+
+/// Collapses runs of ASCII whitespace containing a newline into a single space, matching CSS `white-space: nowrap`.
+fn collapse_newlines(spans: Vec<Span>) -> Vec<Span> {
+    let mut out = Vec::with_capacity(spans.len());
+    for mut span in spans {
+        if span.text.contains('\n') {
+            let mut collapsed = String::with_capacity(span.text.len());
+            let mut chars = span.text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if matches!(ch, ' ' | '\t' | '\n') {
+                    let mut run = String::new();
+                    run.push(ch);
+                    let mut has_newline = ch == '\n';
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, ' ' | '\t' | '\n') {
+                            run.push(next);
+                            if next == '\n' {
+                                has_newline = true;
+                            }
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if has_newline {
+                        collapsed.push(' ');
+                    } else {
+                        collapsed.push_str(&run);
+                    }
+                } else {
+                    collapsed.push(ch);
+                }
+            }
+            span.text = collapsed;
+        }
+        out.push(span);
+    }
+    out
 }
 
 /// The spans up to the first line break.
@@ -380,6 +638,14 @@ fn angle_token(rest: &str, mentions: bool) -> Option<(usize, Kind, String)> {
     if let Some(id) = inner.strip_prefix('#').and_then(whole_number) {
         return Some((consumed, Kind::Channel(id), raw));
     }
+    // `^<sound:(\d+):(\d+)>`
+    if let Some((guild, id)) = inner
+        .strip_prefix("sound:")
+        .and_then(|sound| sound.split_once(':'))
+        .and_then(|(guild, id)| Some((whole_number(guild)?, whole_number(id)?)))
+    {
+        return Some((consumed, Kind::Sound { guild, id }, raw));
+    }
     if let Some((name, id)) = inner
         .strip_prefix('/')
         .and_then(|command| command.rsplit_once(':'))
@@ -413,6 +679,20 @@ fn angle_token(rest: &str, mentions: bool) -> Option<(usize, Kind, String)> {
         let name = name.to_owned();
         (consumed, Kind::Emoji { name, id, animated }, raw)
     })
+}
+
+/// `<https://...>`, `<http://...>`, `<steam://...>` (`autolink` rule of module 605275).
+fn autolink(rest: &str) -> Option<(usize, &str)> {
+    let body = rest.strip_prefix('<')?;
+    let end = body.find('>')?;
+    let inner = &body[..end];
+    if inner.chars().any(char::is_whitespace) || inner.contains('<') {
+        return None;
+    }
+    let scheme = ["https://", "http://", "steam://"]
+        .iter()
+        .find(|scheme| inner.starts_with(**scheme))?;
+    (!inner[scheme.len()..].is_empty()).then_some((end + 2, inner))
 }
 
 /// `^((?:https?|steam):\/\/[^\s<]+[^<.,:;"'\]\s])`
@@ -528,6 +808,24 @@ fn masked_link(rest: &str) -> Option<(usize, &str, &str)> {
     let valid = (address.starts_with("https://") || address.starts_with("http://"))
         && !address.chars().any(char::is_whitespace);
     valid.then_some((1 + index + 2 + close_in_after, label, address))
+}
+
+/// `iz(dn(ast, c))` of module 448767 over a message's top-level nodes (`hideSimpleEmbedContent` of module 354777):
+/// the content is one link and nothing else, as a bare `http(s)` address, one in angle brackets, or a masked link
+/// (`[label](url)`, the form a custom emoji sent as a picture link takes).
+pub fn is_lone_link(source: &str) -> bool {
+    let content = source.trim();
+    if let Some((consumed, _, _)) = masked_link(content) {
+        return consumed == content.len();
+    }
+    let link = content
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(content);
+    !link.is_empty()
+        && !link.contains(char::is_whitespace)
+        && !link.contains(['<', '>'])
+        && (link.starts_with("https://") || link.starts_with("http://"))
 }
 
 /// The first closing mark with text before it. As in the original `\*\*(?!\*)`, a closer cannot be followed by more of
@@ -646,6 +944,32 @@ fn walk(source: &str, style: Style, rules: Rules, spans: &mut Vec<Span>) {
             at += 1 + escaped.len_utf8();
             continue;
         }
+        if let Some((consumed, id, item)) = static_route(rest) {
+            for part in [Part::Before, Part::Chevron, Part::Main] {
+                spans.push(Span {
+                    text: rest[..consumed].to_owned(),
+                    style,
+                    kind: Kind::StaticRoute {
+                        id: id.clone(),
+                        item,
+                        part,
+                    },
+                });
+            }
+            at += consumed;
+            continue;
+        }
+        if rules.links
+            && let Some((consumed, target)) = autolink(rest)
+        {
+            spans.push(Span {
+                text: target.to_owned(),
+                style,
+                kind: Kind::Link(target.to_owned()),
+            });
+            at += consumed;
+            continue;
+        }
         if let Some((consumed, kind, text)) = angle_token(rest, rules.mentions) {
             spans.push(Span { text, style, kind });
             at += consumed;
@@ -703,6 +1027,57 @@ fn walk(source: &str, style: Style, rules: Rules, spans: &mut Vec<Span>) {
                 style,
                 kind: Kind::AttachmentLink(rest[..length].to_owned()),
             });
+            at += length;
+            continue;
+        }
+        // `channelOrMessageUrl` and `mediaPostLink` share `attachmentLink`'s order and follow it by name.
+        if rules.links
+            && let Some((length, guild, channel, message)) = channel_or_message_url(rest)
+        {
+            let text = rest[..length].to_owned();
+            match channel {
+                Some(channel) => {
+                    for part in [Part::Before, Part::Chevron, Part::Main] {
+                        spans.push(Span {
+                            text: text.clone(),
+                            style,
+                            kind: Kind::ChannelUrl {
+                                guild,
+                                channel,
+                                message,
+                                thread: None,
+                                part,
+                            },
+                        });
+                    }
+                }
+                // `G`: a link to a server alone stays a link.
+                None => spans.push(Span {
+                    text: text.clone(),
+                    style,
+                    kind: Kind::Link(text),
+                }),
+            }
+            at += length;
+            continue;
+        }
+        if rules.links
+            && let Some((length, [guild, channel, thread, message])) = media_post_url(rest)
+        {
+            let text = rest[..length].to_owned();
+            for part in [Part::Before, Part::Chevron, Part::Main] {
+                spans.push(Span {
+                    text: text.clone(),
+                    style,
+                    kind: Kind::ChannelUrl {
+                        guild: Some(guild),
+                        channel,
+                        message: Some(message),
+                        thread: Some(thread),
+                        part,
+                    },
+                });
+            }
             at += length;
             continue;
         }
@@ -767,6 +1142,27 @@ mod tests {
         let spans = inline("hi \u{1f600} there");
         assert_eq!(spans[1].kind, Kind::Unicode);
         assert_eq!(spans[2].text, " there");
+    }
+
+    /// Module 113051 `ds`: `<sound:guild:id>`, both numbers; the span keeps the token as its text.
+    #[test]
+    fn a_soundmoji_token_becomes_a_sound_span() {
+        let spans = inline("play <sound:0:1234> now");
+        assert_eq!(spans[1].kind, Kind::Sound { guild: 0, id: 1234 });
+        assert_eq!(spans[1].text, "<sound:0:1234>");
+        assert_eq!(spans[2].text, " now");
+        for raw in [
+            "<sound:0:>",
+            "<sound:a:1>",
+            "<sound:1>",
+            "<sound:1:2:3>",
+            "<sounds:1:2>",
+        ] {
+            assert!(
+                inline(raw).iter().all(|span| span.kind == Kind::Text),
+                "{raw} is no soundmoji"
+            );
+        }
     }
 
     #[test]
@@ -944,6 +1340,96 @@ mod tests {
     }
 
     #[test]
+    fn server_navigation_mentions_come_in_three_parts() {
+        let found = kinds("see <id:customize> and <id:linked-roles:42>");
+        let routes: Vec<_> = found
+            .iter()
+            .filter_map(|kind| match kind {
+                Kind::StaticRoute { id, item, part } => Some((id.as_str(), *item, *part)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                ("customize", None, Part::Before),
+                ("customize", None, Part::Chevron),
+                ("customize", None, Part::Main),
+                ("linked-roles", Some(42), Part::Before),
+                ("linked-roles", Some(42), Part::Chevron),
+                ("linked-roles", Some(42), Part::Main),
+            ]
+        );
+        // Unknown names and broken items stay text.
+        assert!(kinds("<id:settings>").is_empty());
+        assert!(kinds("<id:browse:>").is_empty());
+        assert!(matches!(kinds("<id:guide>")[0], Kind::StaticRoute { .. }));
+        assert!(matches!(kinds("<id:home>")[0], Kind::StaticRoute { .. }));
+    }
+
+    /// A link mention's server, channel, message and thread.
+    type UrlParts = (Option<u64>, u64, Option<u64>, Option<u64>);
+
+    #[test]
+    fn channel_and_message_links_become_mentions() {
+        let parts = |source: &str| -> Vec<UrlParts> {
+            inline(source)
+                .into_iter()
+                .filter_map(|span| match span.kind {
+                    Kind::ChannelUrl {
+                        guild,
+                        channel,
+                        message,
+                        thread,
+                        part: Part::Main,
+                    } => Some((guild, channel, message, thread)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            parts("https://discord.com/channels/1/2"),
+            [(Some(1), 2, None, None)]
+        );
+        assert_eq!(
+            parts(
+                "https://ptb.discord.com/channels/1/2/3 https://canary.discordapp.com/channels/@me/4"
+            ),
+            [(Some(1), 2, Some(3), None), (None, 4, None, None)]
+        );
+        assert_eq!(
+            parts("https://discord.com/channels/1/2/threads/3/4"),
+            [(Some(1), 2, Some(4), Some(3))]
+        );
+        // A named page and a bare server stay links.
+        assert_eq!(
+            kinds("https://discord.com/channels/1/shop"),
+            [Kind::Link("https://discord.com/channels/1/shop".into())]
+        );
+        assert_eq!(
+            kinds("https://discord.com/channels/1"),
+            [Kind::Link("https://discord.com/channels/1".into())]
+        );
+        // The mention ends where the rule does: a fourth segment is text again.
+        let spans = inline("https://discord.com/channels/1/2/3/4");
+        assert_eq!(spans.last().map(|span| span.text.as_str()), Some("/4"));
+        // The query is part of the match.
+        let spans = inline("https://discord.com/channels/1/2?c=5 x");
+        assert_eq!(spans[0].text, "https://discord.com/channels/1/2?c=5");
+        // Embed titles without links keep them as text.
+        assert!(
+            embed_title("https://discord.com/channels/1/2", false)
+                .iter()
+                .all(|span| span.kind == Kind::Text)
+        );
+        // Other hosts are plain links.
+        assert!(matches!(
+            kinds("https://discord.gg/channels/1/2")[0],
+            Kind::Link(_)
+        ));
+    }
+
+    #[test]
     fn urls_drop_trailing_punctuation() {
         assert_eq!(
             kinds("see https://a.io/x."),
@@ -1031,6 +1517,22 @@ mod tests {
         assert_eq!(code.len(), 1);
         assert!(code[0].style.code);
         assert_eq!(code[0].text, "fn x() {}");
+        // Under `white-space: nowrap`, line breaks collapse to a single space instead of dropping later lines.
+        let nowrap = |source: &str| -> String {
+            inline_reply_nowrap(source, false)
+                .into_iter()
+                .map(|span| span.text)
+                .collect()
+        };
+        assert_eq!(nowrap("first\nsecond\n\nthird"), "first second third");
+        let code_nowrap = inline_reply_nowrap("```rust\nfn x() {}\nmore```", false);
+        assert_eq!(code_nowrap.len(), 1);
+        assert!(code_nowrap[0].style.code);
+        assert_eq!(code_nowrap[0].text, "fn x() {} more");
+        // Autolinks strip their angle brackets.
+        let auto = inline_reply_nowrap("see <https://example.com/a> now", false);
+        assert_eq!(auto[1].text, "https://example.com/a");
+        assert_eq!(auto[1].kind, Kind::Link("https://example.com/a".to_owned()));
     }
 
     #[test]
@@ -1041,6 +1543,20 @@ mod tests {
         let on = inline_reply("[label](https://example.com)", true);
         assert_eq!(on[0].text, "label");
         assert_eq!(on[0].kind, Kind::Link("https://example.com".to_owned()));
+    }
+
+    #[test]
+    fn a_lone_link_is_bare_angled_or_masked() {
+        let emoji = "https://cdn.discordapp.com/emojis/1.webp?size=48&animated=true&name=nods";
+        assert!(is_lone_link(emoji));
+        assert!(is_lone_link(&format!(" <{emoji}> ")));
+        assert!(is_lone_link(&format!("[nods]({emoji})")));
+        assert!(is_lone_link(&format!("[nods](<{emoji}>)")));
+        assert!(!is_lone_link(&format!("[nods]({emoji}) hi")));
+        assert!(!is_lone_link(&format!("[a]({emoji})[b]({emoji})")));
+        assert!(!is_lone_link(&format!("look {emoji}")));
+        assert!(!is_lone_link("[nods](notaurl)"));
+        assert!(!is_lone_link(""));
     }
 
     #[test]
@@ -1086,6 +1602,17 @@ mod tests {
             }
         );
         assert!(matches!(blocks[3], Block::Paragraph(_)));
+    }
+
+    #[test]
+    fn fix_codeblock_gap_swallows_extra_trailing_newline() {
+        let src = "```rs\nlet x = 1;\n```\n\nafter";
+        let off = parse_with(src, false);
+        let on = parse_with(src, true);
+        assert_eq!(off.len(), 3);
+        assert_eq!(on.len(), 2);
+        assert!(matches!(on[0], Block::Code { .. }));
+        assert!(matches!(on[1], Block::Paragraph(_)));
     }
 
     #[test]
@@ -1212,5 +1739,84 @@ mod tests {
         assert!(!kinds("user@everyone").contains(&Kind::Everyone));
         assert!(kinds("hello @here!").contains(&Kind::Everyone));
         assert!(kinds("(@everyone)").contains(&Kind::Everyone));
+    }
+
+    /// Text mixing letters of two to four bytes with every markup character, so no rule cuts inside a letter.
+    fn mixed_texts(count: usize) -> Vec<String> {
+        const PIECES: &[&str] = &[
+            "ç",
+            "ş",
+            "ğ",
+            "ı",
+            "İ",
+            "ö",
+            "ü",
+            "😀",
+            "e\u{301}",
+            "a",
+            "1",
+            " ",
+            "\n",
+            "*",
+            "_",
+            "~",
+            "|",
+            "`",
+            "@",
+            "#",
+            ":",
+            "<",
+            ">",
+            "/",
+            "\\",
+            "[",
+            "]",
+            "(",
+            ")",
+            "-",
+            ".",
+            ">>> ",
+            "# ",
+            "https://",
+            "<@",
+            "<#",
+            "<t:",
+            "<:",
+            "<sound:",
+            "<id:",
+            "discord.gg/",
+            "||",
+            "```",
+            "**",
+            "__",
+            "~~",
+        ];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        (0..count)
+            .map(|_| {
+                let mut text = String::new();
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                for _ in 0..(state >> 59) + 1 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    text.push_str(PIECES[(state >> 33) as usize % PIECES.len()]);
+                }
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixed_letters_and_markup_never_cut_inside_a_letter() {
+        for text in mixed_texts(20_000) {
+            let _ = parse(&text);
+            let _ = inline(&text);
+            let _ = inline_reply(&text, true);
+            let _ = embed_title(&text, true);
+            let _ = attachment_link(&text);
+        }
     }
 }

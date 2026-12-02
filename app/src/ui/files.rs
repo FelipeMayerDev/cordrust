@@ -235,6 +235,7 @@ impl Root {
                             ),
                     )
                     .child(div().flex_1().min_w(px(16.)))
+                    .children(self.copy_file_contents_button(attachment, "file-card", cx))
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!(
@@ -436,7 +437,13 @@ impl Root {
                 spread_radius: px(1.),
                 inset: false,
             }])
-            .opacity(0.)
+            .opacity(
+                if super::plugin_hooks::equi_tweaks::restore_file_download_button() {
+                    1.
+                } else {
+                    0.
+                },
+            )
             .group_hover(group.clone(), |style| style.opacity(1.))
             .hover(|style| style.opacity(1.));
         if own {
@@ -483,11 +490,17 @@ impl Root {
         ));
         div()
             .id(group.clone())
-            .group(group)
+            .group(group.clone())
             .relative()
             .w(px(432.))
             .max_w_full()
             .child(card)
+            .children(self.favorite_anything_star(
+                format!("file-fav-any-{}", attachment.id),
+                group,
+                attachment,
+                cx,
+            ))
             .child(buttons)
             .into_any_element()
     }
@@ -504,7 +517,7 @@ impl Root {
             .filter_map(|attachment| match kind(attachment) {
                 // A voice message draws its player in place of a card (`renderAudioComponent`, module 679636).
                 Kind::Audio if message.is_voice_message() => {
-                    Some(self.voice_pill(message, attachment))
+                    Some(self.voice_pill(message, attachment, cx))
                 }
                 Kind::Image | Kind::Video if self.pref_on("chat_inline_media_uploads", true) => {
                     None

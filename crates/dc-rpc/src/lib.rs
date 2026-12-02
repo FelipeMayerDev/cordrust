@@ -1,4 +1,5 @@
-//! The local RPC server games talk to: the named pipe `\\.\pipe\discord-ipc-N` (the first free `N` of 0 to 9),
+//! The local RPC server games talk to: the named pipe `\\.\pipe\discord-ipc-N` on Windows, the Unix socket
+//! `$XDG_RUNTIME_DIR/discord-ipc-N` elsewhere (the first free `N` of 0 to 9),
 //! the frame protocol, the handshake, `SET_ACTIVITY` and the removal of a client's activity when its pipe closes.
 //! Follows the official client's RPC server (modules 998921, 223769, 596339, 90924, 913659) and the desktop side
 //! (`discord_rpc` `RPCIPC.js`). No UI: the host reads `Event`s and answers the REST questions through `Directory`.
@@ -10,7 +11,10 @@ mod frame;
 #[cfg(windows)]
 mod pipe;
 mod session;
+#[cfg(unix)]
+mod socket;
 mod validate;
+pub mod web;
 
 pub use activity::{Outcome, activity_flags, activity_join_dispatch_frame, flags};
 pub use directory::{BoxFuture, Cache, Directory};
@@ -73,6 +77,13 @@ pub enum Event {
     },
     /// `RPC_APP_DISCONNECTED`: the socket is gone, whatever its state.
     Disconnected { socket: u64 },
+    /// `INVITE_BROWSER`: browser invited desktop to open/accept an invite code.
+    InviteBrowser {
+        code: String,
+        target_channel_id: Option<String>,
+        target_message_id: Option<String>,
+        guild_scheduled_event_id: Option<String>,
+    },
 }
 
 /// Limits of the server; `Config::default` is the official client's.
@@ -80,6 +91,8 @@ pub enum Event {
 pub struct Config {
     /// Pipe names to try in order (the first free one is served).
     pub pipe_names: Vec<String>,
+    /// Local loopback ports to try for WebSocket / HTTP browser RPC (`6463..=6472`).
+    pub web_ports: Option<std::ops::RangeInclusive<u16>>,
     /// `MAX_CONNECTIONS`.
     pub max_connections: usize,
     /// How long a client may stay silent before its handshake.
@@ -92,15 +105,38 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pipe_names: (0..10)
-                .map(|index| format!(r"\\.\pipe\discord-ipc-{index}"))
-                .collect(),
+            pipe_names: default_names(),
+            web_ports: Some(web::DEFAULT_PORTS),
             max_connections: 100,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             throttle_capacity: 2,
             throttle_window: Duration::from_secs(60),
         }
     }
+}
+
+#[cfg(windows)]
+fn default_names() -> Vec<String> {
+    (0..10)
+        .map(|index| format!(r"\\.\pipe\discord-ipc-{index}"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn default_names() -> Vec<String> {
+    let base = socket::base_dir();
+    (0..10)
+        .map(|index| {
+            base.join(format!("discord-ipc-{index}"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn default_names() -> Vec<String> {
+    Vec::new()
 }
 
 /// Module 898467: a token bucket per client id. A handshake waits for a token instead of failing.
@@ -187,11 +223,13 @@ impl Shared {
     }
 }
 
-/// A running pipe server.
+/// A running pipe server (with optional local browser WebSocket/HTTP listener).
 pub struct Server {
     name: String,
+    web_port: Option<u16>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    web_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Server {
@@ -206,15 +244,46 @@ impl Server {
         {
             let shared = Arc::new(Shared::new(dir, events, config));
             let (stop, watcher) = watch::channel(false);
-            let (name, task) = pipe::bind(shared, watcher)?;
-            Ok(Self { name, stop, task })
+            let (name, task) = pipe::bind(shared.clone(), watcher.clone())?;
+            let (web_port, web_task) = shared
+                .config
+                .web_ports
+                .clone()
+                .and_then(|ports| web::bind(ports, shared, watcher).ok())
+                .map_or((None, None), |(port, task)| (Some(port), Some(task)));
+            Ok(Self {
+                name,
+                web_port,
+                stop,
+                task,
+                web_task,
+            })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let shared = Arc::new(Shared::new(dir, events, config));
+            let (stop, watcher) = watch::channel(false);
+            let (name, task) = socket::bind(shared.clone(), watcher.clone())?;
+            let (web_port, web_task) = shared
+                .config
+                .web_ports
+                .clone()
+                .and_then(|ports| web::bind(ports, shared, watcher).ok())
+                .map_or((None, None), |(port, task)| (Some(port), Some(task)));
+            Ok(Self {
+                name,
+                web_port,
+                stop,
+                task,
+                web_task,
+            })
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (dir, events, config);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "the RPC pipe is only served on Windows",
+                "the RPC server needs named pipes or Unix sockets",
             ))
         }
     }
@@ -224,9 +293,17 @@ impl Server {
         &self.name
     }
 
+    /// The local browser WebSocket/HTTP RPC port being served, if any.
+    pub fn web_port(&self) -> Option<u16> {
+        self.web_port
+    }
+
     /// Closes every client (`User logged out`) and releases the pipe.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        if let Some(web_task) = self.web_task {
+            let _ = tokio::time::timeout(Duration::from_secs(5), web_task).await;
+        }
     }
 }

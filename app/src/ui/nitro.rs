@@ -4,7 +4,7 @@
 //! heights so the scroll offsets of the nav bar match.
 //!
 //! Not drawn: the hero and bento videos, and the Rive buttons' glow. Those are video and
-//! canvas content in the official page (`BLOCKED.md`).
+//! canvas content in the official page.
 
 use super::{Root, color, icon};
 use crate::net::Request;
@@ -25,6 +25,9 @@ mod trinkets;
 pub(super) const NITRO_PREFIX: &str = "nitro:";
 const PLANS_KEY: &str = "nitro:plans:";
 const SOURCES_KEY: &str = "nitro:sources";
+const COUNTRY_CODE_KEY: &str = "nitro:country-code";
+#[cfg(not(feature = "capture"))]
+const BILLING_HANDOFF_KEY: &str = "nitro:billing-handoff";
 const SUBSCRIPTIONS_KEY: &str = "nitro:subscriptions";
 const PAYMENTS_KEY: &str = "nitro:payments";
 const GIFT_CODES_KEY: &str = "nitro:gift-codes";
@@ -139,6 +142,10 @@ pub(crate) struct NitroState {
     /// The key and load id of a browser hand-off in flight.
     #[cfg(not(feature = "capture"))]
     pub(super) handoff: Option<(String, String)>,
+    /// The key and redirect target of a billing browser hand-off in flight.
+    #[cfg(not(feature = "capture"))]
+    pub(super) billing_handoff: Option<(String, String)>,
+    pub(super) country_code: Option<String>,
     pub(super) sources: Option<Value>,
     /// A capture step set `sources`: the account's own read must not replace it.
     pub(super) sources_injected: bool,
@@ -181,6 +188,9 @@ impl Default for NitroState {
             purchase: None,
             #[cfg(not(feature = "capture"))]
             handoff: None,
+            #[cfg(not(feature = "capture"))]
+            billing_handoff: None,
+            country_code: None,
             sources: None,
             sources_injected: false,
             gift_card_promotion: None,
@@ -630,23 +640,6 @@ impl Root {
 }
 
 impl Root {
-    /// Pre-requests shared Nitro assets after startup so opening the Nitro tab renders immediately.
-    pub(super) fn warm_nitro_art(&mut self) {
-        if !super::start_cache::enabled() {
-            return;
-        }
-        for (name, file) in ART {
-            self.request_image(art_key(name), format!("{CDN}{file}"));
-        }
-        if self.premium() == PremiumType::Nitro {
-            self.warm_subscriber_home();
-        } else {
-            for item in WHATS_NEW.iter().chain(BEST_OF.iter()) {
-                self.request_image(item.poster.to_owned(), item.poster.to_owned());
-            }
-        }
-    }
-
     /// Starts the reads the page needs: the plans of each SKU, the saved payment sources and the subscriptions.
     pub(super) fn request_nitro(&mut self) {
         // A Nitro subscriber sees the subscriber home: its pictures go first, in parallel.
@@ -690,6 +683,7 @@ impl Root {
         self.nitro.billing_requested = true;
         for (key, route) in [
             (SOURCES_KEY, "/users/@me/billing/payment-sources"),
+            (COUNTRY_CODE_KEY, "/users/@me/billing/country-code"),
             (
                 SUBSCRIPTIONS_KEY,
                 "/users/@me/billing/subscriptions?sync_level=1",
@@ -709,11 +703,60 @@ impl Root {
         }
     }
 
+    /// Re-fetches saved payment sources (and country code if still unset) after a browser billing handoff.
+    pub(super) fn refresh_payment_sources(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(SOURCES_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/billing/payment-sources".to_owned(),
+            body: None,
+        });
+        if self.nitro.country_code.is_none() {
+            let _ = self.requests.send(Request::Rest {
+                key: Some(COUNTRY_CODE_KEY.to_owned()),
+                method: reqwest::Method::GET,
+                route: "/users/@me/billing/country-code".to_owned(),
+                body: None,
+            });
+        }
+    }
+
+    /// `POST /auth/handoff` for any billing redirect path (e.g. `/billing/payment-sources/create`).
+    #[cfg(not(feature = "capture"))]
+    pub(super) fn open_billing_browser_handoff(&mut self, redirect_to: &str) {
+        let key = uuid::Uuid::new_v4().to_string();
+        self.nitro.billing_handoff = Some((key.clone(), redirect_to.to_owned()));
+        let _ = self.requests.send(Request::Rest {
+            key: Some(BILLING_HANDOFF_KEY.to_owned()),
+            method: reqwest::Method::POST,
+            route: "/auth/handoff".to_owned(),
+            body: Some(serde_json::json!({ "key": key })),
+        });
+    }
+
+    #[cfg(feature = "capture")]
+    pub(super) fn open_billing_browser_handoff(&mut self, _redirect_to: &str) {}
+
     pub(super) fn nitro_fetched(&mut self, key: &str, cx: &mut Context<Self>) {
         let report = self.fetched.get(key).cloned().unwrap_or_default();
         #[cfg(not(feature = "capture"))]
         if key == super::nitro_purchase::HANDOFF_KEY {
             self.checkout_handoff_ready(cx);
+            return;
+        }
+        #[cfg(not(feature = "capture"))]
+        if key == BILLING_HANDOFF_KEY {
+            if let (Some((handoff_key, redirect_to)), Some(token)) = (
+                self.nitro.billing_handoff.take(),
+                report["body"]["handoff_token"].as_str(),
+            ) {
+                cx.open_url(&premium::billing_handoff_url(
+                    &redirect_to,
+                    &handoff_key,
+                    token,
+                ));
+            }
+            cx.notify();
             return;
         }
         if key == home::REWARDS_KEY {
@@ -731,10 +774,17 @@ impl Root {
                     .retain(|plan| !incoming.iter().any(|new| new.sku_id == plan.sku_id));
                 self.nitro.plans.extend(incoming);
             }
+        } else if key == COUNTRY_CODE_KEY {
+            if report["ok"] == true {
+                self.nitro.country_code = report["body"]["country_code"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
         } else if key == SOURCES_KEY {
             if report["ok"] == true && !self.nitro.sources_injected {
                 self.nitro.sources = Some(report["body"].clone());
                 self.request_payment_source_art();
+                self.shop_checkout_sources_updated(cx);
             }
         } else if key == GIFT_CODES_KEY {
             if report["ok"] == true {
@@ -931,7 +981,7 @@ impl Root {
             .font_weight(FontWeight(500.))
             .text_color(color("--text-strong"))
             .child(icon("gift", 20., "--text-strong"))
-            .child("Gift Nitro")
+            .child(dc_intl::tr("Gift Nitro"))
             .on_click(cx.listener(|this, _, _, cx| this.open_purchase(true, cx)))
             .into_any_element()
     }
@@ -939,7 +989,7 @@ impl Root {
     fn nitro_hero(&self, cx: &mut Context<Self>) -> AnyElement {
         let note = self
             .nitro_starting_price()
-            .map(|price| format!("Plans start at only {price}/month. Cancel anytime"))
+            .map(|price| dc_intl::format("kt9wxs", &[("cheapestMonthlyPrice", price.into())]))
             .unwrap_or_default();
         let trinket = |name: &str, x: f32, y: f32, w: f32, h: f32| {
             div()
@@ -1078,7 +1128,7 @@ impl Root {
             )
             .child(
                 Self::nitro_text(
-                    item.title,
+                    dc_intl::tr(item.title),
                     if item.large { 32. } else { 24. },
                     if item.large { 40. } else { 32. },
                     600.,
@@ -1093,11 +1143,15 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(item.body)
-                    .children(
-                        item.link
-                            .map(|link| div().text_color(color("--text-link")).child(link)),
-                    ),
+                    .child(dc_intl::tr(item.body))
+                    .children(item.link.map(|link| {
+                        let link_label = if link == "Terms apply" {
+                            dc_intl::t("WQdkbb")
+                        } else {
+                            dc_intl::tr(link)
+                        };
+                        div().text_color(color("--text-link")).child(link_label)
+                    })),
             )
             .children(item.button.map(|label| {
                 div()
@@ -1114,7 +1168,7 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(label)
+                    .child(dc_intl::tr(label))
             }));
         let art = div()
             .rounded(px(if item.large { 8. } else { 12. }))
@@ -1316,7 +1370,7 @@ impl Root {
             .gap(px(12.))
             .children(nitro.then(|| {
                 Self::nitro_text(
-                    "Everything in Basic, plus",
+                    dc_intl::tr("Everything in Basic, plus"),
                     14.,
                     18.,
                     600.,
@@ -1325,13 +1379,18 @@ impl Root {
                 .mb(px(4.))
             }))
             .children(features.iter().map(|(glyph, line)| {
+                let label = if *line == "1GB uploads" {
+                    dc_intl::tr("1GB Uploads")
+                } else {
+                    dc_intl::tr(line)
+                };
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(20.))
                     .child(icon(glyph, 18., "--text-default"))
-                    .child(Self::nitro_text(*line, 16., 20., 500., "--text-default"))
+                    .child(Self::nitro_text(label, 16., 20., 500., "--text-default"))
             }));
         let options = div()
             .flex()
@@ -1344,11 +1403,14 @@ impl Root {
                     } else {
                         "nitro-basic-yearly"
                     },
-                    "Yearly",
+                    dc_intl::tr("Yearly"),
                     (yearly_selected == Some(true)).then(|| {
-                        format!(
-                            "{}/month billed annually",
-                            price.per_month_of_year().display()
+                        dc_intl::format(
+                            "uVgNlo",
+                            &[(
+                                "price",
+                                dc_intl::Arg::Str(price.per_month_of_year().display().into()),
+                            )],
                         )
                     }),
                     price.display(),
@@ -1366,7 +1428,7 @@ impl Root {
                     } else {
                         "nitro-basic-monthly"
                     },
-                    "Monthly",
+                    dc_intl::tr("Monthly"),
                     None,
                     price.display(),
                     yearly_selected == Some(false),
@@ -1755,9 +1817,19 @@ impl Root {
                         .flex()
                         .items_start()
                         .pt(px(42.))
-                        .child(Self::nitro_text(group, 20., 24., 600., "--text-strong")),
+                        .child(Self::nitro_text(
+                            dc_intl::tr(group),
+                            20.,
+                            24.,
+                            600.,
+                            "--text-strong",
+                        )),
                 );
             for (index, (name, basic_value, nitro_value)) in items.iter().enumerate() {
+                let shown_name = match *name {
+                    "Longer messages up to 4000 characters" => dc_intl::t("Mb0cJJ"),
+                    other => dc_intl::tr(other),
+                };
                 body = body.child(
                     div()
                         .h(px(69.))
@@ -1767,7 +1839,7 @@ impl Root {
                             this.border_t_1().border_color(color("--border-strong"))
                         })
                         .child(div().flex_1().child(Self::nitro_text(
-                            *name,
+                            shown_name,
                             16.,
                             20.,
                             500.,
@@ -2085,7 +2157,7 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(*label)
+                    .child(dc_intl::tr(label))
                     .when(index == active, |this| {
                         this.child(
                             div()
@@ -2156,9 +2228,21 @@ impl Root {
             .flex_col()
             .items_center()
             .child(self.nitro_hero(cx))
-            .child(self.bento_section("What's New", "nitro-whats-new", &WHATS_NEW, bento_w, cx))
+            .child(self.bento_section(
+                dc_intl::tr("What's New"),
+                "nitro-whats-new",
+                &WHATS_NEW,
+                bento_w,
+                cx,
+            ))
             .child(div().h(px(164.)))
-            .child(self.bento_section("Best of Nitro", "nitro-best-of", &BEST_OF, bento_w, cx))
+            .child(self.bento_section(
+                dc_intl::tr("Best of Nitro"),
+                "nitro-best-of",
+                &BEST_OF,
+                bento_w,
+                cx,
+            ))
             .child(div().h(px(164.)))
             .child(self.nitro_plans(cx))
             .child(div().h(px(164.)))

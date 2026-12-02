@@ -18,7 +18,7 @@ use dc_tokens::emoji_data::{CATEGORIES, EMOJIS};
 use gpui::{
     AnyElement, Bounds, Context, Entity, Focusable, FontWeight, IntoElement, ListAlignment,
     ListOffset, ListState, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window,
-    canvas, deferred, div, fill, img, list, point, prelude::*, px, size, svg,
+    deferred, div, img, list, prelude::*, px, svg,
 };
 use std::collections::HashSet;
 
@@ -62,6 +62,8 @@ pub(crate) enum Target {
     },
     /// Server Profile's trait emoji button, by trait index.
     Trait(u8),
+    /// The emoji button of the "Set your status" modal (`EmojiIntention.STATUS`).
+    StatusEmoji,
     /// "Upload a Sound"'s Related Emoji.
     SoundEmoji,
     /// "Upload a file"'s Related Emoji (stickers).
@@ -181,11 +183,17 @@ enum Row {
 pub(crate) enum Tab {
     Gifs,
     Stickers,
+    MoreStickers,
     #[default]
     Emoji,
+    Files,
 }
 
 pub(crate) struct Picker {
+    // Left-edge drag: pointer origin, starting width and available space at the anchored right edge.
+    resize: Option<(f32, f32, f32)>,
+    pub(super) width: f32,
+    columns: usize,
     pub target: Target,
     pub tab: Tab,
     /// The window position the picker opens from: the composer's emoji button, or the hover bar's react button.
@@ -327,7 +335,12 @@ pub(crate) fn search_unicode(query: &str) -> Vec<u16> {
     ranked.into_iter().map(|(_, index)| index).collect()
 }
 
-fn rows_of(sections: &[Section], collapsed: &HashSet<String>, headings: bool) -> Vec<Row> {
+fn rows_of(
+    sections: &[Section],
+    collapsed: &HashSet<String>,
+    headings: bool,
+    columns: usize,
+) -> Vec<Row> {
     let mut rows = Vec::new();
     for (section, entry) in sections.iter().enumerate() {
         if headings {
@@ -336,11 +349,11 @@ fn rows_of(sections: &[Section], collapsed: &HashSet<String>, headings: bool) ->
         if collapsed.contains(&entry.key) {
             continue;
         }
-        let count = entry.items.len().div_ceil(COLUMNS);
+        let count = entry.items.len().div_ceil(columns);
         for chunk in 0..count {
             rows.push(Row::Cells {
                 section,
-                start: chunk * COLUMNS,
+                start: chunk * columns,
                 last: chunk + 1 == count,
             });
         }
@@ -452,6 +465,40 @@ impl Root {
         self.emoji_favorites = Some(list);
     }
 
+    /// Reorders two favorite emojis when DragFavoriteEmotes drops `from_key` onto `to_key`.
+    pub(super) fn reorder_favorite_emoji(
+        &mut self,
+        from_key: &str,
+        to_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.emoji_favorites.is_none() && !self.frecency_arrived() {
+            return;
+        }
+        let current: Vec<String> = self
+            .favorite_emoji_keys()
+            .into_iter()
+            .filter(|known| self.emoji_lookup(known).is_some())
+            .collect();
+        let Some(reordered) =
+            super::plugin_hooks::drag_favorite_emotes::apply_reorder(current, from_key, to_key)
+        else {
+            return;
+        };
+        if !crate::storage::settings_writes_blocked() {
+            let patch = dc_proto::frecency::favorite_emojis_patch(&reordered);
+            let _ = self.requests.send(Request::Rest {
+                key: None,
+                method: reqwest::Method::PATCH,
+                route: "/users/@me/settings-proto/2".to_owned(),
+                body: Some(serde_json::json!({"settings": patch})),
+            });
+        }
+        self.emoji_favorites = Some(reordered);
+        self.refresh_open_picker(cx);
+        cx.notify();
+    }
+
     fn emoji_lookup(&self, key: &str) -> Option<Item> {
         if let Ok(id) = key.parse::<u64>() {
             if let Some(emoji) = self
@@ -539,8 +586,10 @@ impl Root {
     }
 
     fn picker_sections_for(&self, target: Target, query: &str) -> Vec<Section> {
-        let packs_enabled =
-            nitro_packs::experiment_enabled(self) && nitro_packs::intention_allows_packs(target);
+        let declutter_emoji = super::plugin_hooks::declutter::hides_unavailable_emoji_picker();
+        let packs_enabled = nitro_packs::experiment_enabled(self)
+            && nitro_packs::intention_allows_packs(target)
+            && (!declutter_emoji || self.stores.account.premium_type.is_some_and(|p| p > 0));
         let pack_store = packs_enabled.then(|| self.resolved_emoji_packs());
         if !query.trim().is_empty() {
             let lowered = query.trim().to_lowercase();
@@ -550,7 +599,14 @@ impl Root {
                 .guilds
                 .iter()
                 .flat_map(|guild| &guild.emojis)
-                .filter(|emoji| emoji.available && emoji.name.to_lowercase().contains(&lowered))
+                .filter(|emoji| {
+                    emoji.available
+                        && emoji.name.to_lowercase().contains(&lowered)
+                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(emoji.id)
+                })
+                .filter(|emoji| {
+                    !declutter_emoji || !self.picker_item_locked(emoji.id, emoji.animated)
+                })
                 .filter(|emoji| seen_custom.insert(emoji.id))
                 .map(|emoji| Item::Custom {
                     id: emoji.id,
@@ -563,13 +619,25 @@ impl Root {
                     if emoji.name.to_lowercase().contains(&lowered)
                         && let Some(Item::Custom { id, name, animated }) =
                             nitro_packs::pack_item(emoji)
+                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(id)
                         && seen_custom.insert(id)
                     {
                         items.push(Item::Custom { id, name, animated });
                     }
                 }
             }
-            items.extend(search_unicode(query.trim()).into_iter().map(Item::Unicode));
+            items.extend(
+                search_unicode(query.trim())
+                    .into_iter()
+                    .filter(|index| {
+                        let e = &EMOJIS[usize::from(*index)];
+                        super::plugin_hooks::whitelisted_emojis::allows_unicode_emoji(
+                            e.surrogates,
+                            e.names[0],
+                        )
+                    })
+                    .map(Item::Unicode),
+            );
             return vec![Section {
                 key: "search".to_owned(),
                 label: String::new(),
@@ -577,6 +645,20 @@ impl Root {
                 items,
             }];
         }
+        let item_allowed = |item: &Item| -> bool {
+            match item {
+                Item::Custom { id, .. } => {
+                    super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(*id)
+                }
+                Item::Unicode(index) => {
+                    let e = &EMOJIS[usize::from(*index)];
+                    super::plugin_hooks::whitelisted_emojis::allows_unicode_emoji(
+                        e.surrogates,
+                        e.names[0],
+                    )
+                }
+            }
+        };
         // `EmojiStore.categories`: Favorites (when there are any), then Frequently Used, the servers, the unicode
         // categories.
         let mut sections = Vec::new();
@@ -585,7 +667,11 @@ impl Root {
         if !matches!(target, Target::Reaction { .. })
             && let Some(guild) = self.guild
         {
-            let items = self.top_guild_emoji(guild);
+            let items: Vec<Item> = self
+                .top_guild_emoji(guild)
+                .into_iter()
+                .filter(|item| item_allowed(item))
+                .collect();
             if !items.is_empty() {
                 let name = self
                     .stores
@@ -602,7 +688,11 @@ impl Root {
                 });
             }
         }
-        let favorites = self.favorite_emoji_items();
+        let favorites: Vec<Item> = self
+            .favorite_emoji_items()
+            .into_iter()
+            .filter(|item| item_allowed(item))
+            .collect();
         if !favorites.is_empty() {
             sections.push(Section {
                 key: "favorites".to_owned(),
@@ -611,12 +701,19 @@ impl Root {
                 items: favorites,
             });
         }
-        sections.push(Section {
-            key: "recent".to_owned(),
-            label: "Frequently Used".to_owned(),
-            icon: SectionIcon::Category("recent"),
-            items: self.frequent_emoji(),
-        });
+        let frequent: Vec<Item> = self
+            .frequent_emoji()
+            .into_iter()
+            .filter(|item| item_allowed(item))
+            .collect();
+        if !frequent.is_empty() {
+            sections.push(Section {
+                key: "recent".to_owned(),
+                label: "Frequently Used".to_owned(),
+                icon: SectionIcon::Category("recent"),
+                items: frequent,
+            });
+        }
         if let Some(store) = pack_store.as_ref() {
             sections.extend(nitro_packs::pinned_pack_sections(store));
         }
@@ -624,7 +721,13 @@ impl Root {
             let items: Vec<Item> = guild
                 .emojis
                 .iter()
-                .filter(|emoji| emoji.available)
+                .filter(|emoji| {
+                    emoji.available
+                        && super::plugin_hooks::whitelisted_emojis::allows_custom_emoji(emoji.id)
+                })
+                .filter(|emoji| {
+                    !declutter_emoji || !self.picker_item_locked(emoji.id, emoji.animated)
+                })
                 .map(|emoji| Item::Custom {
                     id: emoji.id,
                     name: emoji.name.clone(),
@@ -641,12 +744,18 @@ impl Root {
             }
         }
         for (category, start, end) in CATEGORIES {
-            sections.push(Section {
-                key: (*category).to_owned(),
-                label: category_label(category).to_owned(),
-                icon: SectionIcon::Category(category),
-                items: (*start..*end).map(Item::Unicode).collect(),
-            });
+            let items: Vec<Item> = (*start..*end)
+                .map(Item::Unicode)
+                .filter(|item| item_allowed(item))
+                .collect();
+            if !items.is_empty() {
+                sections.push(Section {
+                    key: (*category).to_owned(),
+                    label: category_label(category).to_owned(),
+                    icon: SectionIcon::Category(category),
+                    items,
+                });
+            }
         }
         sections
     }
@@ -685,6 +794,7 @@ impl Root {
                     | Target::ForwardNote
                     | Target::Field
                     | Target::Trait(_)
+                    | Target::StatusEmoji
                     | Target::SoundEmoji
                     | Target::StickerEmoji
                     | Target::OnboardingEmoji
@@ -732,7 +842,7 @@ impl Root {
         }
         let sections = self.picker_sections_for(target, "");
         let collapsed = HashSet::new();
-        let rows = rows_of(&sections, &collapsed, true);
+        let rows = rows_of(&sections, &collapsed, true, COLUMNS);
         let list = ListState::new(rows.len(), ListAlignment::Top, px(400.));
         let hovered = sections
             .first()
@@ -742,6 +852,9 @@ impl Root {
         // Not in the pinned client: SuperReactionTweaks' `superReactByDefault` (`plugin_hooks/super_reaction_tweaks.rs`).
         let burst = matches!(target, Target::Reaction { .. }) && self.super_react_by_default();
         self.picker = Some(Picker {
+            resize: None,
+            width: PICKER_WIDTH,
+            columns: COLUMNS,
             target,
             tab: Tab::Emoji,
             anchor,
@@ -793,6 +906,8 @@ impl Root {
         match tab {
             Tab::Gifs => self.ensure_gifs(window, cx),
             Tab::Stickers => self.ensure_stickers(window, cx),
+            Tab::MoreStickers => self.more_stickers_ensure_images(),
+            Tab::Files => self.favorite_anything_ensure_images(),
             Tab::Emoji => {
                 if let Some(picker) = self.picker.as_ref() {
                     window.focus(&picker.search.read(cx).focus_handle(cx), cx);
@@ -857,7 +972,7 @@ impl Root {
             return;
         };
         let headings = query.trim().is_empty();
-        picker.rows = rows_of(&sections, &picker.collapsed, headings);
+        picker.rows = rows_of(&sections, &picker.collapsed, headings, picker.columns);
         picker.hovered = sections
             .first()
             .and_then(|section| section.items.first())
@@ -873,7 +988,7 @@ impl Root {
         if !picker.collapsed.remove(key) {
             picker.collapsed.insert(key.to_owned());
         }
-        picker.rows = rows_of(&picker.sections, &picker.collapsed, true);
+        picker.rows = rows_of(&picker.sections, &picker.collapsed, true, picker.columns);
         picker.list.reset(picker.rows.len());
     }
 
@@ -972,6 +1087,22 @@ impl Root {
                         self.set_sound_emoji(Some(id.to_string()), name.clone(), cx)
                     }
                 }
+            }
+            Target::StatusEmoji => {
+                self.emoji_used.push((usage_key, now_ms()));
+                let emoji = match &item {
+                    Item::Unicode(_) => super::status_menu::StatusEmoji {
+                        id: 0,
+                        name: reaction.clone(),
+                        animated: false,
+                    },
+                    Item::Custom { id, name, animated } => super::status_menu::StatusEmoji {
+                        id: *id,
+                        name: name.clone(),
+                        animated: *animated,
+                    },
+                };
+                self.set_status_emoji(emoji, cx);
             }
             Target::OnboardingEmoji => {
                 self.emoji_used.push((usage_key, now_ms()));
@@ -1183,8 +1314,14 @@ impl Root {
                 start,
                 last,
             }) => {
+                let is_favorites = picker
+                    .sections
+                    .get(section)
+                    .is_some_and(|s| s.key == "favorites");
+                let drag_favorites =
+                    is_favorites && super::plugin_hooks::drag_favorite_emotes::on();
                 let items = &picker.sections[section].items;
-                let end = (start + COLUMNS).min(items.len());
+                let end = (start + picker.columns).min(items.len());
                 div()
                     .h(px(CELL + if last { SECTION_GAP } else { 0. }))
                     .pl(px(8.))
@@ -1196,6 +1333,7 @@ impl Root {
                         let hovered_item = item.clone();
                         let chosen = item.clone();
                         let menu_item = item.clone();
+                        let fav_key = drag_favorites.then(|| item_favorite_key(item));
                         div()
                             .id(SharedString::from(format!("picker-cell-{index}-{offset}")))
                             .size(px(CELL))
@@ -1204,6 +1342,33 @@ impl Root {
                             .cursor_pointer()
                             .when(selected, |this| {
                                 this.bg(color("--interactive-background-selected"))
+                            })
+                            .when_some(fav_key, |this, key| {
+                                use super::plugin_hooks::drag_favorite_emotes::{
+                                    DraggedFavoriteEmote, FavoriteEmoteDragGhost,
+                                };
+                                let drop_key = key.clone();
+                                let drag = DraggedFavoriteEmote {
+                                    key: key.clone(),
+                                    label: key,
+                                };
+                                this.on_drag(drag, |drag, _, _, cx| {
+                                    cx.new(|_| FavoriteEmoteDragGhost {
+                                        label: drag.label.clone(),
+                                    })
+                                })
+                                .drag_over::<DraggedFavoriteEmote>(|style, _, _, _| {
+                                    style.bg(color("--background-mod-strong"))
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, dragged: &DraggedFavoriteEmote, _, cx| {
+                                        this.reorder_favorite_emoji(
+                                            &dragged.key,
+                                            &drop_key,
+                                            cx,
+                                        );
+                                    },
+                                ))
                             })
                             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                                 if *inside && let Some(picker) = this.picker.as_mut() {
@@ -1262,7 +1427,7 @@ impl Root {
                     index,
                     *section,
                     *start,
-                    (picker.sections[*section].items.len() - start).min(COLUMNS),
+                    (picker.sections[*section].items.len() - start).min(picker.columns),
                 )),
                 Row::Heading(_) => None,
             })
@@ -1564,11 +1729,77 @@ impl Root {
             .into_any_element()
     }
 
+    pub(super) fn move_expression_edge(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((start, width, max)) = self.picker.as_ref().and_then(|p| p.resize) else {
+            return false;
+        };
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            return self.release_expression_edge(cx);
+        }
+        let next = (width + start - f32::from(event.position.x)).clamp(320_f32.min(max), max);
+        if self.expression_width != next {
+            self.expression_width = next;
+            cx.notify();
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    pub(super) fn release_expression_edge(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.picker.as_mut().and_then(|p| p.resize.take()).is_none() {
+            return false;
+        }
+        if !crate::storage::is_capture_run() {
+            crate::storage::set(
+                "expression-picker-width",
+                serde_json::json!(self.expression_width),
+            );
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
     pub(super) fn picker_layer(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let composer = matches!(self.picker.as_ref()?.target, Target::Composer);
+        let viewport = window.viewport_size();
+        let right = self
+            .tip_anchors
+            .borrow()
+            .get("composer-box")
+            .map_or(f32::from(viewport.width) - 8., |bounds| {
+                f32::from(bounds.right()) + 1.
+            })
+            - 24.;
+        let max_width = (right.min(f32::from(viewport.width) - EDGE) - EDGE).max(1.);
+        let width = if composer {
+            self.expression_width
+                .clamp(320_f32.min(max_width), max_width)
+        } else {
+            PICKER_WIDTH
+        };
+        let picker = self.picker.as_mut()?;
+        picker.width = width;
+        let columns = (((width - 66.) / CELL).floor() as usize).max(1);
+        if picker.columns != columns {
+            picker.columns = columns;
+            picker.rows = rows_of(
+                &picker.sections,
+                &picker.collapsed,
+                picker.search.read(cx).text().trim().is_empty(),
+                columns,
+            );
+            picker.list.reset(picker.rows.len());
+        }
+        self.resize_sticker_columns(width);
         let picker = self.picker.as_ref()?;
         if self.nitro_packs_active() && self.nitro_packs_needs_sync() {
             cx.spawn(async move |this, cx| {
@@ -1590,7 +1821,6 @@ impl Root {
             .detach();
         }
         let viewing_packs = picker.show_emoji_packs && self.nitro_packs_active();
-        let viewport = window.viewport_size();
         let inventory_reply = matches!(picker.target, Target::InventoryReply(_));
         // Composer: the right edge 32px in from the window's, the bottom 8px above the composer.
         // Reactions: beside the hover bar, kept inside the window.
@@ -1598,6 +1828,8 @@ impl Root {
             picker.target,
             Target::Reaction { .. } | Target::InventoryReply(_)
         );
+        // The status emoji's picker opens to the left of its button, top-aligned like a reaction's, without the tabs.
+        let status_target = matches!(picker.target, Target::StatusEmoji);
         let trait_target = matches!(
             picker.target,
             Target::Trait(_)
@@ -1611,7 +1843,7 @@ impl Root {
         // the 48px inspector (design/dom/dm/gift-step2-confetti-picker-darker-cozy.json: 408 to 908, 0 to 557).
         let gift_confetti = matches!(picker.target, Target::GiftConfetti);
         // Neither the reaction picker nor a trait's has the tab bar (`design/dom/popouts/trait-emoji-darker-cozy.json`).
-        let tabless = reaction || trait_target;
+        let tabless = reaction || trait_target || status_target;
         let height = if gift_confetti {
             GIFT_HEIGHT
         } else if tabless {
@@ -1638,29 +1870,15 @@ impl Root {
             let top = (f32::from(picker.anchor.y) - 8. - height)
                 .clamp(0., (f32::from(viewport.height) - height).max(0.));
             (f32::from(picker.anchor.x), top)
-        } else if reaction {
+        } else if reaction || status_target {
             (
                 f32::from(picker.anchor.x) - PICKER_WIDTH - 8.,
                 f32::from(picker.anchor.y).min(f32::from(viewport.height) - EDGE - height),
             )
         } else {
-            // 24px in from the composer's right edge, which a docked member list pulls in from the window's.
-            let right = self
-                .tip_anchors
-                .borrow()
-                .get("composer-box")
-                .map_or(f32::from(viewport.width) - 8., |bounds| {
-                    f32::from(bounds.right()) + 1.
-                });
-            (
-                right - 24. - PICKER_WIDTH,
-                f32::from(picker.anchor.y) - height,
-            )
+            (right - width, f32::from(picker.anchor.y) - height)
         };
-        let left = left.clamp(
-            EDGE,
-            (f32::from(viewport.width) - PICKER_WIDTH - EDGE).max(EDGE),
-        );
+        let left = left.clamp(EDGE, (f32::from(viewport.width) - width - EDGE).max(EDGE));
         // The gift picker's box (border included) starts one pixel above the window in the capture: its content
         // is at 0 and the clamp is on the content.
         let top = if gift_confetti {
@@ -1703,11 +1921,21 @@ impl Root {
                 })
                 .child(label)
         };
-        let tabs = [
+        let mut tabs = vec![
             tab("picker-tab-gifs", "GIFs", Tab::Gifs),
             tab("picker-tab-stickers", "Stickers", Tab::Stickers),
-            tab("picker-tab-emoji", "Emoji", Tab::Emoji),
         ];
+        if super::plugin_hooks::more_stickers::on() {
+            tabs.push(tab(
+                "picker-tab-more-stickers",
+                "Stickers+",
+                Tab::MoreStickers,
+            ));
+        }
+        tabs.push(tab("picker-tab-emoji", "Emoji", Tab::Emoji));
+        if super::plugin_hooks::favorite_anything::on() {
+            tabs.push(tab("picker-tab-files", "Files", Tab::Files));
+        }
         let search = picker.search.clone();
         let focused = search.read(cx).focus_handle(cx).is_focused(window);
         let header = div()
@@ -1729,7 +1957,7 @@ impl Root {
                     } else if reaction {
                         260.
                     } else {
-                        300.
+                        (width - 198.).max(60.)
                     }))
                     .h(px(40.))
                     .rounded(px(8.))
@@ -2029,7 +2257,7 @@ impl Root {
                     .absolute()
                     .top_0()
                     .left_0()
-                    .w(px(440.))
+                    .right(px(8.))
                     .child(self.picker_heading(section, true, cx))
             }));
         let panel = if viewing_packs {
@@ -2049,7 +2277,8 @@ impl Root {
                         .child(self.picker_rail(cx))
                         .child(
                             div()
-                                .w(px(if inventory_reply { 450. } else { 448. }))
+                                .flex_1()
+                                .min_w(px(0.))
                                 .flex()
                                 .flex_col()
                                 .child(body)
@@ -2073,7 +2302,7 @@ impl Root {
                     .absolute()
                     .left(px(left))
                     .top(px(top))
-                    .w(px(PICKER_WIDTH))
+                    .w(px(width))
                     .h(px(height))
                     .pt(px(16.))
                     .rounded(px(8.))
@@ -2118,7 +2347,35 @@ impl Root {
                     .child(match current {
                         Tab::Gifs => self.gif_panel(window, cx),
                         Tab::Stickers => self.sticker_panel(window, cx),
+                        Tab::MoreStickers => self.more_stickers_panel(window, cx),
                         Tab::Emoji => panel,
+                        Tab::Files => self.favorite_anything_files_panel(window, cx),
+                    })
+                    .when(composer, |panel| {
+                        panel.child(
+                            div()
+                                .id("expression-resize-edge")
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(6.))
+                                .block_mouse_except_scroll()
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        if let Some(picker) = &mut this.picker {
+                                            picker.resize = Some((
+                                                f32::from(event.position.x),
+                                                width,
+                                                max_width,
+                                            ));
+                                        }
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
                     })
                     .children(picker.inline_nitro_upsell.map(|_| {
                         // Module 148361 + 335588 + 632150 (`.container_IM8diO`): scrim + bottom-anchored
@@ -2371,54 +2628,55 @@ impl Root {
                             )
                     })),
             )
-            .with_priority(1)
+            // Over the "Set your status" modal (5) and over Shop gift checkout modal (priority 3).
+            .with_priority(
+                if status_target || (self.shop.fiat_checkout.is_some() && gift_confetti) {
+                    5
+                } else {
+                    1
+                },
+            )
             .into_any_element(),
         )
     }
 
     /// The thin scroll bar over the emoji list's right edge (`thin_tqapBM`, as the sticker list draws it): a 4px
-    /// thumb 2px from the edge, at least 36px tall, inset 2px from the top and bottom.
+    /// thumb 2px from the edge, at least 36px painted, draggable and track-clickable.
     fn picker_scrollbar(&self) -> impl IntoElement {
-        // The list measures only the rows it has drawn, so the whole height comes from the rows themselves.
+        let Some(picker) = self.picker.as_ref() else {
+            return div().into_any_element();
+        };
         let row_height = |row: &Row| match row {
             Row::Heading(_) => HEADING,
             Row::Cells { last, .. } => CELL + if *last { SECTION_GAP } else { 0. },
         };
-        let (total, offset) = self
-            .picker
-            .as_ref()
-            .map(|picker| {
-                let top = picker.list.logical_scroll_top();
-                let before: f32 = picker.rows[..top.item_ix.min(picker.rows.len())]
-                    .iter()
-                    .map(row_height)
-                    .sum();
-                let total: f32 = picker.rows.iter().map(row_height).sum();
-                (total, before + f32::from(top.offset_in_item))
-            })
-            .unwrap_or_default();
-        canvas(
-            |_, _, _| {},
-            move |bounds: Bounds<Pixels>, _, window, _| {
-                let view = f32::from(bounds.size.height);
-                let max = total - view;
-                if max <= 1. {
+        let heights: Vec<f32> = picker.rows.iter().map(row_height).collect();
+        let top = picker.list.logical_scroll_top();
+        let before: f32 = heights[..top.item_ix.min(heights.len())].iter().sum();
+        let total: f32 = heights.iter().sum();
+        let offset = before + f32::from(top.offset_in_item);
+        let list_for_jump = picker.list.clone();
+        let scroll_to_px: std::rc::Rc<dyn Fn(f32)> = std::rc::Rc::new(move |target: f32| {
+            let mut acc = 0.0f32;
+            for (ix, &h) in heights.iter().enumerate() {
+                if acc + h > target || ix + 1 == heights.len() {
+                    list_for_jump.scroll_to(ListOffset {
+                        item_ix: ix,
+                        offset_in_item: px((target - acc).max(0.)),
+                    });
                     return;
                 }
-                let track = view - 4.;
-                let thumb = (track * view / total).max(36.);
-                let top = 2. + (offset / max).clamp(0., 1.) * (track - thumb);
-                let area = Bounds::new(
-                    point(bounds.right() - px(6.), bounds.top() + px(top)),
-                    size(px(4.), px(thumb)),
-                );
-                window.paint_quad(fill(area, color("--scrollbar-thin-thumb")).corner_radii(px(2.)));
-            },
+                acc += h;
+            }
+        });
+        super::scrollbar::list_vertical(
+            picker.list.clone(),
+            super::scrollbar::PICKER_THIN,
+            false,
+            Some((total, offset)),
+            Some(scroll_to_px),
         )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
+        .into_any_element()
     }
 
     fn picker_rows(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -13,7 +13,7 @@ use dc_state::{Attachment, Message};
 use dc_voice::voice_player::{self, Clip};
 use dc_voice::voice_wave::{self, Segment};
 use gpui::{
-    AnyElement, Bounds, DispatchPhase, FontFeatures, FontWeight, IntoElement, MouseButton,
+    AnyElement, Bounds, Context, DispatchPhase, FontFeatures, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, canvas, div, fill, point,
     prelude::*, px, size,
 };
@@ -47,8 +47,10 @@ pub(super) struct Pill {
     pub(super) track: Bounds<Pixels>,
     /// The playback reached its end at this motion time; the pill resets 500 ms later.
     pub(super) ended_at: Option<f64>,
-    pub(super) over: u8,
-    pub(super) hide_at: Option<f64>,
+    pub(super) over_btn: bool,
+    pub(super) over_pop: bool,
+    pub(super) volume_open: bool,
+    pub(super) hide_gen: u64,
     /// An audio attachment card: the pointer is over it (the metadata loads the first time), over its seek bar, and
     /// the share of the bar the pointer was last at (the preview segment keeps its width when the pointer leaves).
     pub(super) bar_over: bool,
@@ -56,6 +58,52 @@ pub(super) struct Pill {
     pub(super) bar: Bounds<Pixels>,
     /// An audio attachment card: the motion time the length became known (the buffered part of the rail follows).
     pub(super) ready_at: Option<f64>,
+}
+
+impl Pill {
+    pub(super) fn over(&self) -> bool {
+        self.over_btn || self.over_pop
+    }
+
+    pub(super) fn set_btn_hover(&mut self, inside: bool) -> Option<u64> {
+        self.over_btn = inside;
+        self.update_volume_hover()
+    }
+
+    pub(super) fn set_pop_hover(&mut self, inside: bool) -> Option<u64> {
+        self.over_pop = inside;
+        self.update_volume_hover()
+    }
+
+    fn update_volume_hover(&mut self) -> Option<u64> {
+        self.hide_gen = self.hide_gen.wrapping_add(1);
+        if self.over() {
+            self.volume_open = true;
+            None
+        } else if self.volume_open {
+            Some(self.hide_gen)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_hide_after_drag(&mut self) -> Option<u64> {
+        if self.over() {
+            None
+        } else {
+            self.hide_gen = self.hide_gen.wrapping_add(1);
+            Some(self.hide_gen)
+        }
+    }
+
+    pub(super) fn finish_hide_if_idle(&mut self, epoch: u64, dragging: bool) -> bool {
+        if self.hide_gen == epoch && !self.over() && !dragging && self.volume_open {
+            self.volume_open = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// `MediaPlayerVolume` (module 587481): `{volume, muted}` in the client storage; a number is clamped to 0..1 and
@@ -208,6 +256,20 @@ impl Hub {
         match self.load(key) {
             Some(Load::Ready(clip)) => {
                 self.apply_output();
+                let effective_speed =
+                    if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
+                        let default_rate = if key.starts_with(super::audio_attachment::KEY) {
+                            cfg.audio
+                        } else {
+                            cfg.voice
+                        };
+                        super::plugin_hooks::media_playback_speed::speed_for(key, default_rate)
+                    } else if key.starts_with(super::audio_attachment::KEY) {
+                        1.0
+                    } else {
+                        self.speed
+                    };
+                voice_player::engine().set_speed(effective_speed);
                 let pill = self.pill(key);
                 pill.want_play = false;
                 pill.ended_at = None;
@@ -345,7 +407,7 @@ impl Hub {
             playing,
             played: pill.played,
             current: pill.cached,
-            slider_open: slider_drag || pill.over > 0 || pill.hide_at.is_some_and(|at| now < at),
+            slider_open: slider_drag || pill.volume_open || pill.over(),
         }
     }
 }
@@ -509,7 +571,12 @@ fn ripple(playing: bool, key: &str) -> AnyElement {
 
 impl Root {
     /// The pill of one voice message attachment.
-    pub(super) fn voice_pill(&self, message: &Message, attachment: &Attachment) -> AnyElement {
+    pub(super) fn voice_pill(
+        &self,
+        message: &Message,
+        attachment: &Attachment,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let hub = self.voice_hub.clone();
         let key = format!("{}:{}", message.id, attachment.id);
         let url = attachment.url.clone();
@@ -521,9 +588,14 @@ impl Root {
             .as_deref()
             .and_then(voice_wave::decode_waveform);
         let wave_width = voice_wave::pill_wave_width(span);
-        let (speed, volume, muted) = {
+        let (hub_speed, volume, muted) = {
             let hub = hub.borrow();
             (hub.speed, hub.volume, hub.muted)
+        };
+        let speed_cfg = super::plugin_hooks::media_playback_speed::settings();
+        let speed = match speed_cfg {
+            Some(cfg) => super::plugin_hooks::media_playback_speed::speed_for(&key, cfg.voice),
+            None => hub_speed,
         };
         let playing = view.playing;
         let time = voice_wave::pill_time(duration, view.played, view.current);
@@ -531,6 +603,10 @@ impl Root {
 
         let play_button = {
             let (hub, key, url) = (hub.clone(), key.clone(), url.clone());
+            let bg_channel = message.channel_id;
+            let bg_guild = self.guild;
+            let bg_msg = message.id;
+            let bg_author = message.author.display_name().to_owned();
             let base = div()
                 .id(("voice-play", salt))
                 .parity("voice-play")
@@ -544,6 +620,15 @@ impl Root {
                 .rounded_full()
                 .cursor_pointer()
                 .on_click(move |_, window, _| {
+                    super::plugin_hooks::voice_messages_in_background::record_started(
+                        &key,
+                        bg_channel,
+                        bg_guild,
+                        bg_msg,
+                        bg_author.clone(),
+                        url.clone(),
+                        span,
+                    );
                     hub.borrow_mut().toggle(&key, &url, span);
                     window.refresh();
                 });
@@ -631,18 +716,35 @@ impl Root {
 
         let speed_button = {
             let hub = hub.clone();
-            let label = voice_wave::speed_label(speed);
+            let speed_key = key.clone();
+            let label = if speed_cfg.is_some() {
+                super::plugin_hooks::media_playback_speed::format_rate(speed)
+            } else {
+                voice_wave::speed_label(speed)
+            };
             div()
                 .id(("voice-speed", salt))
                 .parity("voice-speed")
                 .py(px(4.))
                 .cursor_pointer()
                 .on_click(move |_, window, _| {
-                    hub.borrow_mut().cycle_speed();
+                    if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
+                        let next = super::plugin_hooks::media_playback_speed::cycle_for(
+                            &speed_key, cfg.voice,
+                        );
+                        if voice_player::engine().status().key.as_deref()
+                            == Some(speed_key.as_str())
+                        {
+                            voice_player::engine().set_speed(next);
+                        }
+                    } else {
+                        hub.borrow_mut().cycle_speed();
+                    }
                     window.refresh();
                 })
                 .child(
                     div()
+                        .id(("voice-speed-label", salt))
                         .w(px(32.))
                         .rounded(px(4.))
                         .text_center()
@@ -673,9 +775,9 @@ impl Root {
         };
 
         let volume_control =
-            self.voice_volume(&key, salt, volume, muted, playing, view.slider_open);
+            self.voice_volume(&key, salt, volume, muted, playing, view.slider_open, cx);
 
-        div()
+        let pill = div()
             .id(("voice-pill", salt))
             .parity("voice-pill")
             .relative()
@@ -699,7 +801,18 @@ impl Root {
                 &attachment.url,
                 salt,
             ))
-            .into_any_element()
+            // Not in the pinned client: VoiceMessageTranscriber's button and box
+            // (`plugin_hooks/voice_message_transcriber.rs`).
+            .children(super::plugin_hooks::transcriber_button(&key, &url, salt));
+        match super::plugin_hooks::transcriber_embed(&key, salt) {
+            Some(embed) => div()
+                .flex()
+                .flex_col()
+                .child(pill)
+                .child(embed)
+                .into_any_element(),
+            None => pill.into_any_element(),
+        }
     }
 
     fn voice_wave(&self, spec: WaveSpec<'_>) -> AnyElement {
@@ -735,7 +848,12 @@ impl Root {
             .h(px(24.))
             .cursor_pointer()
             .when(fluid, |this| this.flex_1().min_w(px(0.)).ml(px(4.)))
-            .when(!fluid, |this| this.flex_none().w(px(fixed_width)));
+            // `.canvas_CNmkpo{flex:1;min-width:0}` with `style={{width}}` (module 408822): the pill's natural width
+            // takes the length's width, and in a column narrower than that only the waveform gives way, so the time,
+            // the rate pill and the volume button stay inside the pill.
+            .when(!fluid, |this| {
+                this.w(px(fixed_width)).flex_shrink(1.).min_w(px(0.))
+            });
         container
             .on_mouse_down(
                 MouseButton::Left,
@@ -752,12 +870,8 @@ impl Root {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let width = if fluid {
-                            f32::from(bounds.size.width)
-                        } else {
-                            fixed_width
-                        };
-                        let bars = voice_wave::bar_count(width);
+                        // 408822 counts the bars from the canvas's measured width (`P`), fluid or not.
+                        let bars = voice_wave::bar_count(f32::from(bounds.size.width));
                         let values =
                             voice_wave::bars(waveform.as_deref().or(Some(&[0.; 5])), bars, fluid);
                         let lit = voice_wave::lit_bars(played, current, duration, bars);
@@ -853,6 +967,30 @@ impl Root {
             .into_any_element()
     }
 
+    /// Schedules hiding the volume slider 150 ms after the pointer leaves both the button and popout.
+    pub(super) fn schedule_voice_volume_hide(
+        &self,
+        key: String,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let hub = self.voice_hub.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                let mut hub = hub.borrow_mut();
+                let dragging = hub.volume_drag.as_deref() == Some(key.as_str());
+                if hub.pill(&key).finish_hide_if_idle(epoch, dragging) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn voice_volume(
         &self,
         key: &str,
@@ -861,6 +999,7 @@ impl Root {
         muted: bool,
         playing: bool,
         open: bool,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let hub = self.voice_hub.clone();
         let position = volume_to_slider(volume * 100.) / 100.;
@@ -882,7 +1021,7 @@ impl Root {
             .borrow()
             .pills
             .get(key)
-            .is_some_and(|pill| pill.over > 0);
+            .is_some_and(Pill::over);
         let hover_tone = if playing {
             "--white"
         } else {
@@ -895,27 +1034,24 @@ impl Root {
             .parity("voice-volume")
             .flex_none()
             .cursor_pointer()
-            .on_click(move |_, window, _| {
+            .on_click(cx.listener(move |_, _, _, cx| {
                 click_hub.borrow_mut().toggle_mute();
-                window.refresh();
-            })
-            .on_hover(move |hovered, window, _| {
-                let mut hub = hover_hub.borrow_mut();
-                let pill = hub.pill(&hover_key);
-                if *hovered {
-                    pill.over = 1;
-                    pill.hide_at = None;
-                } else {
-                    pill.over = 0;
-                    // The slider hides 150 ms after the pointer leaves (`_hoverTimeout`).
-                    pill.hide_at = Some(motion::now() + 150.);
+                cx.notify();
+            }))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let gen_to_hide = hover_hub
+                    .borrow_mut()
+                    .pill(&hover_key)
+                    .set_btn_hover(*hovered);
+                if let Some(epoch) = gen_to_hide {
+                    this.schedule_voice_volume_hide(hover_key.clone(), epoch, cx);
                 }
-                window.refresh();
-            })
+                cx.notify();
+            }))
             .child(icon(glyph, 24., if hovered { hover_tone } else { tone }));
         let mut holder = div().relative().flex().flex_none().child(button);
         if open {
-            holder = holder.child(self.voice_slider(key, salt, position, 28., 4.));
+            holder = holder.child(self.voice_slider(key, salt, position, 28., 24., cx));
         }
         holder.into_any_element()
     }
@@ -926,34 +1062,37 @@ impl Root {
         salt: usize,
         position: f32,
         bottom: f32,
-        left: f32,
+        btn_w: f32,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let hub = self.voice_hub.clone();
+        let bridge_key = key.to_owned();
         let (down_hub, down_key) = (hub.clone(), key.to_owned());
         let (paint_hub, paint_key) = (hub, key.to_owned());
+        let entity = cx.entity().downgrade();
         // `mediaBarInteractionVolume_s1cr3c`: 14 by 88 (8 px padding round a 6 by 72 rail), `rgba(0,0,0,.68)`, radius 8, 4 px
         // above the button; `mediaBarProgress_s1cr3c` is `rgb(88,101,242)` (`--brand-500`), the grabber is 10 px and
-        // only seen while dragging (`transform: scale(0)` otherwise).
-        div()
+        // only seen while dragging (`transform: scale(0)` otherwise). Wrapped in a full-button-width zero-gap bridge.
+        let pill = div()
             .id(("voice-slider", salt))
-            .absolute()
-            .bottom(px(bottom))
-            .left(px(left))
             .w(px(14.))
             .h(px(88.))
             .rounded(px(8.))
             .bg(color("--opacity-black-68"))
+            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                move |event: &MouseDownEvent, window, _| {
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
                     let mut hub = down_hub.borrow_mut();
                     hub.volume_drag = Some(down_key.clone());
                     let track = hub.pill(&down_key).track;
                     let value = position_of(event.position.y, track);
                     hub.set_volume(slider_to_volume(value * 100.) / 100.);
-                    window.refresh();
-                },
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 canvas(
                     |_, _, _| {},
@@ -966,28 +1105,43 @@ impl Root {
                             let mut hub = paint_hub.borrow_mut();
                             hub.pill(&paint_key).track = track;
                             if hub.volume_drag.is_some() {
-                                let (move_hub, move_key) = (paint_hub.clone(), paint_key.clone());
-                                let (up_hub, up_key) = (paint_hub.clone(), paint_key.clone());
+                                let (move_hub, move_key, move_entity) =
+                                    (paint_hub.clone(), paint_key.clone(), entity.clone());
+                                let (up_hub, up_key, up_entity) =
+                                    (paint_hub.clone(), paint_key.clone(), entity.clone());
                                 window.on_mouse_event(
-                                    move |event: &MouseMoveEvent, phase, window, _| {
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
                                         if phase != DispatchPhase::Capture {
                                             return;
                                         }
-                                        let mut hub = move_hub.borrow_mut();
-                                        let track = hub.pill(&move_key).track;
-                                        let value = position_of(event.position.y, track);
-                                        hub.set_volume(slider_to_volume(value * 100.) / 100.);
-                                        window.refresh();
+                                        {
+                                            let mut hub = move_hub.borrow_mut();
+                                            let track = hub.pill(&move_key).track;
+                                            let value = position_of(event.position.y, track);
+                                            hub.set_volume(slider_to_volume(value * 100.) / 100.);
+                                        }
+                                        let _ = move_entity.update(cx, |_, cx| cx.notify());
                                     },
                                 );
-                                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                                     if phase != DispatchPhase::Capture {
                                         return;
                                     }
-                                    let mut hub = up_hub.borrow_mut();
-                                    hub.volume_drag = None;
-                                    hub.pill(&up_key).hide_at = Some(motion::now() + 150.);
-                                    window.refresh();
+                                    let gen_to_hide = {
+                                        let mut hub = up_hub.borrow_mut();
+                                        hub.volume_drag = None;
+                                        hub.pill(&up_key).request_hide_after_drag()
+                                    };
+                                    let _ = up_entity.update(cx, |this, cx| {
+                                        if let Some(epoch) = gen_to_hide {
+                                            this.schedule_voice_volume_hide(
+                                                up_key.clone(),
+                                                epoch,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
                                 });
                             }
                         }
@@ -1013,7 +1167,31 @@ impl Root {
                     },
                 )
                 .size_full(),
-            )
+            );
+        div()
+            .id(("voice-vol-bridge", salt))
+            .absolute()
+            .bottom(px(bottom - 4.))
+            .left(px(0.))
+            .w(px(btn_w))
+            .pb(px(4.))
+            .occlude()
+            .flex()
+            .justify_center()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let gen_to_hide = this
+                    .voice_hub
+                    .borrow_mut()
+                    .pill(&bridge_key)
+                    .set_pop_hover(*hovered);
+                if let Some(epoch) = gen_to_hide {
+                    this.schedule_voice_volume_hide(bridge_key.clone(), epoch, cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(pill)
             .into_any_element()
     }
 }
@@ -2420,5 +2598,36 @@ mod tests {
         rec.phase = RecPhase::Recorded(recording);
         assert!(rec.active_in(42));
         assert!(rec.elapsed_ms() >= 1_400);
+    }
+
+    #[test]
+    fn volume_slider_hover_bridge_keeps_popout_open_across_button_to_slider() {
+        let mut pill = Pill::default();
+        assert!(!pill.volume_open);
+        assert!(!pill.over());
+
+        // Hover speaker button: opens popout without starting hide timer.
+        assert_eq!(pill.set_btn_hover(true), None);
+        assert!(pill.volume_open && pill.over_btn && pill.over());
+
+        // Move across zero-gap bridge onto slider before leaving button: stays open.
+        assert_eq!(pill.set_pop_hover(true), None);
+        assert!(pill.over_btn && pill.over_pop && pill.over());
+        assert_eq!(pill.set_btn_hover(false), None);
+        assert!(!pill.over_btn && pill.over_pop && pill.over());
+
+        // Leave both: starts hide timer with current generation; re-entering cancels it.
+        let epoch1 = pill.set_pop_hover(false).expect("schedules hide");
+        assert!(!pill.finish_hide_if_idle(epoch1 - 1, false));
+        assert!(pill.volume_open);
+        assert_eq!(pill.set_pop_hover(true), None);
+        assert!(!pill.finish_hide_if_idle(epoch1, false));
+        assert!(pill.volume_open);
+
+        // Leave completely and wait for matching generation (not dragging): closes.
+        let epoch2 = pill.set_pop_hover(false).expect("schedules hide");
+        assert!(!pill.finish_hide_if_idle(epoch2, true));
+        assert!(pill.finish_hide_if_idle(epoch2, false));
+        assert!(!pill.volume_open);
     }
 }

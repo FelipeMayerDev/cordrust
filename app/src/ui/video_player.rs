@@ -28,10 +28,9 @@ const MIN_ATT_HEIGHT: f32 = 110.0;
 const CLOCK_MIN_WIDTH: f32 = 250.0;
 const CONTROL_BAR_HEIGHT: f32 = 32.0;
 /// `mediaBarInteractionVolume_s1cr3c` turned upright: 14 by 88, an 8 px padding round a 6 by 72 rail, 4 px above the
-/// volume button and 8 px in from its left edge (as `voice_slider` of the voice messages and the audio card).
+/// volume button and centered over it inside a full-button-width zero-gap hover bridge.
 const VOLUME_POPOUT_WIDTH: f32 = 14.0;
 const VOLUME_POPOUT_HEIGHT: f32 = 88.0;
-const VOLUME_POPOUT_INSET: f32 = 8.0;
 const VOLUME_HIDE_GRACE_MS: u64 = 150;
 const INLINE_HIDE_SECS: f64 = 3.0;
 const FULLSCREEN_HIDE_SECS: f64 = 1.0;
@@ -106,7 +105,9 @@ struct Entry {
 }
 
 impl Entry {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        engine_key: String,
         key: &str,
         src: &str,
         aspect_size: (u32, u32),
@@ -115,7 +116,12 @@ impl Entry {
         volume: f32,
         muted: bool,
     ) -> Self {
-        let mut player = VodPlayer::new(format!("{KEY_PREFIX}{key}"), src, preloaded);
+        let mut player = VodPlayer::new(engine_key, src, preloaded);
+        if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
+            player.set_playback_rate(super::plugin_hooks::media_playback_speed::speed_for(
+                key, cfg.video,
+            ));
+        }
         if auto_play {
             player.play(volume, muted);
         }
@@ -169,6 +175,7 @@ pub(super) struct VideoHub {
     volume_drag: Option<String>,
     pub(super) fullscreen: Option<FullscreenVideo>,
     epoch: u64,
+    next_instance: u64,
     /// The view being built and its render's frame, and the frame a view last rendered in: `motion`'s, replaced in
     /// tests.
     building_view: fn() -> Option<(gpui::EntityId, u64)>,
@@ -200,6 +207,7 @@ impl VideoHub {
             volume_drag: None,
             fullscreen: None,
             epoch: 0,
+            next_instance: 0,
             building_view: super::motion::building_view,
             view_frame: super::motion::view_frame,
             timer_generation: 0,
@@ -265,7 +273,13 @@ impl VideoHub {
             LoadStatus::Failed(reason) => {
                 let code = if reason.starts_with("decoder") {
                     3
-                } else if reason.starts_with("MP4") || reason.starts_with("timing") {
+                } else if reason.starts_with("unsupported")
+                    || reason.starts_with("container")
+                    || reason.starts_with("MP4")
+                    || reason.starts_with("WebM")
+                    || reason.starts_with("MKV")
+                    || reason.starts_with("timing")
+                {
                     4
                 } else {
                     2
@@ -328,6 +342,11 @@ impl VideoHub {
         }
     }
 
+    fn next_engine_key(&mut self, key: &str) -> String {
+        self.next_instance = self.next_instance.wrapping_add(1);
+        format!("{KEY_PREFIX}{key}#{}", self.next_instance)
+    }
+
     fn ensure_entry(
         &mut self,
         key: &str,
@@ -343,7 +362,9 @@ impl VideoHub {
             if auto_play {
                 self.pause_others(key);
             }
+            let engine_key = self.next_engine_key(key);
             let entry = Entry::new(
+                engine_key,
                 key,
                 src,
                 aspect_size,
@@ -354,24 +375,36 @@ impl VideoHub {
             );
             self.entries.insert(key.to_owned(), entry);
         }
-        let need_swap = self.entries.get(key).is_some_and(|entry| entry.src != src);
+        let canonical_src = super::shop::art_cache::canonical_url(src);
+        let need_swap = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| super::shop::art_cache::canonical_url(&entry.src) != canonical_src);
         if need_swap {
             if auto_play {
                 self.pause_others(key);
             }
+            let engine_key = self.next_engine_key(key);
             let mut old_images = Vec::new();
             if let Some(entry) = self.entries.get_mut(key) {
                 old_images = entry.player.take_all_images();
                 entry.src = src.to_owned();
                 entry.aspect_size = aspect_size;
                 entry.has_clicked_play = auto_play;
-                entry.player = VodPlayer::new(format!("{KEY_PREFIX}{key}"), src, preloaded);
+                entry.player = VodPlayer::new(engine_key, src, preloaded);
+                if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
+                    entry.player.set_playback_rate(
+                        super::plugin_hooks::media_playback_speed::speed_for(key, cfg.video),
+                    );
+                }
                 if auto_play {
                     entry.player.play(volume, muted);
                 }
                 entry.tick = entry.player.tick();
             }
             self.pending_retired.extend(old_images);
+        } else if let Some(entry) = self.entries.get_mut(key) {
+            entry.src = src.to_owned();
         }
         let entry = self
             .entries
@@ -408,6 +441,11 @@ impl VideoHub {
                 entry.player.pause();
                 entry.center_flash = Some(("clips_pause", now));
             } else {
+                if let Some(cfg) = super::plugin_hooks::media_playback_speed::settings() {
+                    entry.player.set_playback_rate(
+                        super::plugin_hooks::media_playback_speed::speed_for(key, cfg.video),
+                    );
+                }
                 entry.player.play(volume, muted);
                 entry.center_flash = Some((if ended { "media_replay" } else { "clips_play" }, now));
             }
@@ -425,6 +463,24 @@ impl VideoHub {
         for entry in self.entries.values_mut() {
             entry.player.set_audio_output(self.volume, self.muted);
         }
+    }
+
+    pub(super) fn entries_pos_and_pause(&mut self, key: &str) -> Option<f64> {
+        let entry = self.entries.get_mut(key)?;
+        let pos = entry.tick.position;
+        if entry.player.playing() {
+            entry.player.pause();
+        }
+        entry.tick = entry.player.tick();
+        Some(pos)
+    }
+
+    pub(super) fn audio_settings(&self) -> (f32, bool) {
+        (self.volume, self.muted)
+    }
+
+    pub(super) fn preloaded_bytes(&self, src: &str) -> Option<Arc<Vec<u8>>> {
+        self.preloaded.get(src).cloned()
     }
 
     fn set_slider_volume(&mut self, slider: f32) {
@@ -553,7 +609,7 @@ impl VideoHub {
         is_fullscreen: bool,
         now: Instant,
     ) -> bool {
-        if !entry.has_clicked_play {
+        if !entry.has_clicked_play || matches!(entry.tick.status, LoadStatus::Failed(_)) {
             return false;
         }
         let volume_open = self.is_volume_open(key, entry, now);
@@ -715,6 +771,16 @@ impl VideoHub {
             .cloned()
             .collect();
         for key in keys {
+            if self
+                .scrub_drag
+                .as_ref()
+                .is_some_and(|drag| drag.key == key)
+            {
+                self.scrub_drag = None;
+            }
+            if self.volume_drag.as_deref() == Some(key.as_str()) {
+                self.volume_drag = None;
+            }
             if let Some(mut entry) = self.entries.remove(&key) {
                 if entry.player.playing() {
                     entry.player.pause();
@@ -806,6 +872,29 @@ fn play_circle_bg(hover: bool) -> gpui::Hsla {
     hsla(0.0, 0.0, 0.0, if hover { 0.8 } else { 0.6 })
 }
 
+/// Concise user-facing subtitle for the video error overlay derived from `LoadStatus::Failed(reason)`.
+fn error_overlay_detail(reason: &str) -> String {
+    if let Some(rest) = reason.strip_prefix("unsupported codec (")
+        && let Some(codec) = rest.split(')').next()
+        && !codec.is_empty()
+    {
+        return format!("Unsupported video codec ({codec}).");
+    }
+    if reason.starts_with("unsupported")
+        || reason.starts_with("container")
+        || reason.starts_with("MP4")
+        || reason.starts_with("WebM")
+        || reason.starts_with("MKV")
+        || reason.starts_with("timing")
+    {
+        "This video format is not supported or the file is corrupt.".to_owned()
+    } else if reason.starts_with("decoder") {
+        "Unable to decode this video stream.".to_owned()
+    } else {
+        "Could not load the video file.".to_owned()
+    }
+}
+
 impl Root {
     pub(super) fn prepare_videos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -870,13 +959,19 @@ impl Root {
         // clip editor's preview is not a message's media and keeps playing.
         let engine = dc_voice::voice_player::engine();
         let lightbox = self.video_hub.borrow().fullscreen_or_lightbox_playing();
-        if !lightbox
-            && !engine
-                .status()
-                .key
+        if !lightbox {
+            let active_key = engine.status().key;
+            if active_key
+                .as_deref()
                 .is_some_and(|key| key.starts_with("clip-editor:"))
-        {
-            engine.pause();
+            {
+            } else if active_key.as_deref().is_some_and(|key| {
+                key.starts_with(crate::video_vod::KEY_PREFIX) && !key.starts_with("video:lb:")
+            }) {
+                engine.stop();
+            } else {
+                engine.pause();
+            }
         }
     }
 
@@ -1022,6 +1117,22 @@ impl Root {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn resume_from_video_pip(
+        &mut self,
+        key: &str,
+        pos: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut hub = self.video_hub.borrow_mut();
+        let (vol, muted) = hub.audio_settings();
+        if let Some(entry) = hub.entries.get_mut(key) {
+            entry.player.seek(pos);
+            entry.player.play(vol, muted);
+            entry.tick = entry.player.tick();
+        }
+        cx.notify();
     }
 
     pub(super) fn attachment_video_player(
@@ -1241,7 +1352,54 @@ impl Root {
             div().size_full().bg(gpui::black()).into_any_element()
         };
 
-        let center_overlay: Option<AnyElement> = if !has_clicked_play {
+        let center_overlay: Option<AnyElement> = if let LoadStatus::Failed(ref reason) = tick_status
+        {
+            // Modeled on Discord's `videoOverlayMessage_hFq1lM` + `endScreenOverlay_hFq1lM` (module 931853):
+            // dimmed scrim with a centered translucent card instead of a stuck 0:00 / -:-- bar.
+            let detail = error_overlay_detail(reason);
+            Some(
+                div()
+                    .parity("video-error-overlay")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x191a1cbf))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(12.0))
+                    .child(
+                        div()
+                            .max_w(px(320.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(color("--opacity-black-72"))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(icon("warning_triangle", 20.0, "--text-feedback-critical"))
+                            .child(
+                                div()
+                                    .text_center()
+                                    .text_size(px(14.0))
+                                    .line_height(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::white())
+                                    .child(dc_intl::tr("Unable to play embedded video.")),
+                            )
+                            .child(
+                                div()
+                                    .text_center()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(color("--text-muted"))
+                                    .child(detail),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if !has_clicked_play {
             let play_hub = hub.clone();
             let play_key = key.clone();
             Some(
@@ -1380,7 +1538,22 @@ impl Root {
                     .into_any_element(),
                 );
             }
-            if items.len() < max_buttons {
+            if let Some(pip_btn) = self.picture_in_picture_button(
+                super::plugin_hooks::picture_in_picture::PipButtonSpec {
+                    id_suffix: format!("att-{}", actions.attachment.id),
+                    video_key: key.clone(),
+                    src: spec.src.clone(),
+                    aspect_size: spec.aspect_size,
+                    mime_type: actions.attachment.content_type.clone(),
+                    icon_size: 20.0,
+                    btn_size: 32.0,
+                    white_tint: false,
+                },
+                cx,
+            ) {
+                items.push(pip_btn);
+            }
+            if items.len() <= max_buttons {
                 let att = actions.attachment.clone();
                 items.push(
                     self.with_tip(
@@ -1738,14 +1911,12 @@ impl Root {
                     .into_any_element()
                 });
 
-                // The volume box is the last control but the full-screen button (32 px).
-                let right_offset = if spec.allow_fullscreen {
+                // The volume box sits 4 px above the control bar inside a full-button-width zero-gap hit bridge.
+                let fs_offset = if spec.allow_fullscreen {
                     CONTROL_BAR_HEIGHT
                 } else {
                     0.0
-                } + CONTROL_BAR_HEIGHT
-                    - VOLUME_POPOUT_INSET
-                    - VOLUME_POPOUT_WIDTH;
+                };
                 let popout: Option<AnyElement> = volume_open.then(|| {
                     let position = if muted || volume <= 0.0 {
                         0.0
@@ -1756,26 +1927,14 @@ impl Root {
                     let (down_hub, down_key) = (hub.clone(), key.clone());
                     let (paint_hub, paint_key) = (hub.clone(), key.clone());
                     let entity = cx.entity().downgrade();
-                    div()
+                    let pill = div()
                         .id(("vp-vol-pop", key_hash))
                         .parity("video-volume-popout")
-                        .absolute()
-                        .bottom(px(CONTROL_BAR_HEIGHT + 4.0))
-                        .right(px(right_offset))
                         .w(px(VOLUME_POPOUT_WIDTH))
                         .h(px(VOLUME_POPOUT_HEIGHT))
                         .rounded(px(8.0))
                         .bg(color("--opacity-black-68"))
                         .cursor_pointer()
-                        .on_hover(cx.listener(move |_, inside: &bool, _, cx| {
-                            let mut hub = pop_hover_hub.borrow_mut();
-                            if let Some(entry) = hub.entries.get_mut(&pop_hover_key) {
-                                entry.volume_hover_pop = *inside;
-                                VideoHub::schedule_volume_hide(entry, Instant::now());
-                                entry.last_interaction = Instant::now();
-                            }
-                            cx.notify();
-                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |_, event: &MouseDownEvent, _, cx| {
@@ -1861,9 +2020,81 @@ impl Root {
                                 },
                             )
                             .size_full(),
-                        )
+                        );
+                    div()
+                        .id(("vp-vol-bridge", key_hash))
+                        .absolute()
+                        .bottom(px(CONTROL_BAR_HEIGHT))
+                        .right(px(fs_offset))
+                        .w(px(CONTROL_BAR_HEIGHT))
+                        .pb(px(4.0))
+                        .occlude()
+                        .flex()
+                        .justify_center()
+                        .on_hover(cx.listener(move |_, inside: &bool, _, cx| {
+                            let mut hub = pop_hover_hub.borrow_mut();
+                            if let Some(entry) = hub.entries.get_mut(&pop_hover_key) {
+                                entry.volume_hover_pop = *inside;
+                                VideoHub::schedule_volume_hide(entry, Instant::now());
+                                entry.last_interaction = Instant::now();
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(pill)
                         .into_any_element()
                 });
+
+                let speed_btn = super::plugin_hooks::media_playback_speed::settings().map(|cfg| {
+                    let rate =
+                        super::plugin_hooks::media_playback_speed::speed_for(&key, cfg.video);
+                    let label = super::plugin_hooks::media_playback_speed::format_rate(rate);
+                    let (spd_hub, spd_key) = (hub.clone(), key.clone());
+                    div()
+                        .id(("vp-speed", key_hash))
+                        .flex_none()
+                        .mr(px(4.0))
+                        .px(px(5.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0xffffff1a))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight(600.))
+                        .text_color(control_tint())
+                        .hover(|s| s.bg(rgba(0xffffff2a)).text_color(gpui::white()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let next = super::plugin_hooks::media_playback_speed::cycle_for(
+                                &spd_key, cfg.video,
+                            );
+                            let mut hub = spd_hub.borrow_mut();
+                            if let Some(entry) = hub.entries.get_mut(&spd_key) {
+                                entry.player.set_playback_rate(next);
+                                entry.last_interaction = Instant::now();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(label)
+                });
+
+                let pip_btn = self.picture_in_picture_button(
+                    super::plugin_hooks::picture_in_picture::PipButtonSpec {
+                        id_suffix: format!("bar-{key_hash}"),
+                        video_key: key.clone(),
+                        src: spec.src.clone(),
+                        aspect_size: spec.aspect_size,
+                        mime_type: spec.actions.as_ref().and_then(|a| a.attachment.content_type.clone()),
+                        icon_size: 18.0,
+                        btn_size: CONTROL_BAR_HEIGHT,
+                        white_tint: true,
+                    },
+                    cx,
+                );
 
                 let bar = div()
                     .id(("vp-bar", key_hash))
@@ -1882,6 +2113,8 @@ impl Root {
                     .child(div().flex_none().mr(px(8.0)).child(play_btn))
                     .children(clock_el)
                     .child(scrubber)
+                    .children(speed_btn)
+                    .children(pip_btn)
                     .child(vol_btn)
                     .children(fs_btn)
                     .into_any_element();
@@ -2096,7 +2329,100 @@ impl Root {
                 cx.notify();
                 format!("video: volume popout opened on {key}")
             }
-            _ => "video: usage `embeds video state | play <k> | play-latest | pause <k> | clock <s> <k> | seek <s> <k> | volume-open <k|off>`".to_owned(),
+            ["demo-file", filename, path] => {
+                drop(hub);
+                let Some(channel) = self.channel else {
+                    return "video: no channel open".to_owned();
+                };
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => Arc::new(bytes),
+                    Err(error) => return format!("video: read failed: {error}"),
+                };
+                let now = chrono::Utc::now();
+                let base = ((now.timestamp_millis() - 1_420_070_400_000) as u64) << 22;
+                let msg_id = (base + 501).to_string();
+                let att_id = (base + 601).to_string();
+                let proxy = format!("https://media.example/{att_id}/{filename}");
+                let ct = if filename.ends_with(".webm") {
+                    "video/webm"
+                } else {
+                    "video/mp4"
+                };
+                self.seed_video_bytes(proxy.clone(), bytes.clone());
+                self.update(
+                    crate::net::Update::Dispatch {
+                        name: "MESSAGE_CREATE".to_owned(),
+                        data: serde_json::json!({
+                            "id": msg_id,
+                            "channel_id": channel.to_string(),
+                            "type": 0,
+                            "flags": 0,
+                            "content": format!("Local clip: {filename}"),
+                            "author": {"id": "900", "username": "ada"},
+                            "timestamp": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+                            "embeds": [],
+                            "attachments": [{
+                                "id": att_id,
+                                "filename": filename,
+                                "size": bytes.len(),
+                                "url": format!("https://cdn.example/{att_id}/{filename}"),
+                                "proxy_url": proxy,
+                                "content_type": ct,
+                                "width": 320,
+                                "height": 180
+                            }],
+                            "mentions": [],
+                            "mention_roles": []
+                        }),
+                    },
+                    cx,
+                );
+                cx.notify();
+                format!("video: dispatched attachment:{att_id}")
+            }
+            ["demo-error", filename] => {
+                drop(hub);
+                let Some(channel) = self.channel else {
+                    return "video: no channel open".to_owned();
+                };
+                let now = chrono::Utc::now();
+                let base = ((now.timestamp_millis() - 1_420_070_400_000) as u64) << 22;
+                let msg_id = (base + 502).to_string();
+                let att_id = (base + 602).to_string();
+                let proxy = format!("https://media.example/{att_id}/{filename}");
+                self.seed_video_bytes(proxy.clone(), Arc::new(b"not a valid video file".to_vec()));
+                self.update(
+                    crate::net::Update::Dispatch {
+                        name: "MESSAGE_CREATE".to_owned(),
+                        data: serde_json::json!({
+                            "id": msg_id,
+                            "channel_id": channel.to_string(),
+                            "type": 0,
+                            "flags": 0,
+                            "content": format!("Undecodable clip: {filename}"),
+                            "author": {"id": "900", "username": "ada"},
+                            "timestamp": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, false),
+                            "embeds": [],
+                            "attachments": [{
+                                "id": att_id,
+                                "filename": filename,
+                                "size": 22,
+                                "url": format!("https://cdn.example/{att_id}/{filename}"),
+                                "proxy_url": proxy,
+                                "content_type": "video/mp4",
+                                "width": 320,
+                                "height": 180
+                            }],
+                            "mentions": [],
+                            "mention_roles": []
+                        }),
+                    },
+                    cx,
+                );
+                cx.notify();
+                format!("video: dispatched attachment:{att_id}")
+            }
+            _ => "video: usage `embeds video state | play <k> | play-latest | pause <k> | clock <s> <k> | seek <s> <k> | volume-open <k|off> | demo-file <name> <path> | demo-error <name>`".to_owned(),
         }
     }
 }
@@ -2190,6 +2516,8 @@ impl DvpControlState {
             current_secs: watch_secs.min(duration_secs),
             max_watched_secs: watch_secs.min(duration_secs),
             duration_secs,
+            playback_rate: super::plugin_hooks::media_playback_speed::settings()
+                .map_or(1.0, |cfg| cfg.video),
             ..Self::default()
         }
     }
@@ -3270,5 +3598,115 @@ mod tests {
             assert!(Theme::Midnight.has(token), "Midnight missing {token}");
             assert!(Theme::Dark.has(token), "Dark missing {token}");
         }
+    }
+
+    #[test]
+    fn failed_video_hides_stuck_controls_and_formats_error_detail() {
+        let mut hub = VideoHub::new();
+        hub.seed_bytes(
+            "https://example.test/broken.mp4",
+            Arc::new(b"not a valid video".to_vec()),
+        );
+        hub.ensure_entry("bad", "https://example.test/broken.mp4", (320, 180), true);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut failed = false;
+        while Instant::now() < deadline {
+            let entry = hub.entries.get_mut("bad").expect("entry");
+            entry.tick = entry.player.tick();
+            if matches!(entry.tick.status, LoadStatus::Failed(_)) {
+                failed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed, "broken video should enter Failed state");
+        let entry = hub.entries.get("bad").expect("entry");
+        assert!(!entry.tick.playing);
+        assert!(
+            !hub.controls_visible("bad", entry, false, Instant::now()),
+            "failed video must not show a stuck control bar"
+        );
+        assert_eq!(
+            error_overlay_detail("unsupported codec (HEVC) in MP4"),
+            "Unsupported video codec (HEVC)."
+        );
+        assert_eq!(
+            error_overlay_detail("container error (x): no moov box"),
+            "This video format is not supported or the file is corrupt."
+        );
+        assert_eq!(
+            error_overlay_detail("decoder error (AV1): no frames"),
+            "Unable to decode this video stream."
+        );
+        assert_eq!(
+            error_overlay_detail("HTTP 404"),
+            "Could not load the video file."
+        );
+    }
+
+    #[test]
+    fn channel_switch_release_inline_clears_drags_and_rotates_engine_key() {
+        let palette = [[230, 30, 30], [30, 220, 30], [30, 80, 235], [235, 200, 30]];
+        let mp4 = Arc::new(crate::video_vod::synthetic_mp4(64, 48, 2, &palette, 2).unwrap());
+        let src = "https://example.invalid/switch.mp4";
+        let key = "attachment:switch-1";
+
+        let mut hub = VideoHub::new();
+        hub.seed_bytes(src, mp4.clone());
+        hub.ensure_entry(key, src, (64, 48), false);
+        let first_engine_key = hub.entries[key].player.engine_key().to_owned();
+
+        let t0 = Instant::now();
+        hub.play_or_toggle(key, t0);
+        assert!(hub.entries[key].has_clicked_play);
+        assert!(hub.entries[key].tick.playing);
+        hub.scrub_drag = Some(ScrubDrag {
+            key: key.to_owned(),
+            fraction: 0.4,
+            resume_after: true,
+        });
+        hub.volume_drag = Some(key.to_owned());
+
+        hub.release_inline();
+        assert!(hub.scrub_drag.is_none());
+        assert!(hub.volume_drag.is_none());
+        assert!(!hub.entries.contains_key(key));
+
+        // Returning to the channel mounts a fresh Entry and player with a new instance key.
+        hub.seed_bytes(src, mp4);
+        hub.ensure_entry(key, src, (64, 48), false);
+        let entry = &hub.entries[key];
+        assert!(!entry.has_clicked_play);
+        assert_eq!(entry.tick.position, 0.0);
+        assert!(!entry.tick.ended);
+        assert!(!entry.tick.playing);
+        assert!(!hub.controls_visible(key, entry, false, Instant::now()));
+        assert_ne!(entry.player.engine_key(), first_engine_key);
+        hub.release_inline();
+    }
+
+    #[test]
+    fn ensure_entry_keeps_player_when_only_signature_query_changes() {
+        let palette = [[230, 30, 30], [30, 220, 30], [30, 80, 235], [235, 200, 30]];
+        let mp4 = Arc::new(crate::video_vod::synthetic_mp4(64, 48, 2, &palette, 2).unwrap());
+        let src_a = "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1111&is=2222&hm=aaaa";
+        let src_b = "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=3333&is=4444&hm=bbbb";
+        let other = "https://cdn.discordapp.com/attachments/1/2/other.mp4?ex=3333&is=4444&hm=bbbb";
+        let key = "attachment:sig-1";
+
+        let mut hub = VideoHub::new();
+        hub.seed_bytes(src_a, mp4.clone());
+        hub.ensure_entry(key, src_a, (64, 48), false);
+        let engine_a = hub.entries[key].player.engine_key().to_owned();
+
+        hub.seed_bytes(src_b, mp4.clone());
+        hub.ensure_entry(key, src_b, (64, 48), false);
+        assert_eq!(hub.entries[key].player.engine_key(), engine_a);
+        assert_eq!(hub.entries[key].src, src_b);
+
+        hub.seed_bytes(other, mp4);
+        hub.ensure_entry(key, other, (64, 48), false);
+        assert_ne!(hub.entries[key].player.engine_key(), engine_a);
+        hub.release_inline();
     }
 }

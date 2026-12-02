@@ -11,7 +11,9 @@
 //! testers cannot read a private one). The setup is downloaded into the app's data folder, checked against the digest
 //! and then against the Ed25519-signed update manifest `cargo xtask package` appends to it (`verify_signed`,
 //! `dc_release`, key in `release_key.rs`), and run silently with the installer's own arguments (`docs/installer.md`).
-//! Settings > Updates shows the state, progress, failures and the channel (`ui/settings/tester.rs`).
+//! Settings > Updates shows the state, progress, failures and the channel (`ui/settings/tester.rs`). While a setup is
+//! staged the hourly check goes on: a version newer than the staged one is downloaded and verified beside it, replaces
+//! it, and the old file is deleted. The staged setup stays installable throughout.
 //!
 //! Safety rules, each with a test: HTTPS only; the setup URL and every redirect stay on the feed's host (a GitHub feed
 //! may also use GitHub's download host); the hash is mandatory; a version that is not newer is ignored (after a
@@ -31,11 +33,12 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// The stable channel's feed for the workspace's repository, as [`Channel::feed`] builds it: `update.json` of the
-/// latest release. `GRAVECORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
+const DEFAULT_REPOSITORY: &str = "https://github.com/FelipeMayerDev/gravecord-fockytv";
+
+/// The stable channel's default GitHub release feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/LoreanXavier/gravecord/releases/latest";
+    "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest";
 /// The renderer checks again every hour (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
@@ -60,9 +63,9 @@ pub fn tester_build() -> bool {
 }
 
 /// The repository whose releases carry the feeds: `GRAVECORD_UPDATE_REPOSITORY` at build time (testers cannot read a
-/// private repository's releases, so a tester build may name a public one), else the workspace's.
+/// private repository's releases, so a tester build may name a public one), else the fork's.
 pub fn repository() -> &'static str {
-    option_env!("GRAVECORD_UPDATE_REPOSITORY").unwrap_or(env!("CARGO_PKG_REPOSITORY"))
+    option_env!("GRAVECORD_UPDATE_REPOSITORY").unwrap_or(DEFAULT_REPOSITORY)
 }
 
 /// Which builds an install follows.
@@ -118,7 +121,8 @@ pub fn set_channel(channel: Channel) {
         *ready = None;
     }
     set_state(State::NotAvailable);
-    request_check();
+    let capture = crate::storage::is_capture_run();
+    CHECK_REQUESTS.request_or_recheck(capture, state().allows_check());
 }
 
 // ---- versions ----
@@ -759,6 +763,14 @@ pub enum State {
     },
 }
 
+impl State {
+    /// Whether a check may start: not while a download runs. A ready update still allows one, which can only replace
+    /// it with something newer.
+    pub fn allows_check(&self) -> bool {
+        !matches!(self, Self::Downloading { .. })
+    }
+}
+
 /// What the Updates settings page shows beyond the title bar's states, which the official client keeps silent about:
 /// a check running, its failure, the download's progress, the last check's time and what the feed offered.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -814,27 +826,53 @@ static SENDER: Mutex<Option<UnboundedSender<Update>>> = Mutex::new(None);
 #[derive(Default)]
 struct CheckRequests {
     busy: AtomicBool,
+    recheck: AtomicBool,
     wake: tokio::sync::Notify,
 }
 
 impl CheckRequests {
     fn begin(&self) -> bool {
-        self.busy
+        let acquired = self
+            .busy
             .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
-            .is_ok()
+            .is_ok();
+        if acquired {
+            self.recheck.store(false, AtomicOrdering::Release);
+        }
+        acquired
     }
 
     fn finish(&self) {
         self.busy.store(false, AtomicOrdering::Release);
     }
 
+    fn take_recheck(&self) -> bool {
+        self.recheck.swap(false, AtomicOrdering::AcqRel)
+    }
+
     fn request(&self, capture: bool, idle: bool) -> bool {
-        // Desktop checkForUpdatesWithUpdater ignores another request while checking/downloading/ready.
+        // Desktop checkForUpdatesWithUpdater ignores another request while checking or downloading; with an update
+        // ready it takes one only with `allowMultipleUpdates`, which a staged update here always has.
         if capture || !idle || !self.begin() {
             return false;
         }
         self.wake.notify_one();
         true
+    }
+
+    /// Like [`Self::request`], but queues one immediate follow-up check if a check is already running (used when the
+    /// channel changes mid-check so the worker does not sleep an hour before checking the new channel).
+    fn request_or_recheck(&self, capture: bool, idle: bool) -> bool {
+        if capture || !idle {
+            return false;
+        }
+        if self.begin() {
+            self.wake.notify_one();
+            true
+        } else {
+            self.recheck.store(true, AtomicOrdering::Release);
+            false
+        }
     }
 }
 
@@ -846,7 +884,7 @@ pub fn request_check() -> bool {
     if capture {
         tracing::info!("update check (capture no-op)");
     }
-    CHECK_REQUESTS.request(capture, matches!(state(), State::NotAvailable))
+    CHECK_REQUESTS.request(capture, state().allows_check())
 }
 
 pub fn state() -> State {
@@ -900,6 +938,13 @@ pub fn attach(sender: UnboundedSender<Update>) {
     if crate::storage::is_capture_run() {
         return;
     }
+    // The releases carry a Windows setup only: elsewhere the app is updated by replacing its archive or package, and
+    // nothing is checked or downloaded.
+    if !cfg!(windows) {
+        let _ = sender;
+        set_status(|status| status.not_installed = true);
+        return;
+    }
     if let Ok(mut slot) = SENDER.lock() {
         *slot = Some(sender);
     }
@@ -925,9 +970,12 @@ pub fn attach(sender: UnboundedSender<Update>) {
                                 .map_or(0, |elapsed| elapsed.as_secs());
                             let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
                             if let Some(error) = &error {
-                                // The official client shows nothing for an update error; the Updates page does.
+                                // The official client shows nothing for an update error; the Updates page does. A
+                                // staged setup stays ready: only a failed download falls back.
                                 tracing::debug!(%error, "update check failed");
-                                set_state(State::NotAvailable);
+                                if matches!(state(), State::Downloading { .. }) {
+                                    set_state(State::NotAvailable);
+                                }
                             }
                             set_status(|status| {
                                 status.checking = false;
@@ -936,6 +984,10 @@ pub fn attach(sender: UnboundedSender<Update>) {
                                 status.progress = None;
                             });
                             CHECK_REQUESTS.finish();
+                            if CHECK_REQUESTS.take_recheck() {
+                                requested = false;
+                                continue;
+                            }
                         }
                         requested = tokio::select! {
                             _ = tokio::time::sleep(CHECK_INTERVAL) => false,
@@ -950,11 +1002,9 @@ pub fn attach(sender: UnboundedSender<Update>) {
     });
 }
 
-/// One check, and the download when something newer is offered.
+/// One check, and the download when something newer is offered. With a setup staged, only a version newer than it is
+/// offered; it replaces the staged one once verified.
 async fn cycle() -> Result<()> {
-    if matches!(state(), State::Ready { .. }) {
-        return Ok(());
-    }
     let exe = std::env::current_exe()?;
     let not_installed = installed_dir(&exe).is_none();
     set_status(|status| status.not_installed = not_installed);
@@ -969,11 +1019,103 @@ async fn cycle() -> Result<()> {
     let client = build_client(&feed, Policy::STRICT)?;
     let current = current_version();
     let channel = channel();
-    let accept = move |offered: &Version| is_offer(&current, offered, channel);
-    let found = check_offer(&client, &feed, Policy::STRICT, &accept).await?;
+    let staged = READY.lock().ok().and_then(|ready| ready.clone());
+    let source = Source {
+        client: &client,
+        feed: &feed,
+        policy: Policy::STRICT,
+        public_key: &crate::release_key::PUBLIC_KEY,
+        dir: &dir,
+    };
+    let found = refresh(
+        &source,
+        &current,
+        channel,
+        staged.as_ref(),
+        &|manifest| {
+            // A staged setup keeps the "ready" state, and with it the button, while its successor downloads.
+            if staged.is_none() {
+                set_state(State::Downloading {
+                    version: manifest.version.to_string(),
+                });
+            }
+        },
+        &|done, total| {
+            // A step per percent is enough for the page; every chunk would wake the window thousands of times.
+            let percent = |bytes: u64| bytes.saturating_mul(100) / total.max(1);
+            let step = status().progress.map(|(before, _)| percent(before));
+            if step != Some(percent(done)) || done == total {
+                set_status(|status| status.progress = Some((done, total)));
+            }
+        },
+    )
+    .await?;
+    let Some(ready) = found else {
+        return Ok(());
+    };
+    if self::channel() != channel {
+        // The channel changed during the download: this setup belongs to the one left.
+        let _ = std::fs::remove_file(&ready.path);
+        return Ok(());
+    }
+    let version = install_staged(&READY, &dir, ready);
+    set_state(State::Ready { version });
+    Ok(())
+}
+
+/// Swaps `ready` into `slot` before sweeping old staged files from `dir`, so `quit_and_install` never reads a
+/// deleted setup path while a replacement is being committed.
+fn install_staged(slot: &Mutex<Option<Ready>>, dir: &Path, ready: Ready) -> String {
+    let keep = ready.path.clone();
+    let version = ready.manifest.version.to_string();
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(ready);
+    }
+    sweep(dir, std::slice::from_ref(&keep));
+    version
+}
+
+/// Where a check looks and where its download goes.
+struct Source<'a> {
+    client: &'a reqwest::Client,
+    feed: &'a Url,
+    policy: Policy,
+    public_key: &'a [u8; 32],
+    dir: &'a Path,
+}
+
+/// What a check accepts: with a setup staged only a version newer than it, otherwise the channel's rule ([`is_offer`]).
+fn offer_rule(
+    current: &Version,
+    channel: Channel,
+    staged: Option<&Version>,
+    offered: &Version,
+) -> bool {
+    match staged {
+        Some(staged) => is_update(staged, offered),
+        None => is_offer(current, offered, channel),
+    }
+}
+
+/// Checks the feed and, for an acceptable version, downloads and verifies it ([`fetch_verified`]). `begin` runs just
+/// before the download. The staged setup is deleted only after its successor is complete and verified; until then
+/// it stays, so a failed or interrupted download never costs the update already waiting. Everything else in the
+/// folder is removed. `None` means nothing newer was offered.
+async fn refresh(
+    source: &Source<'_>,
+    current: &Version,
+    channel: Channel,
+    staged: Option<&Ready>,
+    begin: &dyn Fn(&Manifest),
+    progress: &dyn Fn(u64, u64),
+) -> Result<Option<Ready>> {
+    let staged_version = staged.map(|ready| &ready.manifest.version);
+    let accept = |offered: &Version| offer_rule(current, channel, staged_version, offered);
+    let found = check_offer(source.client, source.feed, source.policy, &accept).await?;
     tracing::debug!(
         channel = channel.key(),
-        current = %current_version(),
+        current = %current,
+        staged = %staged_version.map_or_else(|| "none".to_owned(), ToString::to_string),
         offered = %match &found {
             Check::Available(manifest) => manifest.version.to_string(),
             Check::NoUpdate => "nothing newer".to_owned(),
@@ -987,36 +1129,25 @@ async fn cycle() -> Result<()> {
         }
         found => found,
     };
+    let mut keep: Vec<PathBuf> = staged.map(|ready| ready.path.clone()).into_iter().collect();
     let Check::Available(manifest) = found else {
-        sweep(&dir, &[]);
-        return Ok(());
+        sweep(source.dir, &keep);
+        return Ok(None);
     };
-    let version = manifest.version.to_string();
-    let wanted = dir.join(final_name(&manifest.version));
-    sweep(&dir, &[wanted.clone(), wanted.with_extension("exe.part")]);
-    set_state(State::Downloading {
-        version: version.clone(),
-    });
+    let wanted = source.dir.join(final_name(&manifest.version));
+    keep.extend([wanted.clone(), wanted.with_extension("exe.part")]);
+    sweep(source.dir, &keep);
+    begin(&manifest);
     let path = fetch_verified(
-        &client,
+        source.client,
         &manifest,
-        &dir,
-        &crate::release_key::PUBLIC_KEY,
-        &|done, total| {
-            // A step per percent is enough for the page; every chunk would wake the window thousands of times.
-            let percent = |bytes: u64| bytes.saturating_mul(100) / total.max(1);
-            let step = status().progress.map(|(before, _)| percent(before));
-            if step != Some(percent(done)) || done == total {
-                set_status(|status| status.progress = Some((done, total)));
-            }
-        },
+        source.dir,
+        source.public_key,
+        progress,
     )
     .await?;
-    if let Ok(mut ready) = READY.lock() {
-        *ready = Some(Ready { manifest, path });
-    }
-    set_state(State::Ready { version });
-    Ok(())
+    // Keep the prior staged setup on disk until the caller swaps READY in `install_staged`.
+    Ok(Some(Ready { manifest, path }))
 }
 
 /// [`download`], then [`verify_signed`] against `public_key`: the setup the app may run. The digest came from the same
@@ -1039,13 +1170,15 @@ pub async fn fetch_verified(
 
 /// Checks the update manifest a setup carries after its payload (`dc_release`), written and signed by
 /// `cargo xtask package` with the release key: the Ed25519 signature against `public_key`, then that the manifest
-/// names `version` and the SHA-256 and size of the bytes before it. As P.T.'s updater does, the release itself carries
+/// names `version` and the SHA-256 and size of the bytes before it. An Authenticode signature after the manifest is
+/// left out, and the two header fields it rewrites are read as zeros (`dc_release::authenticode`), so the same
+/// manifest verifies before and after the setup is signed. As P.T.'s updater does, the release itself carries
 /// no file of ours; a release swapped for another build, or one an outsider uploads, fails here.
 pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> Result<()> {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let file = std::fs::read(path).context("could not read the downloaded file")?;
     let (body, manifest, signature) =
-        dc_release::split(&file).context("the setup carries no signed update manifest")?;
+        dc_release::split_signed(&file).context("the setup carries no signed update manifest")?;
     let key = VerifyingKey::from_bytes(public_key).context("the release key is not valid")?;
     key.verify(manifest, &Signature::from_bytes(signature))
         .map_err(|_| {
@@ -1068,7 +1201,7 @@ pub fn verify_signed(path: &Path, version: &Version, public_key: &[u8; 32]) -> R
         bail!("the setup is not the size its signed manifest names");
     }
     let sha256 = decode_hash(package["sha256"].as_str().unwrap_or_default())?;
-    if Sha256::digest(body).as_slice() != sha256 {
+    if dc_release::authenticode::digest(body) != sha256 {
         bail!("the setup does not match its signed manifest");
     }
     Ok(())

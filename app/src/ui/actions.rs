@@ -183,6 +183,11 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         match action {
+            // Not in the pinned client: BypassPinPrompt (Equicord `src/equicordplugins/bypassPinPrompt`) pins and
+            // unpins without the question (`confirmPin`/`confirmUnpin` become `pinMessage`/`unpinMessage`).
+            Action::Pin if crate::plugin_on!("BypassPinPrompt") => {
+                self.run_unconfirmed(Action::Pin, message.id, cx)
+            }
             Action::Pin if message.pinned => self.confirm_unpin = Some(message),
             Action::Pin => self.confirm_pin = Some(message),
             Action::MarkUnread => self.mark_unread(message.channel_id, message.id),
@@ -195,11 +200,13 @@ impl Root {
                 log_effect("Copy", "clipboard text", text.len());
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
-            // Module 826308: the text goes into a Google search in the browser.
+            // Module 826308: the text goes into a Google search in the browser (or ReplaceGoogleSearch target engine).
             Action::SearchGoogle => {
-                let query = dc_http::percent_encode(&self.menu_extra.selection);
-                log_effect("Search with Google", "open browser", query.len());
-                cx.open_url(&format!("https://www.google.com/search?q={query}"));
+                let url = super::plugin_hooks::replace_google_search::direct_search_url(
+                    &self.menu_extra.selection,
+                );
+                log_effect("Search with Google", "open browser", url.len());
+                cx.open_url(&url);
             }
             Action::CopyUrl => {
                 if let Some(url) = self.menu_url() {
@@ -345,9 +352,24 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let decoded = decode.await;
             let _ = this.update(cx, |this, cx| {
+                #[cfg(windows)]
                 let written = decoded
                     .ok_or("the picture could not be decoded")
                     .and_then(|picture| crate::clipboard_image::write(&picture));
+                // Elsewhere gpui's clipboard offers the picture as `image/png`, the type X11 and Wayland programs read.
+                #[cfg(not(windows))]
+                let written = decoded
+                    .ok_or("the picture could not be decoded")
+                    .and_then(|picture| {
+                        crate::clipboard_image::png(&picture).ok_or("PNG encoding failed")
+                    })
+                    .map(|png| {
+                        if !crate::inert::on() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                                &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+                            ));
+                        }
+                    });
                 match written {
                     Ok(()) => this.show_success_toast("Image Copied!".into(), cx),
                     Err(reason) => {

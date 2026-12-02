@@ -114,14 +114,14 @@ impl Drop for Activated {
 impl Encoder {
     /// Opens the first hardware encoder that accepts this configuration. A machine with several (an NVIDIA card next
     /// to an integrated GPU) lists them all, and some refuse a configuration that another takes.
-    pub(super) fn new(config: Config) -> Result<Self> {
+    pub(super) fn new_with_gop(config: Config, gop_override: Option<u32>) -> Result<Self> {
         let _runtime = Runtime::open()?;
         // SAFETY: enumeration only; every returned activation object is owned by the Vec.
         let candidates = unsafe { hardware_encoders()? };
         let mut last = Error::unavailable("no hardware H.264 encoder");
         for (index, activate) in candidates.into_iter().enumerate() {
             let name = unsafe { friendly_name(&activate) };
-            match Self::open(config, activate) {
+            match Self::open(config, activate, gop_override) {
                 Ok(encoder) => {
                     tracing::debug!(
                         index,
@@ -147,7 +147,7 @@ impl Encoder {
         Err(last)
     }
 
-    fn open(config: Config, activate: IMFActivate) -> Result<Self> {
+    fn open(config: Config, activate: IMFActivate, gop_override: Option<u32>) -> Result<Self> {
         let runtime = Runtime::open()?;
         // SAFETY: Media Foundation owns returned COM objects; the activation array is cleared before its CoTaskMem
         // allocation is released.
@@ -195,36 +195,54 @@ impl Encoder {
                 &CODECAPI_AVEncMPVDefaultBPictureCount,
                 &VARIANT::from(0_u32),
             );
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.gop()));
+            let gop = match gop_override {
+                Some(0) => None,
+                Some(frames) => Some(frames.max(1)),
+                None => Some(config.gop()),
+            };
+            if let Some(frames) = gop {
+                let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(frames));
+            }
 
-            let output = video_type(config, MFVideoFormat_H264)?;
-            output
-                .SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)
-                .map_err(|e| unavailable("bitrate", e))?;
-            // Advisory: an encoder that rejects the attribute keeps its own default profile.
-            let _ = output.SetUINT32(
-                &MF_MT_MPEG2_PROFILE,
-                match config.profile {
-                    Profile::Baseline => eAVEncH264VProfile_Base.0 as u32,
-                    Profile::Main => eAVEncH264VProfile_Main.0 as u32,
-                },
-            );
-            transform
-                .SetOutputType(0, &output, 0)
-                .map_err(|e| unavailable("output type", e))?;
+            // An encoder that refuses a type with the colour attributes gets it again without them.
+            let output_type = |colour: bool| -> Result<IMFMediaType> {
+                let output = video_type(config, MFVideoFormat_H264, colour)?;
+                output
+                    .SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)
+                    .map_err(|e| unavailable("bitrate", e))?;
+                // Advisory: an encoder that rejects the attribute keeps its own default profile.
+                let _ = output.SetUINT32(
+                    &MF_MT_MPEG2_PROFILE,
+                    match config.profile {
+                        Profile::Baseline => eAVEncH264VProfile_Base.0 as u32,
+                        Profile::Main => eAVEncH264VProfile_Main.0 as u32,
+                    },
+                );
+                Ok(output)
+            };
+            if transform.SetOutputType(0, &output_type(true)?, 0).is_err() {
+                transform
+                    .SetOutputType(0, &output_type(false)?, 0)
+                    .map_err(|e| unavailable("output type", e))?;
+            }
             let sequence_header = transform
                 .GetOutputCurrentType(0)
                 .ok()
                 .map(|ty| read_sequence_header(&ty))
                 .unwrap_or_default();
 
-            let input = video_type(config, MFVideoFormat_NV12)?;
-            input
-                .SetUINT32(&MF_MT_DEFAULT_STRIDE, config.width)
-                .map_err(|e| unavailable("stride", e))?;
-            transform
-                .SetInputType(0, &input, 0)
-                .map_err(|e| unavailable("input type", e))?;
+            let input_type = |colour: bool| -> Result<IMFMediaType> {
+                let input = video_type(config, MFVideoFormat_NV12, colour)?;
+                input
+                    .SetUINT32(&MF_MT_DEFAULT_STRIDE, config.width)
+                    .map_err(|e| unavailable("stride", e))?;
+                Ok(input)
+            };
+            if transform.SetInputType(0, &input_type(true)?, 0).is_err() {
+                transform
+                    .SetInputType(0, &input_type(false)?, 0)
+                    .map_err(|e| unavailable("input type", e))?;
+            }
 
             let info = transform
                 .GetOutputStreamInfo(0)
@@ -756,7 +774,12 @@ unsafe fn read_sequence_header(media_type: &IMFMediaType) -> Vec<u8> {
     }
 }
 
-unsafe fn video_type(config: Config, subtype: windows::core::GUID) -> Result<IMFMediaType> {
+/// A media type of `subtype` at the configured size and rate; `colour` adds what the pictures' colour is.
+unsafe fn video_type(
+    config: Config,
+    subtype: windows::core::GUID,
+    colour: bool,
+) -> Result<IMFMediaType> {
     // SAFETY: plain attribute setters on a freshly created media type.
     unsafe {
         let media_type = MFCreateMediaType().map_err(|e| unavailable("media type", e))?;
@@ -781,6 +804,23 @@ unsafe fn video_type(config: Config, subtype: windows::core::GUID) -> Result<IMF
         media_type
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| unavailable("interlace", e))?;
+        // What the pictures are (`convert.rs`): BT.601 limited range, BT.709 (sRGB) primaries. An encoder that writes a
+        // VUI colour description takes it from here, so a viewer that reads it converts back with the same matrix.
+        // The transfer is BT.709's: `MFVideoTransFunc_sRGB` came out as the reserved value 0 in the SPS. An encoder that
+        // refuses the type with them is given it without (`open`) and writes no colour, as before.
+        let colours = if colour {
+            &[
+                (&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0),
+                (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+                (&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0),
+                (&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0),
+            ][..]
+        } else {
+            &[]
+        };
+        for (key, value) in colours {
+            let _ = media_type.SetUINT32(*key, *value as u32);
+        }
         Ok(media_type)
     }
 }

@@ -3,8 +3,7 @@
 //!
 //! Adapted from Serein `crates/discord-voice/src/transport.rs` (`run_stream`, `run_inner`), MIT OR Apache-2.0, and
 //! from this crate's `session::run`, whose socket, heartbeat, discovery and DAVE handling it repeats in a smaller
-//! shape (the call loop interleaves audio devices and the mixer too tightly to share one function). Differences from the
-//! official client are in DECISIONS.md.
+//! shape (the call loop interleaves audio devices and the mixer too tightly to share one function).
 use crate::{
     DisconnectReason, clock,
     dave::Dave,
@@ -85,7 +84,7 @@ pub fn ended_locally(reason: &DisconnectReason) -> bool {
 pub enum StreamSource {
     /// A display or window with the picker's settings (`dc_media::screen`).
     Screen(screen::Settings),
-    /// A moving test pattern, for capture-only runs that must not touch the owner's screen.
+    /// A moving test pattern, for capture-only runs that must not touch the real screen.
     Synthetic {
         width: u32,
         height: u32,
@@ -102,6 +101,7 @@ impl StreamSource {
                 framerate: s.fps,
                 width: s.width,
                 height: s.height,
+                resolution: s.max_resolution,
             },
             Self::Synthetic {
                 width,
@@ -113,6 +113,7 @@ impl StreamSource {
                 framerate: fps,
                 width,
                 height,
+                resolution: Some((width, height)),
             },
         }
     }
@@ -132,6 +133,8 @@ pub enum StreamEvent {
     Quality { height: Option<u32>, fps: u32 },
     /// Another participant of the stream connection came or went (viewers of a sent stream).
     Participants { count: usize },
+    /// Other viewers of an externally watched stream changed.
+    Viewers { before: usize, after: usize },
     /// The sender's capture or the connection ended. Always the last event, unless the task was aborted.
     Ended { reason: DisconnectReason },
 }
@@ -287,6 +290,7 @@ impl Capture {
                             user: owner,
                             source: VideoSource::Stream(owner),
                             picture,
+                            colour: dc_media::Colour::default(),
                         });
                     }
                 })));
@@ -301,6 +305,7 @@ impl Capture {
                             user: owner,
                             source: VideoSource::Stream(owner),
                             picture,
+                            colour: dc_media::Colour::default(),
                         });
                     }
                 })));
@@ -336,6 +341,7 @@ impl Capture {
                 user: owner,
                 source: VideoSource::Stream(owner),
                 picture: picture.clone(),
+                colour: dc_media::Colour::default(),
             });
         }
         Some(picture)
@@ -349,6 +355,13 @@ impl Capture {
             #[cfg(feature = "sim")]
             Self::Sim(share) => share.source.finished().then(|| "capture ended".into()),
         }
+    }
+}
+
+fn source_overrides(source: Option<StreamSource>) -> screen::Overrides {
+    match source {
+        Some(StreamSource::Screen(s)) => s.overrides,
+        _ => screen::Overrides::default(),
     }
 }
 
@@ -397,9 +410,19 @@ fn start_capture(
     };
     match source {
         StreamSource::Screen(settings) => {
-            // A mirror's viewers get the share's own rate from the first picture: Discord's start value is a guess its
-            // feedback corrects, and with nobody watching on Discord no feedback ever comes (2 Mb/s for good, 29/11).
-            let start = if mirrored { settings.bitrate } else { stream_start_bitrate(settings.bitrate) };
+            let start = if mirrored {
+                settings.bitrate
+            } else {
+                settings.overrides.start_bitrate.map_or_else(
+                    || stream_start_bitrate(settings.bitrate),
+                    |start| {
+                        start.clamp(
+                            settings.effective_min_bitrate().min(settings.bitrate),
+                            settings.bitrate,
+                        )
+                    },
+                )
+            };
             #[cfg(windows)]
             let worker = screen::Worker::start_at(settings, start, video, sound);
             #[cfg(not(windows))]
@@ -743,8 +766,9 @@ pub(crate) async fn run(
     // The clip buffer's tap while this sender runs; dropping it, on any exit, frees the buffer.
     let mut _clip_guard: Option<dc_clips::TapGuard> = None;
     let mut sender: Option<VideoSender> = None;
-    // The server's keyframe interval (op 4 or 14), applied to the sender when it starts.
-    let mut keyframe_interval = 0u64;
+    let overrides = source_overrides(source);
+    // The server's keyframe interval (op 4 or 14) or plugin override, applied to the sender when it starts.
+    let mut keyframe_interval = overrides.keyframe_interval_ms.unwrap_or(0);
     let mut announced = false;
     let mut awaiting_keyframe = true;
     let mut live_announced = false;
@@ -797,6 +821,11 @@ pub(crate) async fn run(
     let mut decryption_failures = 0u64;
     let mut video_packets_lost = 0u64;
     let mut outbound_loss_rate: Option<f32> = None;
+    let mut loss_tracker = crate::outbound_loss::OutboundLossTracker::default();
+    let mut last_audio_timestamp = 0u32;
+    let mut last_sr_audio_packets = 0u64;
+    let mut last_sr_video_packets = 0u64;
+    let mut next_sr_at = Instant::now() + Duration::from_secs(2);
     let sent_dims = source.map(|s| {
         let l = s.limits();
         (l.width, l.height)
@@ -1074,8 +1103,16 @@ pub(crate) async fn run(
                     // Announce the source once, as soon as both ends are ready for it.
                     if !announced && capture.is_some() && ws.is_some() && transport.is_some() && !discovering && !resuming && let Some(source) = source {
                         let bitrate = source.limits().bitrate;
-                        let start = stream_start_bitrate(bitrate);
-                        let mut video = VideoSender::new(video_ssrc, rtx_ssrc, STREAM_MIN_BITRATE, start, bitrate);
+                        let min_bitrate = overrides
+                            .min_bitrate
+                            .unwrap_or(STREAM_MIN_BITRATE)
+                            .clamp(screen::BITRATE_OVERRIDE_MIN, screen::BITRATE_OVERRIDE_MAX)
+                            .min(bitrate);
+                        let start = overrides.start_bitrate.map_or_else(
+                            || stream_start_bitrate(bitrate),
+                            |s| s.clamp(min_bitrate, bitrate),
+                        );
+                        let mut video = VideoSender::new(video_ssrc, rtx_ssrc, min_bitrate, start, bitrate);
                         video.set_keyframe_interval(keyframe_interval);
                         video.set_screen_share(true);
                         video.set_framerate(source.limits().framerate);
@@ -1102,7 +1139,7 @@ pub(crate) async fn run(
                     }
                     if let Some(capture) = &capture {
                         // Backpressure before the encoder; a picture lost after it restarts the chain.
-                        capture.hold(frames.len() >= HOLD_AT);
+                        capture.hold(!overrides.prevent_frame_drop && frames.len() >= HOLD_AT);
                         if dropped.swap(false, Ordering::AcqRel) {
                             debug!("stream picture queue full; asking for a keyframe");
                             capture.force_keyframe();
@@ -1180,6 +1217,7 @@ pub(crate) async fn run(
                                     outbound_audio_packets += 1;
                                     outbound_audio_bytes += wire.len() as u64;
                                     outbound_audio_frames += 1;
+                                    last_audio_timestamp = audio_timestamp;
                                 }
                             }
                             audio_sequence = audio_sequence.wrapping_add(1);
@@ -1205,6 +1243,58 @@ pub(crate) async fn run(
                             let paused = controls.borrow().paused;
                             preview_at = now + if previewed && !paused { PREVIEW_INTERVAL } else if paused { PREVIEW_PAUSED_INTERVAL } else { PREVIEW_FIRST * 20 };
                         }
+                    }
+                    if enabled && now >= next_sr_at {
+                        next_sr_at = now + Duration::from_secs(2);
+                        if let (Some(crypto), Some(socket)) = (transport.as_mut(), udp.as_ref()) {
+                            let (ntp_sec, ntp_frac) = rtp::ntp_now();
+                            let ntp_mid = rtp::ntp_middle(ntp_sec, ntp_frac);
+                            if outbound_audio_packets > last_sr_audio_packets && ssrc != 0 {
+                                let (header, body) = rtp::sender_report(
+                                    ssrc,
+                                    ntp_sec,
+                                    ntp_frac,
+                                    last_audio_timestamp,
+                                    outbound_audio_packets as u32,
+                                    outbound_audio_bytes as u32,
+                                );
+                                if let Ok(wire) = crypto.seal_rtcp(&header, &body)
+                                    && socket.try_send(&wire).is_ok()
+                                {
+                                    udp_failures.sent_packets += 1;
+                                    udp_failures.sent_bytes += wire.len() as u64;
+                                    loss_tracker.record_sender_report(ssrc, ntp_mid, now);
+                                    last_sr_audio_packets = outbound_audio_packets;
+                                }
+                            }
+                            if announced
+                                && video_ssrc != 0
+                                && let Some(sender) = sender.as_ref()
+                            {
+                                let vs = sender.stats_snapshot();
+                                if vs.packets_sent > last_sr_video_packets {
+                                    let (header, body) = rtp::sender_report(
+                                        video_ssrc,
+                                        ntp_sec,
+                                        ntp_frac,
+                                        vs.last_timestamp,
+                                        vs.packets_sent as u32,
+                                        vs.bytes_sent as u32,
+                                    );
+                                    if let Ok(wire) = crypto.seal_rtcp(&header, &body)
+                                        && socket.try_send(&wire).is_ok()
+                                    {
+                                        udp_failures.sent_packets += 1;
+                                        udp_failures.sent_bytes += wire.len() as u64;
+                                        loss_tracker.record_sender_report(video_ssrc, ntp_mid, now);
+                                        last_sr_video_packets = vs.packets_sent;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(percent) = loss_tracker.poll_emit(now, false) {
+                        outbound_loss_rate = Some(percent);
                     }
                 } else {
                     // Watching: audio flows directly into CallPlayout (or legacy VideoHub fallback if headless).
@@ -1414,6 +1504,24 @@ pub(crate) async fn run(
                     let avail_bitrate = est.as_ref().map_or(0, |e| e.target);
                     let delay_ms = est.as_ref().map_or(0, |e| e.delay_estimate);
                     let (out_w, out_h) = sent_dims.unwrap_or((0, 0));
+                    let audio_packets_lost = if sending && ssrc != 0 {
+                        loss_tracker.packets_lost(ssrc, now)
+                    } else {
+                        0
+                    };
+                    let audio_fraction_lost = if sending && ssrc != 0 {
+                        loss_tracker.fraction_lost(ssrc, now)
+                    } else {
+                        0.0
+                    };
+                    let tracked_video_lost = video_snap.as_ref().map_or(video_packets_lost, |vs| {
+                        video_packets_lost.max(loss_tracker.packets_lost(vs.video_ssrc, now))
+                    });
+                    let rr_stats = if sending {
+                        loss_tracker.receiver_reports(now, avail_bitrate)
+                    } else {
+                        Vec::new()
+                    };
                     let outbound = if sending {
                         OutboundStats {
                             audio: (ssrc != 0).then_some(OutboundAudioStats {
@@ -1423,8 +1531,8 @@ pub(crate) async fn run(
                                 bitrate: 128_000,
                                 bytes_sent: outbound_audio_bytes,
                                 packets_sent: outbound_audio_packets,
-                                packets_lost: 0,
-                                fraction_lost: 0.0,
+                                packets_lost: audio_packets_lost,
+                                fraction_lost: audio_fraction_lost,
                                 frames_captured: outbound_audio_frames,
                                 audio_level: 0.0,
                                 audio_detected: None,
@@ -1441,7 +1549,7 @@ pub(crate) async fn run(
                                 bitrate_actual: est.as_ref().map_or(0, |e| e.encoder_rate),
                                 bytes_sent: vs.bytes_sent,
                                 packets_sent: vs.packets_sent,
-                                packets_lost: video_packets_lost,
+                                packets_lost: tracked_video_lost,
                                 width: out_w,
                                 height: out_h,
                                 fps_encoded: encoded_fps,
@@ -1501,7 +1609,7 @@ pub(crate) async fn run(
                             output_device_underruns: playout
                                 .as_ref()
                                 .map_or(0, |p| p.stats_snapshot().stream_underruns),
-                            receiver_reports: Vec::new(),
+                            receiver_reports: rr_stats,
                         },
                         outbound,
                         inbound,
@@ -1535,6 +1643,7 @@ pub(crate) async fn run(
                 tally[0] += 1;
                 let Some(crypto) = &transport else { continue };
                 if rtp::is_rtcp(&packet[..length]) {
+                    let now = Instant::now();
                     let Some(compound) = crypto.open_rtcp(&packet[..length]) else {
                         if length >= 12 {
                             decryption_failures += 1;
@@ -1542,16 +1651,53 @@ pub(crate) async fn run(
                         continue;
                     };
                     if !sending {
-                        receivers.sender_reports(&compound, Instant::now());
+                        receivers.sender_reports(&compound, now);
                     }
-                    if sending
-                        && video_ssrc != 0
-                        && let Some(rate) = rtp::outbound_loss(&compound, video_ssrc)
-                    {
-                        outbound_loss_rate = Some(rate);
+                    let mut resolved_twcc = Vec::new();
+                    if sending {
+                        let mut our_ssrcs = [0u32; 3];
+                        let mut n_ssrcs = 0;
+                        if ssrc != 0 {
+                            our_ssrcs[n_ssrcs] = ssrc;
+                            n_ssrcs += 1;
+                        }
+                        if announced && video_ssrc != 0 {
+                            our_ssrcs[n_ssrcs] = video_ssrc;
+                            n_ssrcs += 1;
+                        }
+                        if announced && rtx_ssrc != 0 {
+                            our_ssrcs[n_ssrcs] = rtx_ssrc;
+                            n_ssrcs += 1;
+                        }
+                        let mut saw_rr = false;
+                        if let Some(outbound) =
+                            rtp::outbound_rtcp(&compound, &our_ssrcs[..n_ssrcs])
+                        {
+                            for block in outbound.reports {
+                                saw_rr = true;
+                                loss_tracker.observe_report_block(block, now);
+                            }
+                            if !outbound.transport.is_empty()
+                                && let Some(crypto) = transport.as_mut()
+                            {
+                                let first_twcc = crypto.sent.reports == 0;
+                                for report in &outbound.transport {
+                                    let packets = crypto.sent.feedback(report);
+                                    loss_tracker.observe_transport(&packets, now);
+                                    resolved_twcc.push(packets);
+                                }
+                                if first_twcc {
+                                    debug!(
+                                        "transport-wide feedback received; send-side estimation runs"
+                                    );
+                                }
+                            }
+                        }
+                        if saw_rr && let Some(rate) = loss_tracker.poll_emit(now, true) {
+                            outbound_loss_rate = Some(rate);
+                        }
                     }
                     if let Some(sender) = sender.as_mut()
-                        && let Some(crypto) = transport.as_mut()
                         && let Some(feedback) = rtp::feedback(&compound, video_ssrc)
                         && announced
                         && dave.media_secure()
@@ -1559,10 +1705,9 @@ pub(crate) async fn run(
                         if let Some(cum) = feedback.cumulative_lost {
                             video_packets_lost = video_packets_lost.max(cum);
                         }
-                        if !feedback.transport.is_empty() && crypto.sent.reports == 0 {
-                            debug!("transport-wide feedback received; send-side estimation runs");
-                        }
-                        if sender.feedback(&feedback, crypto, Instant::now()) && let Some(capture) = &capture {
+                        if sender.feedback_resolved(&feedback, &resolved_twcc, now)
+                            && let Some(capture) = &capture
+                        {
                             capture.force_keyframe();
                         }
                     }
@@ -1759,7 +1904,9 @@ pub(crate) async fn run(
                                     return Err("Unexpected stream session description");
                                 }
                                 let mode = mode.ok_or("Unexpected stream session description")?;
-                                if let Some(interval) = signal::keyframe_interval(data) {
+                                if overrides.keyframe_interval_ms.is_none()
+                                    && let Some(interval) = signal::keyframe_interval(data)
+                                {
                                     keyframe_interval = interval;
                                     debug!(interval, "stream keyframe interval");
                                 }
@@ -1796,7 +1943,9 @@ pub(crate) async fn run(
                                 }
                             }
                             Some(VoiceOp::SessionUpdate) => {
-                                if let Some(interval) = signal::keyframe_interval(data) {
+                                if overrides.keyframe_interval_ms.is_none()
+                                    && let Some(interval) = signal::keyframe_interval(data)
+                                {
                                     keyframe_interval = interval;
                                     if let Some(sender) = sender.as_mut() {
                                         sender.set_keyframe_interval(interval);
@@ -2132,7 +2281,8 @@ mod tests {
                 bitrate: 500_000,
                 framerate: 15,
                 width: 320,
-                height: 180
+                height: 180,
+                resolution: Some((320, 180)),
             }
         );
     }

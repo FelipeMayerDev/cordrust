@@ -46,7 +46,7 @@ const RUN_LIMIT: Duration = Duration::from_secs(240);
 const SETTLE: &str = "settle 20000";
 
 thread_local! {
-    /// The last signed-in launch: Discord flagged the fixture account after bursts of logins (twice on 2026-11-18), so
+    /// The last signed-in launch: Discord flags an account after bursts of logins, so
     /// launches are spaced like perf's (`perf::launch_gap`, `GRAVECORD_PERF_GAP_SECS`).
     static LAST_LAUNCH: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// `--replay <folder>`: every launch is answered by a local replay of that recording (`replay.rs`) instead of
@@ -133,6 +133,12 @@ fn target_dir(repo: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| repo.join("target"), PathBuf::from)
 }
 
+#[cfg(not(windows))]
+pub(crate) fn running(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(windows)]
 pub(crate) fn running(pid: u32) -> bool {
     Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])

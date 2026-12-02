@@ -1,7 +1,7 @@
 //! The client mod's Notifications and Notices APIs (Equicord `src/api/Notifications`, `src/api/Notices.tsx`,
 //! GPL-3.0-or-later), for the plugins that use them.
 //!
-//! - `showNotification`: while the window has focus (`useNative` "not-focused", the default and the owner's setting),
+//! - `showNotification`: while the window has focus (`useNative` "not-focused", the default),
 //!   the in-app card (`NotificationComponent`): bottom right, 16px from the edges, `min(25vw, 400px)` wide and at
 //!   least `10vh` high on `--background-base-low` with 6px corners; a 64px icon with 6px corners and 20px of padding
 //!   and gap; the title upper case in 16px semibold `--text-strong`, the dismiss cross at its right (`--interactive-icon
@@ -30,6 +30,18 @@ const TIMEOUT: Duration = Duration::from_millis(5000);
 /// Desktop notifications of plugins carry a channel id from here down, so their click finds its action.
 const NATIVE_BASE: Id = u64::MAX - 1_000_000;
 
+/// What a notice's button does besides dismissing it (`callback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum NoticeAction {
+    Dismiss,
+    /// CustomIdle's "Exit idle": `dispatch({type: "IDLE", idle: false})`.
+    ExitIdle,
+    /// WaitForSlot's "Wait" prompt response: `(guild, channel)`.
+    WaitForSlotWait(Id, Id),
+    /// WaitForSlot's "Join" ready alert response: `(guild, channel)`.
+    WaitForSlotJoin(Id, Id),
+}
+
 /// What a click on a notification does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum Action {
@@ -37,6 +49,8 @@ pub(in crate::ui) enum Action {
     OpenProfile(Id),
     /// `transitionTo("/channels/<guild>/<channel>/<message>")`.
     JumpTo(Id, Id),
+    /// Opens the Quests page (`/quest-home`).
+    OpenQuests,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,8 +78,8 @@ struct Queue {
     native: Vec<(Id, Action)>,
     next_native: u64,
     ticking: bool,
-    /// `noticesQueue`: the message and the button's text; the first is shown.
-    notices: VecDeque<(String, String)>,
+    /// `noticesQueue`: the message, the button's text and what the button does; the first is shown.
+    notices: VecDeque<(String, String, NoticeAction)>,
     /// A desktop notification's action, run on the next frame.
     clicked: Option<Action>,
 }
@@ -184,8 +198,16 @@ impl Root {
         match action {
             Action::OpenProfile(user) => self.open_full_profile(user, window, cx),
             Action::JumpTo(channel, message) => {
-                self.jump_to_message_id(channel, message, true, None);
+                if self.channel != Some(channel) {
+                    self.open_notification_channel(channel, cx);
+                }
+                if message != 0 {
+                    self.jump_to_message_id(channel, message, true, None);
+                }
                 cx.notify();
+            }
+            Action::OpenQuests => {
+                self.open_quests(cx);
             }
             Action::None => {}
         }
@@ -363,13 +385,41 @@ impl Root {
         button: String,
         cx: &mut Context<Self>,
     ) {
-        QUEUE.with(|queue| queue.borrow_mut().notices.push_back((message, button)));
+        self.plugin_notice_with(message, button, NoticeAction::Dismiss, cx);
+    }
+
+    /// `showNotice` with a `callback`.
+    pub(in crate::ui) fn plugin_notice_with(
+        &mut self,
+        message: String,
+        button: String,
+        action: NoticeAction,
+        cx: &mut Context<Self>,
+    ) {
+        QUEUE.with(|queue| {
+            queue
+                .borrow_mut()
+                .notices
+                .push_back((message, button, action))
+        });
         cx.notify();
+    }
+
+    /// `currentNotice?.message === message || noticesQueue.some(notice => notice.message === message)`.
+    pub(in crate::ui) fn plugin_notice_queued(&self, message: &str) -> bool {
+        QUEUE.with(|queue| {
+            queue
+                .borrow()
+                .notices
+                .iter()
+                .any(|(queued, _, _)| queued == message)
+        })
     }
 
     /// The `GENERIC` notice at the head of the queue, as the notice bar draws it.
     pub(in crate::ui) fn plugin_notice_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (message, button) = QUEUE.with(|queue| queue.borrow().notices.front().cloned())?;
+        let (message, button, action) =
+            QUEUE.with(|queue| queue.borrow().notices.front().cloned())?;
         let text = color("--status-positive-text");
         let dismiss = |this: &mut Root, cx: &mut Context<Root>| {
             QUEUE.with(|queue| queue.borrow_mut().notices.pop_front());
@@ -416,7 +466,20 @@ impl Root {
                                 .bg(color("--status-positive-text"))
                                 .text_color(color("--status-positive-background"))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| dismiss(this, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            dismiss(this, cx);
+                            match action {
+                                NoticeAction::ExitIdle => this.custom_idle_exit(cx),
+                                NoticeAction::WaitForSlotWait(guild, channel) => {
+                                    super::wait_for_slot::set_waiting(Some((guild, channel)));
+                                    cx.notify();
+                                }
+                                NoticeAction::WaitForSlotJoin(guild, channel) => {
+                                    this.join_voice_now(guild, channel, cx);
+                                }
+                                NoticeAction::Dismiss => {}
+                            }
+                        }))
                         .child(button),
                 )
                 .child(

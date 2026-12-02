@@ -305,27 +305,36 @@ impl Root {
                 channel,
                 message,
             } => {
-                if let Some(guild) = guild {
-                    if !self.knows_guild(guild) || self.guild_holding(channel) != Some(guild) {
+                let is_dm = guild.is_none()
+                    && self
+                        .stores
+                        .private_channels
+                        .iter()
+                        .any(|dm| dm.id == channel);
+                // `discord:///invite-proxy/<channel>` carries no guild segment, so resolve a known guild channel.
+                let resolved_guild = if let Some(g) = guild {
+                    if !self.knows_guild(g) || self.guild_holding(channel) != Some(g) {
                         return Outcome::Missing("channel");
                     }
+                    Some(g)
+                } else if is_dm {
+                    None
+                } else if let Some(g) = self.guild_holding(channel) {
+                    Some(g)
+                } else {
+                    return Outcome::Missing("direct message");
+                };
+                if let Some(g) = resolved_guild {
                     // A link never joins a voice channel: that is a click on the channel's own row.
                     if self.channel_kind(channel) == Some(ChannelKind::Voice) {
-                        self.select(guild, self.default_channel_of(guild));
+                        self.select(g, self.default_channel_of(g));
                         return Outcome::Opened("server (voice channels are joined from the list)");
                     }
-                } else if !self
-                    .stores
-                    .private_channels
-                    .iter()
-                    .any(|dm| dm.id == channel)
-                {
-                    return Outcome::Missing("direct message");
                 }
                 match message {
                     Some(message) => self.jump_to_message_id(channel, message, true, None),
-                    None => match guild {
-                        Some(guild) => self.select(guild, Some(channel)),
+                    None => match resolved_guild {
+                        Some(g) => self.select(g, Some(channel)),
                         None => self.select_home(Some(channel)),
                     },
                 }
@@ -365,7 +374,12 @@ impl Root {
                         self.open_channel_browser(cx);
                         Outcome::Opened("channel browser")
                     }
-                    "boosts" | "shop" | "game-shop" => Outcome::NotBuilt("server page of the list"),
+                    // `/channels/<guild>/boosts`: the server's boost page (`boost_page.rs`), as the server menu opens it.
+                    "boosts" => {
+                        self.open_boost_page(cx);
+                        Outcome::Opened("server boosts")
+                    }
+                    "shop" | "game-shop" => Outcome::NotBuilt("server page of the list"),
                     _ => Outcome::Opened("server"),
                 }
             }
@@ -419,14 +433,10 @@ impl Root {
                 self.open_quests(cx);
                 Outcome::Opened("quests")
             }
-            Route::Event { guild, .. } => {
-                if !self.knows_guild(guild) {
-                    return Outcome::Missing("server");
-                }
-                let channel = self.default_channel_of(guild);
-                self.select(guild, channel);
-                self.open_guild_events(cx);
-                Outcome::Opened("events of the server")
+            // Module 697794: the event is fetched when needed, then the server and the event's details open.
+            Route::Event { guild, event } => {
+                self.open_event_link(guild, event, cx);
+                Outcome::Opened("event")
             }
             Route::FamilyCenter => {
                 self.open_settings_page("account", cx);
@@ -436,12 +446,26 @@ impl Root {
                 self.with_window(cx, |root, window, cx| root.open_add_server(window, cx));
                 Outcome::Opened("add a server")
             }
-            Route::BoostMarketing(_) => Outcome::NotBuilt("server boost page"),
-            Route::Invite(code) => {
-                self.open_accept_invite_modal(&code, cx);
-                Outcome::Opened("invite modal")
+            Route::BoostMarketing(guild) => {
+                if !self.knows_guild(guild) {
+                    return Outcome::Missing("server");
+                }
+                if self.guild != Some(guild) {
+                    let channel = self.default_channel_of(guild);
+                    self.select(guild, channel);
+                }
+                self.open_boost_page(cx);
+                Outcome::Opened("server boosts")
             }
-            Route::Gift(_) => Outcome::NotBuilt("gift modal"),
+            // Module 697794 `Y`: resolved first; a member the invite gives nothing new goes to the server.
+            Route::Invite(code) => {
+                self.open_invite_link(&code, cx);
+                Outcome::Opened("invite")
+            }
+            Route::Gift(code) => {
+                self.open_gift_link(&code, cx);
+                Outcome::Opened("gift")
+            }
             Route::Template(code) => {
                 self.with_window(cx, move |root, window, cx| {
                     root.open_template_accept_modal(&code, window, cx)

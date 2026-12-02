@@ -26,6 +26,8 @@ pub enum AtomKind {
     },
     /// `@everyone` or `@here` (`textMention`).
     Text(String),
+    /// A unicode emoji, typed, picked or pasted: Slate's emoji decoration draws it as Discord's emoji picture.
+    Unicode(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +149,17 @@ pub fn find_atoms(text: &str) -> Vec<Atom> {
             at += len;
             continue;
         }
+        if !first.is_ascii()
+            && !mask[at]
+            && let Some(len) = dc_tokens::emoji_prefix(rest)
+        {
+            out.push(Atom {
+                range: at..at + len,
+                kind: AtomKind::Unicode(rest[..len].to_owned()),
+            });
+            at += len;
+            continue;
+        }
         at += rest.chars().next().map_or(1, char::len_utf8);
     }
     out
@@ -247,6 +260,7 @@ fn delimiter(c: char, hash: bool) -> bool {
 /// delimiter after the word to be there already: a mention turns into a void once the word is finished.
 fn raw_at(rest: &str) -> Option<(RawKind, usize)> {
     let first = rest.chars().next()?;
+    // Past the first character, not its first byte: a word may start with a letter of two or more bytes (`ç`).
     let body = &rest[first.len_utf8()..];
     match first {
         '@' => {
@@ -372,6 +386,40 @@ mod tests {
             .into_iter()
             .map(|atom| (atom.range, atom.kind))
             .collect()
+    }
+
+    /// A unicode emoji typed with the system's emoji panel or pasted becomes a void at once (Slate's emoji
+    /// decoration), the whole sequence (a skin tone, a ZWJ family, a variation selector) as one; inside code it stays
+    /// text.
+    #[test]
+    fn unicode_emoji_become_voids_as_they_are_typed() {
+        assert_eq!(
+            kinds("hi \u{1f60e} there"),
+            vec![(3..7, AtomKind::Unicode("\u{1f60e}".into()))]
+        );
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(
+            kinds(&format!("{family}\u{1f44d}\u{1f3fd}")),
+            vec![
+                (0..family.len(), AtomKind::Unicode(family.into())),
+                (
+                    family.len()..family.len() + 8,
+                    AtomKind::Unicode("\u{1f44d}\u{1f3fd}".into())
+                ),
+            ]
+        );
+        assert_eq!(
+            kinds("\u{2764}\u{fe0f}"),
+            vec![(0..6, AtomKind::Unicode("\u{2764}\u{fe0f}".into()))]
+        );
+        assert!(kinds("`\u{1f60e}`").is_empty());
+        assert!(kinds("caf\u{e9} \u{4e2d}\u{6587} 1#*").is_empty());
+        // Backspace after the emoji removes all of it.
+        let text = "a\u{1f44d}\u{1f3fd}";
+        assert_eq!(
+            ending_at(&find_atoms(text), text.len()),
+            Some(1..text.len())
+        );
     }
 
     fn raw(text: &str) -> Vec<(Range<usize>, RawKind)> {
@@ -530,5 +578,56 @@ mod tests {
             "hey @alice in #general <@3>"
         );
         assert_eq!(plain_text(text, 0..3, &atoms, label), "hey");
+    }
+
+    #[test]
+    fn words_that_start_with_a_letter_of_several_bytes_are_scanned_without_a_panic() {
+        // A word starting with `ç`, `ş`, `ğ` or an emoji once cut the text inside that letter.
+        for text in [
+            "çok güzel @ali şimdi #genel",
+            "ç",
+            "ğ@ş:#",
+            "@çağrı ",
+            "#çay ",
+            ":çiçek:",
+            "😀 @😀 #😀 :😀: ",
+            "e\u{301}@x ",
+            "İstanbul ıı @İ: #ş\n@ç#1234 ",
+            "日本語を入力 @テスト #チャンネル :絵文字: ",
+            "にほんご",
+            "漢@字#か:な",
+        ] {
+            let found = raw_mentions(text, |kind| Some(format!("{kind:?}")));
+            for (range, _) in &found {
+                assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+            }
+            let atoms = find_atoms(text);
+            let _ = plain_text(text, 0..text.len(), &atoms, |_| None);
+        }
+        let found = raw_mentions("merhaba @çağrı ", |kind| match kind {
+            RawKind::At { name, .. } => Some(format!("<@{name}>")),
+            _ => None,
+        });
+        assert_eq!(found, vec![(8..17, "<@çağrı>".to_owned())]);
+    }
+
+    #[test]
+    fn mixed_letters_and_mention_marks_never_cut_inside_a_letter() {
+        const PIECES: &[&str] = &[
+            "ç", "ş", "ğ", "ı", "İ", "😀", "e\u{301}", "a", "1", " ", "\n", "@", "#", ":", "\"", "\\", "<@",
+            "<#", "<:", ">", "`", "```", "0", "1234",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            for _ in 0..(state >> 59) + 1 {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                text.push_str(PIECES[(state >> 33) as usize % PIECES.len()]);
+            }
+            let atoms = find_atoms(&text);
+            let _ = plain_text(&text, 0..text.len(), &atoms, |_| None);
+            let _ = raw_mentions(&text, |kind| Some(format!("{kind:?}")));
+        }
     }
 }

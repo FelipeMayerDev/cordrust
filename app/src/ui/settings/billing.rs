@@ -3,7 +3,7 @@
 //!
 //! Only the empty states are drawn: the captured account has no subscription, credit, payment source or payment.
 //! A saved source, a running subscription or a past payment needs the field layout of its API record, which is not in
-//! the recorded traffic; those lists draw nothing until it is (`BLOCKED.md`).
+//! the recorded traffic; those lists draw nothing until it is.
 
 use super::{ButtonKind, Root, button, color};
 use crate::ui::{icon, modal};
@@ -25,7 +25,7 @@ const PURCHASE_TOKEN: &str = "purchase_token";
 const PURCHASE_TOKEN_DAYS_MS: i64 = 60 * 86_400_000;
 
 /// `o` of module 107351: the stored purchase token while it is fresh, else a new one kept for 60 days.
-fn purchase_token() -> String {
+pub(in crate::ui) fn purchase_token() -> String {
     let now = chrono::Utc::now().timestamp_millis();
     if let Some(stored) = crate::storage::get(PURCHASE_TOKEN)
         && stored["expires"]
@@ -986,7 +986,45 @@ impl Root {
                         )
                 })
                 .collect::<Vec<_>>();
-            return div().flex().flex_col().children(rows).into_any_element();
+            return div()
+                .flex()
+                .flex_col()
+                .children(rows)
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("billing-add-payment")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_extra.dialog =
+                                        Some(super::actions::Dialog::Account("payment"));
+                                    cx.notify();
+                                }))
+                                .child(button(
+                                    "billing-add-payment-button",
+                                    dc_intl::tr("Add Payment Method"),
+                                    ButtonKind::Primary,
+                                )),
+                        )
+                        .child(
+                            crate::ui::dm::small_button(
+                                "billing-sources-refresh",
+                                dc_intl::t("wzzjk9"),
+                                crate::ui::dm::Tone::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_payment_sources();
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .into_any_element();
         }
         div()
             .h(px(76.))

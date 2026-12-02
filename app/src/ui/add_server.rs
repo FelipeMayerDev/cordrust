@@ -212,7 +212,8 @@ pub(crate) fn invite_code(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    if let Some(code) = super::invite_embed::invite_codes(text).into_iter().next() {
+    if let Some(key) = super::invite_embed::invite_codes(text).into_iter().next() {
+        let code = dc_state::coded_links::split_invite_key(&key).base_code;
         return Some(code);
     }
     text.chars()
@@ -455,7 +456,12 @@ impl Root {
         cx.notify();
     }
 
-    fn add_server_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn add_server_step(
+        &mut self,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(add) = self.add_server.as_mut() {
             add.step = step;
             add.error = None;

@@ -13,6 +13,8 @@ pub enum RootEvent {
     AccountRemoved(u64),
     /// The account list asked to reconnect with this account's token.
     SwitchAccount(u64),
+    /// The Add Account dialog opened: the shell makes its login screen (`Root::set_add_account_login`).
+    AddAccount,
 }
 
 impl EventEmitter<RootEvent> for Root {}
@@ -50,6 +52,8 @@ impl Root {
                     super::modal::Tone::Critical,
                     |this, _, cx| {
                         this.logout_confirm = false;
+                        // Not in the pinned client: BetterFolders (`plugin_hooks/better_folders.rs`).
+                        this.better_folders_logout(cx);
                         // A call is left first, so the voice server sees the disconnect, not a dropped socket.
                         this.leave_voice(cx);
                         cx.emit(RootEvent::LogOut);

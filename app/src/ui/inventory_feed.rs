@@ -337,27 +337,50 @@ impl Root {
                 .child(text)
                 .into_any_element()
         };
-        let privacy = div()
-            .id("inventory-privacy")
-            .cursor_pointer()
-            .text_color(color("--text-link"))
-            .child("Activity Privacy")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.inventory.about = false;
-                this.open_settings_page("activity-privacy", cx);
-            }));
-        let help = div()
-            .id("inventory-help")
-            .cursor_pointer()
-            .text_color(color("--text-link"))
-            .child("learn more")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.follow_link(
-                    "https://support.discord.com/hc/en-us/articles/22045487931799",
-                    "",
-                    cx,
-                );
-            }));
+        let about_links = dc_intl::format_runs("wBlJCr", &[]);
+        let mut link_index = 0usize;
+        let about_footer = div()
+            .flex()
+            .flex_wrap()
+            .text_size(px(14.))
+            .line_height(px(18.))
+            .font_weight(FontWeight(500.))
+            .text_color(color("--text-muted"))
+            .children(about_links.into_iter().map(|(label, tag)| {
+                if tag.as_deref() == Some("$link") {
+                    let current = link_index;
+                    link_index += 1;
+                    if current == 0 {
+                        div()
+                            .id("inventory-privacy")
+                            .cursor_pointer()
+                            .text_color(color("--text-link"))
+                            .child(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inventory.about = false;
+                                this.open_settings_page("activity-privacy", cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("inventory-help")
+                            .cursor_pointer()
+                            .text_color(color("--text-link"))
+                            .child(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.follow_link(
+                                    "https://support.discord.com/hc/en-us/articles/22045487931799",
+                                    "",
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                    }
+                } else {
+                    div().child(label).into_any_element()
+                }
+            }))
+            .into_any_element();
         let body = div()
             .parity("inventory-about-notes")
             .flex()
@@ -369,37 +392,15 @@ impl Root {
                     .line_height(px(18.))
                     .font_weight(FontWeight(600.))
                     .text_color(color("--text-default"))
-                    .child("What you can do"),
+                    .child(dc_intl::t("YjqBbg")),
             )
-            .child(row(
-                "home_friends",
-                text("See the activity of people you talk to most"),
-            ))
-            .child(row(
-                "chat_bubble",
-                text("Spark a conversation with a reply or emoji"),
-            ))
-            .child(row(
-                "pm_account",
-                text("View and delete your past activity from your profile"),
-            ))
-            .child(row(
-                "settings_small",
-                div()
-                    .flex()
-                    .text_size(px(14.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight(500.))
-                    .text_color(color("--text-muted"))
-                    .child("Manage your ")
-                    .child(privacy)
-                    .child(" or ")
-                    .child(help)
-                    .into_any_element(),
-            ));
+            .child(row("home_friends", text(dc_intl::t("vXBrdg"))))
+            .child(row("chat_bubble", text(dc_intl::t("i7/QHN"))))
+            .child(row("pm_account", text(dc_intl::t("ZmBfKJ"))))
+            .child(row("settings_small", about_footer));
         Some(modal::render(modal::Spec {
-            id: "inventory-about", title: "About Recent Activity".into(),
-            subtitle: Some(div().child("Keep up with what your friends are doing and easily start a conversation or join them!").into_any_element()),
+            id: "inventory-about", title: dc_intl::t("pWLGnF").into(),
+            subtitle: Some(div().child(dc_intl::t("WKxo8n")).into_any_element()),
             body: Some(div().pb(px(8.)).child(body).into_any_element()), buttons: Vec::new(),
             close: Box::new(|this, _, _| this.inventory.about = false),
         }, cx))
@@ -514,23 +515,42 @@ impl Root {
         if !self.ready || self.stores.current_user.is_none() {
             return;
         }
-        let Some(guild) = self.guild else {
+        let Some(guild) = self.current_guild() else {
             return;
         };
+        let guild_id = guild.id;
+        let show_feed = self.inventory_conditions().enabled
+            && self.current_channel().is_some_and(|channel| {
+                member_feed_enabled(
+                    &guild.features,
+                    self.stores.member_counts.get_member_count(guild_id),
+                    channel.is_forum(),
+                )
+            });
+        if !show_feed {
+            return;
+        }
         let Some(feed) = self.stores.content_inventory.get_feed(GLOBAL_FEED) else {
             return;
         };
         let entries = feed.entries.clone();
         let mut members = Vec::new();
-        for entry in entries {
-            if self.stores.members.get(guild, entry.author).is_none()
+        for entry in &entries {
+            if self.stores.members.get(guild_id, entry.author).is_none()
                 && self
                     .inventory
                     .requested_members
-                    .insert((guild, entry.author))
+                    .insert((guild_id, entry.author))
             {
                 members.push(entry.author);
             }
+        }
+        let visible_entries: Vec<Entry> = self
+            .member_inventory_entries()
+            .into_iter()
+            .cloned()
+            .collect();
+        for entry in visible_entries {
             if let Some(user) = self.stores.users.get(&entry.author).cloned() {
                 let (key, url) = self.guild_avatar_source(&user);
                 self.request_image(key, url);
@@ -564,7 +584,7 @@ impl Root {
         }
         if !members.is_empty() {
             let _ = self.requests.send(Request::GuildMembers {
-                guilds: vec![guild],
+                guilds: vec![guild_id],
                 query: String::new(),
                 limit: 0,
                 user_ids: members,
@@ -707,13 +727,22 @@ impl Root {
                     .as_str()
                     .unwrap_or_default();
                 let count = entry.trait_value(12, "count").and_then(Value::as_u64);
+                let art = self.images.get(url).cloned();
+                if art.is_none() && !url.is_empty() {
+                    self.images.want(url.to_owned(), url.to_owned());
+                }
                 (
                     entry.extra["artist"]["name"].as_str().unwrap_or_default(),
-                    self.images.get(url).cloned(),
+                    art,
                     (
                         "inventory_trophy",
                         count
-                            .map(|count| format!("{count} tracks this week"))
+                            .map(|count| {
+                                dc_intl::format(
+                                    "jq/Bmu",
+                                    &[("count", dc_intl::Arg::Num(count as f64))],
+                                )
+                            })
                             .unwrap_or_default(),
                     ),
                 )
@@ -760,7 +789,11 @@ impl Root {
                         .child(text),
                 )
         };
-        let avatar = self.images.get(&self.guild_avatar_source(user).0).cloned();
+        let (avatar_key, avatar_url) = self.guild_avatar_source(user);
+        let avatar = self.images.get(&avatar_key).cloned();
+        if avatar.is_none() {
+            self.images.want(avatar_key, avatar_url);
+        }
         let name = self.guild_display_name(user);
         let info = div()
             .flex_1()
@@ -844,7 +877,7 @@ impl Root {
                         |d| {
                             d.child(badge(
                                 "activity_new_player",
-                                "New Player".to_owned(),
+                                dc_intl::t("keY6mW").to_owned(),
                                 "--status-positive",
                             ))
                         },
@@ -978,7 +1011,7 @@ impl Root {
                             cx.notify();
                         }))
                     })
-                    .child(format!("Activity — {count}"))
+                    .child(format!("{} — {count}", dc_intl::t("IC5Ann")))
                     .child(
                         div()
                             .id("inventory-settings")

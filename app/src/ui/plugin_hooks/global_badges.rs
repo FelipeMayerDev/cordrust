@@ -24,18 +24,46 @@ const REFRESH: Duration = Duration::from_secs(30 * 60);
 /// `blockedMods`.
 const BLOCKED: &[&str] = &["vencord", "equicord"];
 
-/// A badge as the list gives it.
+/// A badge as the list gives it. Its texts are shared: the list repeats the same few badges for many thousands of
+/// users.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct GlobalBadge {
-    pub image: String,
-    pub tooltip: String,
-    pub module: String,
+    pub image: gpui::SharedString,
+    pub tooltip: gpui::SharedString,
+    pub module: gpui::SharedString,
+}
+
+/// Packed badge store: unique `(image, tooltip, module)` tuples live once in `palette`, and users are sorted for
+/// binary search with flat palette indices (avoiding one heap `Vec` and 72-byte `GlobalBadge` copy per user entry).
+#[derive(Default)]
+struct Badges {
+    palette: Vec<GlobalBadge>,
+    users: Box<[Id]>,
+    /// End offset into `entries` for each user in `users`.
+    ends: Box<[u32]>,
+    /// Indices into `palette`.
+    entries: Box<[u32]>,
+}
+
+impl Badges {
+    fn get(&self, user: Id) -> impl Iterator<Item = &GlobalBadge> {
+        let range = match self.users.binary_search(&user) {
+            Ok(index) => {
+                let start = index.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
+                start..self.ends[index] as usize
+            }
+            Err(_) => 0..0,
+        };
+        self.entries[range]
+            .iter()
+            .map(|&idx| &self.palette[idx as usize])
+    }
 }
 
 thread_local! {
     /// The badge whose menu is open: its text and picture link.
     static MENU: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
-    static BADGES: RefCell<HashMap<Id, Vec<GlobalBadge>>> = RefCell::new(HashMap::new());
+    static BADGES: RefCell<Badges> = RefCell::new(Badges::default());
     static LAST: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
@@ -83,26 +111,88 @@ fn shown(state: &State, module: &str) -> bool {
     }
 }
 
-fn parse(body: &Value) -> HashMap<Id, Vec<GlobalBadge>> {
-    body["users"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, badges)| {
-            let list = badges
-                .as_array()?
-                .iter()
-                .filter_map(|badge| {
-                    Some(GlobalBadge {
-                        image: badge["badge"].as_str()?.to_owned(),
-                        tooltip: badge["tooltip"].as_str().unwrap_or_default().to_owned(),
-                        module: badge["mod"].as_str().unwrap_or_default().to_owned(),
-                    })
-                })
-                .collect();
-            Some((id.parse().ok()?, list))
-        })
-        .collect()
+fn parse(body: &Value) -> Badges {
+    let Some(map) = body["users"].as_object() else {
+        return Badges::default();
+    };
+    let mut texts: std::collections::HashSet<gpui::SharedString> = Default::default();
+    let mut shared = |text: &str| -> gpui::SharedString {
+        if let Some(known) = texts.get(text) {
+            return known.clone();
+        }
+        let text = gpui::SharedString::from(text.to_owned());
+        texts.insert(text.clone());
+        text
+    };
+    let mut palette: Vec<GlobalBadge> = Vec::new();
+    let mut palette_ids: HashMap<(&str, &str, &str), u32> = HashMap::new();
+    let mut spans: Vec<(Id, u32, u32)> = Vec::with_capacity(map.len());
+    let mut raw_entries: Vec<u32> = Vec::with_capacity(map.len());
+
+    for (id, badges) in map {
+        let (Ok(user_id), Some(list)) = (id.parse::<Id>(), badges.as_array()) else {
+            continue;
+        };
+        let Ok(start) = u32::try_from(raw_entries.len()) else {
+            break;
+        };
+        for badge in list {
+            let Some(image_str) = badge["badge"].as_str() else {
+                continue;
+            };
+            let tooltip_str = badge["tooltip"].as_str().unwrap_or_default();
+            let module_str = badge["mod"].as_str().unwrap_or_default();
+            let key = (image_str, tooltip_str, module_str);
+            let idx = if let Some(&idx) = palette_ids.get(&key) {
+                idx
+            } else {
+                let Ok(idx) = u32::try_from(palette.len()) else {
+                    continue;
+                };
+                palette.push(GlobalBadge {
+                    image: shared(image_str),
+                    tooltip: shared(tooltip_str),
+                    module: shared(module_str),
+                });
+                palette_ids.insert(key, idx);
+                idx
+            };
+            raw_entries.push(idx);
+        }
+        let Ok(end) = u32::try_from(raw_entries.len()) else {
+            raw_entries.truncate(start as usize);
+            break;
+        };
+        spans.push((user_id, start, end));
+    }
+
+    spans.sort_unstable_by_key(|(id, _, _)| *id);
+    spans.dedup_by_key(|(id, _, _)| *id);
+
+    let total_entries: usize = spans.iter().map(|(_, s, e)| (e - s) as usize).sum();
+    let mut users = Vec::with_capacity(spans.len());
+    let mut ends = Vec::with_capacity(spans.len());
+    let mut entries = Vec::with_capacity(total_entries);
+    for (id, start, end) in spans {
+        entries.extend_from_slice(&raw_entries[start as usize..end as usize]);
+        users.push(id);
+        ends.push(entries.len() as u32);
+    }
+    palette.shrink_to_fit();
+    Badges {
+        palette,
+        users: users.into_boxed_slice(),
+        ends: ends.into_boxed_slice(),
+        entries: entries.into_boxed_slice(),
+    }
+}
+
+/// The image cache key and URL of a badge's picture.
+fn picture_source(badge: &GlobalBadge) -> (String, String) {
+    (
+        format!("global-badge:{}", badge.image),
+        badge.image.to_string(),
+    )
 }
 
 /// `getGlobalBadges`: the badges shown for `user` (none while the plugin is off).
@@ -117,14 +207,10 @@ pub(in crate::ui) fn global_badges(user: Id) -> Vec<GlobalBadge> {
         BADGES.with(|badges| {
             badges
                 .borrow()
-                .get(&user)
-                .map(|list| {
-                    list.iter()
-                        .filter(|badge| shown(state, &badge.module))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
+                .get(user)
+                .filter(|badge| shown(state, &badge.module))
+                .cloned()
+                .collect()
         })
     })
 }
@@ -150,7 +236,9 @@ impl Root {
         });
     }
 
-    /// The list arrived. True when the key was ours.
+    /// The list arrived. True when the key was ours. No picture is asked for here: the list names every badge of
+    /// every user the mods know (thousands), and the original's `<img>` loads a badge's picture only once a profile
+    /// shows it (`global_badge_elements`).
     pub(in crate::ui) fn global_badges_fetched(
         &mut self,
         key: &str,
@@ -162,9 +250,6 @@ impl Root {
         }
         if body.is_object() {
             let parsed = parse(body);
-            for badge in parsed.values().flatten() {
-                self.request_image(format!("global-badge:{}", badge.image), badge.image.clone());
-            }
             BADGES.with(|badges| *badges.borrow_mut() = parsed);
             cx.notify();
         }
@@ -268,11 +353,12 @@ impl Root {
             .into_iter()
             .enumerate()
             .map(|(index, badge)| {
-                let picture = self
-                    .images
-                    .get(&format!("global-badge:{}", badge.image))
-                    .cloned();
-                let (name, link) = (badge.tooltip.clone(), badge.image.clone());
+                let (key, url) = picture_source(&badge);
+                let picture = self.images.get(&key).cloned();
+                if picture.is_none() {
+                    self.want_image(key, url, cx);
+                }
+                let (name, link) = (badge.tooltip.to_string(), badge.image.to_string());
                 let target = div()
                     .id(gpui::SharedString::from(format!(
                         "{place}-global-badge-{user}-{index}"
@@ -297,10 +383,7 @@ impl Root {
                     );
                 self.with_tip(
                     format!("{place}-global-badge-tip-{user}-{index}"),
-                    Tip::body(
-                        super::super::tooltip::Body::Text(badge.tooltip.into()),
-                        Side::Top,
-                    ),
+                    Tip::body(super::super::tooltip::Body::Text(badge.tooltip), Side::Top),
                     target,
                     cx,
                 )
@@ -315,6 +398,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    impl Badges {
+        fn badges_of(&self, user: Id) -> Vec<GlobalBadge> {
+            self.get(user).cloned().collect()
+        }
+    }
+
     #[test]
     fn badges_follow_the_switches_and_blocked_mods() {
         let parsed = parse(&json!({"users": {"5": [
@@ -322,7 +411,7 @@ mod tests {
             {"badge": "https://b/2.png", "tooltip": "Two", "mod": "vencord"},
             {"badge": "https://b/3.png", "tooltip": "Three", "mod": "other"}
         ]}}));
-        assert_eq!(parsed[&5].len(), 3);
+        assert_eq!(parsed.badges_of(5).len(), 3);
         let mut state = State::default();
         state.set_enabled(ID, true);
         assert!(shown(&state, "aero") && !shown(&state, "vencord") && shown(&state, "other"));
@@ -331,6 +420,39 @@ mod tests {
         assert_eq!(
             api_url(&state).as_deref(),
             Some("https://badges.equicord.org/users")
+        );
+    }
+
+    #[test]
+    fn users_with_the_same_badge_share_its_texts() {
+        let badge = json!({"badge": "https://badges.example/a-long-badge-name.png", "tooltip": "A badge that many thousands of users share", "mod": "aero"});
+        let parsed =
+            parse(&json!({"users": {"9": [badge.clone()], "5": [badge.clone()], "6": [badge]}}));
+        assert_eq!(parsed.palette.len(), 1);
+        let (five, six, nine) = (
+            &parsed.badges_of(5)[0],
+            &parsed.badges_of(6)[0],
+            &parsed.badges_of(9)[0],
+        );
+        assert_eq!(five, six);
+        assert_eq!(five, nine);
+        assert!(parsed.badges_of(7).is_empty());
+        // Short texts are stored inline; long ones are one shared allocation.
+        assert!(std::ptr::eq(five.image.as_ref(), six.image.as_ref()));
+        assert!(std::ptr::eq(five.tooltip.as_ref(), six.tooltip.as_ref()));
+    }
+
+    #[test]
+    fn a_drawn_badge_asks_for_its_own_picture_under_one_key() {
+        let parsed = parse(&json!({"users": {"5": [
+            {"badge": "https://b/1.png", "tooltip": "One", "mod": "aero"}
+        ]}}));
+        assert_eq!(
+            picture_source(&parsed.badges_of(5)[0]),
+            (
+                "global-badge:https://b/1.png".to_owned(),
+                "https://b/1.png".to_owned()
+            )
         );
     }
 }

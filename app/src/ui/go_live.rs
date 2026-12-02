@@ -151,12 +151,19 @@ const RULES: [Rule; 18] = {
 pub(super) struct Account {
     pub premium: Option<u64>,
     pub guild_tier: Option<u64>,
+    /// Not in the pinned client: FakeNitro's `enableStreamQualityBypass` (`plugin_hooks/fake_nitro.rs`), with which
+    /// `canStreamQuality` answers yes.
+    pub stream_quality_bypass: bool,
 }
 
 impl Account {
     /// `canStreamQuality` of module 722178: Mid with `STREAM_MID_QUALITY` (Classic, Nitro), High with
     /// `STREAM_HIGH_QUALITY` (Nitro).
     fn can(self, need: Need) -> bool {
+        // Not in the pinned client: FakeNitro's stream quality bypass (`plugin_hooks/fake_nitro.rs`).
+        if self.stream_quality_bypass {
+            return true;
+        }
         let tier = PremiumType::from_wire(self.premium);
         match need {
             Need::Mid => tier.has(Feature::StreamMidQuality),
@@ -179,6 +186,13 @@ pub(super) fn can_stream(
     resolution: Resolution,
     fps: u32,
 ) -> bool {
+    // Not in the pinned client: LimitlessScreenshare and EquibopStreamFixes open quality options.
+    if super::plugin_hooks::limitless_unlocked() {
+        return true;
+    }
+    if let Some(allowed) = super::plugin_hooks::equibop_can_stream(resolution, fps) {
+        return allowed;
+    }
     RULES.iter().any(|row| {
         row.preset.is_none_or(|own| own == preset)
             && row.resolution == resolution
@@ -233,17 +247,23 @@ pub(super) fn preset_subtext(preset: Preset, account: Account) -> Option<String>
         Preset::Video => {
             let (resolution, fps) =
                 preset_settings(preset, account).unwrap_or((Resolution::P720, 30));
-            Some(format!(
-                "Smoother video ({}, {fps}fps)",
-                resolution_text(resolution)
+            Some(dc_intl::format(
+                "G5O1Mz",
+                &[
+                    ("resolution", resolution_text(resolution).into()),
+                    ("frameRate", dc_intl::Arg::Num(f64::from(fps))),
+                ],
             ))
         }
         Preset::Documents => {
             let (resolution, fps) =
                 preset_settings(preset, account).unwrap_or((Resolution::Source, 15));
-            Some(format!(
-                "Clearer text ({}, {fps}fps)",
-                resolution_text(resolution)
+            Some(dc_intl::format(
+                "8tcFL5",
+                &[
+                    ("resolution", resolution_text(resolution).into()),
+                    ("frameRate", dc_intl::Arg::Num(f64::from(fps))),
+                ],
             ))
         }
         Preset::Custom => None,
@@ -344,14 +364,17 @@ impl Prefs {
         if let Some(preset) = value["preset"].as_u64().and_then(Preset::from_number) {
             prefs.preset = preset;
         }
-        if let Some(resolution) = value["resolution"]
-            .as_u64()
-            .and_then(|h| Resolution::from_height(h as u32))
-        {
+        if let Some(resolution) = value["resolution"].as_u64().and_then(|h| {
+            Resolution::from_height(h as u32)
+                // Not in the pinned client: LimitlessScreenshare (`plugin_hooks/limitless_screenshare.rs`).
+                .or_else(|| super::plugin_hooks::limitless_stored_resolution(h as u32))
+        }) {
             prefs.resolution = resolution;
         }
         if let Some(fps) = value["fps"].as_u64().map(|f| f as u32)
-            && screen::FRAME_RATES.contains(&fps)
+            && (screen::FRAME_RATES.contains(&fps)
+                // Not in the pinned client: LimitlessScreenshare (`plugin_hooks/limitless_screenshare.rs`).
+                || super::plugin_hooks::limitless_stored_fps(fps))
         {
             prefs.fps = fps;
         }
@@ -420,14 +443,24 @@ pub(super) fn resolution_choice(
     (can_stream(account, Preset::Custom, resolution, fps), fps)
 }
 
-/// Capture settings for a source: the wanted pair when the source takes it, else the nearest lower offered pair.
+/// Capture settings for a source: the wanted pair when the source takes it (a source inside the preset's box at its
+/// own size), else the nearest lower offered pair.
 pub(super) fn settings_for(
     source: &Source,
     resolution: Resolution,
     fps: u32,
     audio: bool,
 ) -> Option<(Settings, Resolution, u32)> {
-    if let Some(settings) = Settings::new(source, resolution, fps, true, audio) {
+    // Not in the pinned client: EquibopStreamFixes overrides bitrates, GOP, and forced dimensions.
+    if let Some(settings) =
+        super::plugin_hooks::equibop_screen_settings(source, resolution, fps, audio)
+    {
+        return Some((settings, resolution, fps));
+    }
+    // Not in the pinned client: LimitlessScreenshare sends any pair (`plugin_hooks/limitless_screenshare.rs`).
+    if let Some(settings) = super::plugin_hooks::limitless_settings(source, resolution, fps, audio)
+        .or_else(|| Settings::new(source, resolution, fps, true, audio))
+    {
         return Some((settings, resolution, fps));
     }
     // The wanted pair does not fit this source (a 720p window under 1080p): walk the resolutions down.
@@ -723,6 +756,7 @@ impl Root {
         Account {
             premium: self.premium_wire(),
             guild_tier,
+            stream_quality_bypass: super::plugin_hooks::fake_nitro_stream_quality(),
         }
     }
 
@@ -1949,12 +1983,18 @@ impl Root {
             let mut items: Vec<AnyElement> = Vec::new();
             match sub {
                 Sub::Resolution => {
-                    for resolution in [
-                        Resolution::P720,
-                        Resolution::P1080,
-                        Resolution::P1440,
-                        Resolution::Source,
-                    ] {
+                    // Not in the pinned client: LimitlessScreenshare's slider and presets
+                    // (`plugin_hooks/limitless_screenshare.rs`).
+                    items.extend(self.limitless_picker_slider(true, cx));
+                    let list = super::plugin_hooks::limitless_resolutions().unwrap_or_else(|| {
+                        vec![
+                            Resolution::P720,
+                            Resolution::P1080,
+                            Resolution::P1440,
+                            Resolution::Source,
+                        ]
+                    });
+                    for resolution in list {
                         if state.tab == Tab::Devices && resolution == Resolution::Source {
                             continue;
                         }
@@ -2000,7 +2040,11 @@ impl Root {
                     }
                 }
                 Sub::FrameRate => {
-                    for fps in [15u32, 30, 60] {
+                    // Not in the pinned client: LimitlessScreenshare (`plugin_hooks/limitless_screenshare.rs`).
+                    items.extend(self.limitless_picker_slider(false, cx));
+                    let list = super::plugin_hooks::limitless_fpss()
+                        .unwrap_or_else(|| vec![15u32, 30, 60]);
+                    for fps in list {
                         let label = format!("{fps}fps");
                         let resolution = state.prefs.resolution;
                         items.push(
@@ -2520,6 +2564,7 @@ mod tests {
         Account {
             premium: Some(premium),
             guild_tier: None,
+            stream_quality_bypass: false,
         }
     }
 
@@ -2588,6 +2633,7 @@ mod tests {
         let tier = |tier| Account {
             premium: Some(0),
             guild_tier: Some(tier),
+            stream_quality_bypass: false,
         };
         assert!(can_stream(tier(1), Preset::Custom, P720, 60));
         assert!(!can_stream(tier(1), Preset::Custom, P1080, 30));
@@ -2595,6 +2641,54 @@ mod tests {
         assert!(can_stream(tier(3), Preset::Custom, P1080, 60));
         // Source stays Nitro's.
         assert!(!can_stream(tier(3), Preset::Custom, Source, 30));
+    }
+
+    #[test]
+    fn fake_nitro_opens_every_pair_to_a_free_account() {
+        use Resolution::*;
+        let free = Account {
+            stream_quality_bypass: true,
+            ..account(0)
+        };
+        assert!(!can_stream(account(0), Preset::Custom, P1440, 60));
+        for (resolution, fps) in [
+            (P720, 60),
+            (P1080, 60),
+            (P1440, 60),
+            (Source, 60),
+            (Source, 15),
+        ] {
+            assert!(
+                can_stream(free, Preset::Custom, resolution, fps),
+                "{resolution:?} {fps}"
+            );
+        }
+        // The preset's own rows still belong to it, and pairs outside the table stay closed.
+        assert!(!can_stream(free, Preset::Custom, Source, 5));
+        assert!(!can_stream(free, Preset::Custom, P1080, 5));
+        assert!(!free.needs_hd_upsell());
+        assert_eq!(preset_settings(Preset::Video, free), Some((P1440, 60)));
+        assert_eq!(preset_settings(Preset::Documents, free), Some((Source, 15)));
+        // 2K 60 from a 1440p display is sent as the pinned client sends it for Nitro.
+        let display = dc_media::screen::Source {
+            id: SourceId::Display(1),
+            name: "d".into(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+            icon: None,
+        };
+        let (settings, ..) = settings_for(&display, P1440, 60, false).unwrap();
+        assert_eq!(
+            (
+                settings.width,
+                settings.height,
+                settings.fps,
+                settings.bitrate
+            ),
+            (2560, 1440, 60, 9_000_000)
+        );
+        assert_eq!(settings.max_resolution, Some((2560, 1440)));
     }
 
     #[test]
@@ -2734,13 +2828,12 @@ mod tests {
         let (settings, resolution, fps) =
             settings_for(&small, Resolution::P1080, 60, true).unwrap();
         assert!(settings.validate().is_ok());
-        assert!(resolution.height() <= 1080);
-        assert!(fps <= 60);
-        // A window under the preset keeps the preset and goes at its own size, not into a lower preset's box.
-        let (settings, resolution, _) =
-            settings_for(&window(1308, 662), Resolution::P1080, 60, true).unwrap();
-        assert_eq!(resolution, Resolution::P1080);
-        assert_eq!((settings.width, settings.height), (1308, 662));
+        // A window inside the preset's box goes at its own size under the chosen preset.
+        assert_eq!((resolution, fps), (Resolution::P1080, 60));
+        assert_eq!(
+            (settings.width, settings.height, settings.max_resolution),
+            (1280, 720, Some((1920, 1080)))
+        );
         let (_, resolution, fps) =
             settings_for(&window(1920, 1080), Resolution::P720, 30, false).unwrap();
         assert_eq!((resolution, fps), (Resolution::P720, 30));
@@ -2809,10 +2902,12 @@ mod tests {
         let boosted_t2 = Account {
             premium: Some(0),
             guild_tier: Some(2),
+            stream_quality_bypass: false,
         };
         let boosted_t3 = Account {
             premium: Some(0),
             guild_tier: Some(3),
+            stream_quality_bypass: false,
         };
 
         // Free user: 720p/30fps has no Nitro wheel; 1080p, 1440p, Source, and 60fps show it.

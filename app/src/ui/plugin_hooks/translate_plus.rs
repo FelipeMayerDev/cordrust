@@ -125,6 +125,7 @@ impl Root {
         // `<Icon height={16} width={16} />` with `margin-right: .25em`, on the text's baseline.
         let mut icon = self.piece(&plain(String::new()), muted, size, 400., emoji);
         icon.boxed = Some(BoxStyle {
+            picture: None,
             icon: Some((
                 "icons/plugin_translate.svg".into(),
                 px(16.),
@@ -138,6 +139,7 @@ impl Root {
             radius: px(0.),
             text_line_height: px(line),
             text_top: px(0.),
+            ..BoxStyle::default()
         });
         pieces.push(icon);
         pieces.extend(
@@ -170,18 +172,22 @@ impl Root {
         Some(
             div()
                 .mt(px(size / 2.))
-                .child(crate::inline::inline(pieces, px(line)).on_piece_click(
-                    move |piece, _, cx| {
-                        if piece == dismiss_at {
-                            SHOWN.with(|shown| shown.borrow_mut().remove(&id));
-                            let _ = root.update(cx, |_, cx| cx.notify());
-                        } else if let Some(Some((url, label))) =
-                            piece.checked_sub(1).and_then(|at| links.get(at)).cloned()
-                        {
-                            let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
-                        }
-                    },
-                ))
+                .child(
+                    crate::inline::inline(pieces, px(line))
+                        .direction(crate::inline::Direction::AutoLeft)
+                        .on_piece_click(
+                            move |piece, _, cx| {
+                                if piece == dismiss_at {
+                                    SHOWN.with(|shown| shown.borrow_mut().remove(&id));
+                                    let _ = root.update(cx, |_, cx| cx.notify());
+                                } else if let Some(Some((url, label))) =
+                                    piece.checked_sub(1).and_then(|at| links.get(at)).cloned()
+                                {
+                                    let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
+                                }
+                            },
+                        ),
+                )
                 .into_any_element(),
         )
     }

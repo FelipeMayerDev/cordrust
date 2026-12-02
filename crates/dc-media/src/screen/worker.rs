@@ -422,6 +422,13 @@ fn run(
     let mut stale_taken = 0u32;
 
     while !state.stop.load(Ordering::Acquire) {
+        capture.pump_events();
+        if !capture.is_source_alive() {
+            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("The shared window or display was closed".into());
+            state.stop.store(true, Ordering::Release);
+            break;
+        }
         let timeout = if keyframe_wait.is_some() {
             KEYFRAME_WAIT
         } else {
@@ -432,6 +439,13 @@ fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        capture.pump_events();
+        if state.stop.load(Ordering::Acquire) || !capture.is_source_alive() {
+            *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("The shared window or display was closed".into());
+            state.stop.store(true, Ordering::Release);
+            break;
+        }
         // A new picture is stamped with its capture time; a repeat of the last one with now.
         let captured_at = fresh.as_ref().map_or_else(Instant::now, |frame| frame.at);
         let frame = match fresh {
@@ -460,7 +474,12 @@ fn run(
                     last_fresh = Instant::now();
                 } else if let Some(step) = stale_step(last_fresh.elapsed(), stale_taken) {
                     tracing::debug!(?step, "screen share source is stale");
-                    capture.refresh(step);
+                    if !capture.refresh(step) {
+                        *state.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some("The shared window or display was closed".into());
+                        state.stop.store(true, Ordering::Release);
+                        break;
+                    }
                     stale_taken += 1;
                 }
                 // A still desktop: repeat the last picture for a keyframe request or to keep the stream alive.
@@ -501,7 +520,18 @@ fn run(
         if encoder.is_none() {
             // Opened at the rate asked for now, not the top: the first keyframe is sized for it.
             let bitrate = settings.clamp_bitrate(state.bitrate.load(Ordering::Acquire));
-            encoder = Some(Encoder::new(Config { bitrate, ..config })?);
+            let gop_override = settings.overrides.keyframe_interval_ms.map(|ms| {
+                if ms == 0 {
+                    0
+                } else {
+                    ((u64::from(settings.fps) * ms + 500) / 1000).clamp(1, u64::from(u32::MAX))
+                        as u32
+                }
+            });
+            encoder = Some(Encoder::new_with_gop(
+                Config { bitrate, ..config },
+                gop_override,
+            )?);
         }
         let Some(encoder) = encoder.as_mut() else {
             continue;

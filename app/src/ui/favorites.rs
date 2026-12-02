@@ -172,7 +172,7 @@ impl Root {
             .collect()
     }
 
-    fn favorite_channel(&self, id: Id) -> Option<(Id, &Channel)> {
+    pub(super) fn favorite_channel(&self, id: Id) -> Option<(Id, &Channel)> {
         self.stores.guilds.iter().find_map(|guild| {
             guild
                 .channels
@@ -199,6 +199,7 @@ impl Root {
                 self.history.replaying = true;
                 self.select_home(None);
                 self.favorites_view = true;
+                self.keep_current_channel_record_favorites(None);
                 self.history.replaying = replaying;
                 self.history.visit(from, self.route());
                 self.request_images();
@@ -217,6 +218,7 @@ impl Root {
             None => self.select_home(Some(channel)),
         }
         self.favorites_view = true;
+        self.keep_current_channel_record_favorites(Some(channel));
         self.history.replaying = replaying;
         self.history.visit(from, self.route());
         self.request_images();
@@ -1263,8 +1265,7 @@ impl Root {
         div()
             .parity("sidebar")
             .relative()
-            .flex_none()
-            .w(px(self.sidebar_width()))
+            .w_full()
             .h_full()
             .flex()
             .flex_col()
@@ -1547,7 +1548,9 @@ impl Root {
     /// The "Suggested Channels" block above the list (`aboveScroller_EXeLI-`, frame favorites-view): the heading with
     /// the dismiss button, four 48px rows, and the divider.
     fn favorites_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.favorites_suggest_dismissed {
+        if self.favorites_suggest_dismissed
+            || super::plugin_hooks::equi_tweaks::remove_channel_suggestions()
+        {
             return None;
         }
         let ids = self.favorite_suggestion_ids();
@@ -1997,13 +2000,12 @@ impl Root {
                                     .bold_opacity(0.9),
                                 ),
                         )
-                        .when(mentions > 0, |row| {
-                            row.child(super::unread_badges::number(
-                                mentions,
-                                "--badge-notification-background",
-                                None,
-                            ))
-                        }),
+                        .children(super::unread_badges::animated_number(
+                            super::motion::key(&("favorite-dm-badge", id)),
+                            mentions,
+                            "--badge-notification-background",
+                            None,
+                        )),
                 )
                 .into_any_element(),
         )

@@ -190,6 +190,33 @@ struct VerticalMove {
     width: Pixels,
 }
 
+/// Where the caret's line was drawn (`Editor::caret_line`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretLine {
+    pub top: Pixels,
+    pub height: Pixels,
+    pub caret: usize,
+    pub len: usize,
+}
+
+/// The scroll offset (negative, as gpui keeps it) that brings a caret line spanning `top..top + height` into a view
+/// spanning `view_top..view_bottom` scrolled to `offset`; `None` while the line is already in view.
+pub fn scroll_to_caret(
+    offset: f32,
+    view_top: f32,
+    view_bottom: f32,
+    top: f32,
+    height: f32,
+) -> Option<f32> {
+    if top < view_top {
+        Some((offset + (view_top - top)).min(0.))
+    } else if top + height > view_bottom {
+        Some(offset - (top + height - view_bottom))
+    } else {
+        None
+    }
+}
+
 /// The bullet a masked field shows for each character.
 const MASK: char = '\u{2022}';
 
@@ -297,6 +324,8 @@ impl Laid {
     }
 }
 
+type TokenRanges = fn(&str) -> Vec<Range<usize>>;
+
 pub struct Editor {
     focus: FocusHandle,
     buffer: TextBuffer,
@@ -319,6 +348,8 @@ pub struct Editor {
     spell: Option<Spell>,
     /// Styles the typed markdown while the preview setting is on (the composer).
     markdown: bool,
+    /// Editable token ranges a single-line field wants to highlight.
+    token_ranges: Option<TokenRanges>,
     /// A one-line field whose text ends at the right edge (`text-align: end`).
     align_end: bool,
     /// Keeps the visual column across short lines and the side of a soft-wrap boundary.
@@ -373,6 +404,7 @@ impl Editor {
             align_end: false,
             spell: None,
             markdown: false,
+            token_ranges: None,
             vertical: None,
             tab_stop: false,
             looks: Rc::default(),
@@ -483,6 +515,10 @@ impl Editor {
     /// as you type" is on (`crate::markup_preview::enabled`).
     pub fn set_markdown_preview(&mut self, on: bool) {
         self.markdown = on;
+    }
+
+    pub fn set_token_ranges(&mut self, ranges: TokenRanges) {
+        self.token_ranges = Some(ranges);
     }
 
     /// Marks misspelled words with the system spell checker, as the official composer's text area does.
@@ -723,6 +759,51 @@ impl Editor {
         self.buffer.text()
     }
 
+    /// The width the text takes on one line, or the hint's while the field is empty: what a field that hugs its
+    /// contents (`hugContents_CJLDJI`, whose hidden sizer holds the text or the placeholder) measures.
+    pub fn hugged_width(&self, window: &Window) -> Pixels {
+        let (shown, font, color) = if self.buffer.is_empty() {
+            let mut font = self.style.font.clone();
+            if self.style.placeholder_italic {
+                font.style = gpui::FontStyle::Italic;
+            }
+            let hint = match self.placeholder_message {
+                Some(message) => SharedString::from(dc_intl::tr(message)),
+                None => self.placeholder.clone(),
+            };
+            (hint, font, self.style.placeholder)
+        } else {
+            (
+                SharedString::from(self.buffer.text().replace('\n', " ")),
+                self.style.font.clone(),
+                self.style.text,
+            )
+        };
+        if shown.is_empty() {
+            return px(0.);
+        }
+        let runs = [run(shown.len(), &font, color, false)];
+        window
+            .text_system()
+            .shape_line(shown, px(self.style.size), &runs, None)
+            .width
+    }
+
+    /// The caret's line at the last layout, in window coordinates: its top and its height. With the caret offset and
+    /// the text length, so a caller can tell a moved caret from a still one.
+    pub fn caret_line(&self) -> Option<CaretLine> {
+        let laid = self.laid.borrow();
+        let bounds = laid.bounds?;
+        let caret = self.buffer.caret();
+        let at = laid.position(caret)?;
+        Some(CaretLine {
+            top: bounds.origin.y + at.y,
+            height: laid.line_height(),
+            caret,
+            len: self.buffer.text().len(),
+        })
+    }
+
     /// The selected text, empty without a selection.
     pub fn selected_text(&self) -> &str {
         self.buffer.selected_text()
@@ -880,6 +961,10 @@ impl Editor {
             "escape" => cx.emit(EditorEvent::Cancel),
             // A void goes as one unit (Slate deletes a void node whole).
             "backspace" => {
+                if control && buffer.selection().is_empty() {
+                    let at = atoms::snap(&voids, buffer.word_left(), Bias::Start);
+                    buffer.select_to(at);
+                }
                 if let Some(void) = buffer
                     .selection()
                     .is_empty()
@@ -1101,6 +1186,9 @@ impl EntityInputHandler for Editor {
         self.settle();
         cx.emit(EditorEvent::Edited);
         cx.notify();
+        if self.spell.is_some() {
+            crate::ui::maybe_auto_correct_after_insert(self, text, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1359,6 +1447,12 @@ const CODE_SCALE: f32 = 0.85;
 /// `.subtext_nsjAhz` and `.before_subtext_nsjAhz`: `font-size: 13px`.
 const SUBTEXT_SIZE: f32 = 13.;
 
+fn active_code_font() -> SharedString {
+    crate::ui::active_code_font()
+        .unwrap_or_else(|| CODE_FONT.to_owned())
+        .into()
+}
+
 fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, usize)> {
     use crate::markup_preview::{self as mp, LineKind};
     let system = window.text_system();
@@ -1374,8 +1468,9 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
     } else {
         Vec::new()
     };
+    let code_family = active_code_font();
     let mut code_font = style.font.clone();
-    code_font.family = CODE_FONT.into();
+    code_font.family = code_family.clone();
     let code_size = px(style.size * CODE_SCALE);
     for (index, paragraph) in text.split('\n').enumerate() {
         let shown = if editor.masked {
@@ -1389,6 +1484,15 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
         let mut codes: Vec<Range<usize>> = Vec::new();
         let runs = if editor.masked {
             runs_for(0, shown.len(), None, style)
+        } else if let Some(token_ranges) = editor.token_ranges {
+            let mut runs = runs_for(offset, paragraph.len(), marked.as_ref(), style);
+            for range in token_ranges(paragraph) {
+                runs = edit_runs(runs, range, |run| {
+                    run.font.weight = gpui::FontWeight(600.);
+                    run.background_color = Some(crate::ui::color("--background-mod-strong").into());
+                });
+            }
+            runs
         } else if !preview {
             runs_for(offset, paragraph.len(), marked.as_ref(), style)
         } else {
@@ -1400,7 +1504,7 @@ fn shape(editor: &Editor, width: Option<Pixels>, window: &Window) -> Vec<(Line, 
                         runs_for(offset, paragraph.len(), marked.as_ref(), style),
                         0..paragraph.len(),
                         |run| {
-                            run.font.family = CODE_FONT.into();
+                            run.font.family = code_family.clone();
                             run.color = style.text;
                         },
                     )
@@ -1842,6 +1946,22 @@ fn paint_squiggles(
                 window.paint_path(path, color);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::scroll_to_caret;
+
+    #[test]
+    fn the_view_moves_only_as_far_as_the_caret_needs() {
+        // In view: nothing to do.
+        assert_eq!(scroll_to_caret(0., 100., 400., 200., 22.), None);
+        // Below the view: scroll down until the line's bottom meets the view's bottom.
+        assert_eq!(scroll_to_caret(0., 100., 400., 390., 22.), Some(-12.));
+        // Above the view: scroll up until the line's top meets the view's top, never past the start.
+        assert_eq!(scroll_to_caret(-50., 100., 400., 80., 22.), Some(-30.));
+        assert_eq!(scroll_to_caret(-10., 100., 400., 60., 22.), Some(0.));
     }
 }
 

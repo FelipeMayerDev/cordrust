@@ -38,6 +38,9 @@ static SENT: Mutex<Option<Instant>> = Mutex::new(None);
 /// for a static's sake: the members a call has are few.
 static HEARD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
+mod camera;
+pub(crate) use camera::Cameras;
+
 /// What a live reads of the settings.
 fn settings_in(state: &State) -> Settings {
     Settings {
@@ -52,6 +55,20 @@ fn settings_in(state: &State) -> Settings {
 }
 
 impl Root {
+    pub(in crate::ui) fn fockytv_live_start_sound(&self, added: &[String]) {
+        let Some(call) = &self.call else { return };
+        if added.is_empty() || self.room(call.guild, call.channel).is_silent() {
+            return;
+        }
+        if self.stores.voice_members(call.guild, call.channel).into_iter().any(|state| {
+            !state.self_stream
+                && self.fockytv_live(state.user_id).is_some()
+                && added.contains(&self.user_of(state.user_id).username.to_lowercase())
+        }) {
+            crate::sounds::play_event("stream_started");
+        }
+    }
+
     /// `user`'s FockyTV live, when they are someone else in a call with one (the plugin's `liveOwners`: the owner's
     /// username is a live's key on the server). Their Go Live goes to FockyTV, not Discord: the tile, the badge and
     /// watching follow the live, not `self_stream`.

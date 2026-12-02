@@ -35,6 +35,19 @@ enum Does {
     Tags,
     /// BetterCommands' `/refresh`.
     Refresh,
+    /// SilentTyping's `/silent-typing` (`silent_typing.rs`).
+    SilentTyping,
+    /// GoogleThat's `/googlethat <input>`.
+    GoogleThat,
+    /// Signature's `/signature [value]`.
+    Signature,
+    /// InRole's `/inrole <role>`.
+    InRole,
+    /// PetPet's `/petpet`.
+    PetPet,
+    /// SaveFavoriteGIFs' `/savegifs` and `/saveworkinggifs`.
+    SaveGifs,
+    SaveWorkingGifs,
 }
 
 struct Command {
@@ -68,6 +81,48 @@ const COMMANDS: &[Command] = &[
         name: "refresh",
         description: "Refreshes the specified applications commands locally",
         does: Does::Refresh,
+    },
+    Command {
+        plugin: "SilentTyping",
+        name: "silent-typing",
+        description: "Hide your typing indicator from chat.",
+        does: Does::SilentTyping,
+    },
+    Command {
+        plugin: "GoogleThat",
+        name: "googlethat",
+        description: "Send a search engine link for a query.",
+        does: Does::GoogleThat,
+    },
+    Command {
+        plugin: "Signature",
+        name: "signature",
+        description: "Toggle appending your signature to outgoing messages.",
+        does: Does::Signature,
+    },
+    Command {
+        plugin: "InRole",
+        name: "inrole",
+        description: "Know who is in a role",
+        does: Does::InRole,
+    },
+    Command {
+        plugin: "PetPet",
+        name: "petpet",
+        description: "Create a petpet gif from an image!",
+        does: Does::PetPet,
+    },
+    Command {
+        plugin: "SaveFavoriteGIFs",
+        name: "savegifs",
+        description: "Export all favorite GIF URLs to a text file",
+        does: Does::SaveGifs,
+    },
+    Command {
+        plugin: "SaveFavoriteGIFs",
+        name: "saveworkinggifs",
+        description: "Test favorite GIF URLs and export working ones",
+        does: Does::SaveWorkingGifs,
     },
     Command {
         plugin: "MessageTags",
@@ -139,6 +194,52 @@ fn list_lines(invites: &Value) -> String {
 }
 
 /// The text sent for a Spotify command: the link after the optional message.
+/// `/silent-typing`'s options, in the original's order.
+fn silent_typing_options() -> Vec<super::super::slash::Opt> {
+    use super::super::slash::{BOOLEAN, Opt, STRING};
+    let mut toggle = Opt::new(
+        "toggle",
+        STRING,
+        "Toggle functionality globally, for the channel, or for the guild.",
+        false,
+    );
+    toggle.choices = vec![
+        ("Global".to_owned(), json!("global")),
+        ("Channel".to_owned(), json!("channel")),
+        ("Guild".to_owned(), json!("guild")),
+    ];
+    let mut options = vec![toggle];
+    for (name, description) in [
+        (
+            "chat-bar-indicators",
+            "Hide other users' typing indicators from above the chat bar.",
+        ),
+        (
+            "members-list-indicators",
+            "Hide other users' typing indicators from the members list.",
+        ),
+        (
+            "dm-list-indicators",
+            "Hide typing indicators on conversations in the Direct Messages list.",
+        ),
+        (
+            "chat-icon",
+            "Show an icon in the chat bar for toggling the plugin on the go.",
+        ),
+        (
+            "chat-context-menu",
+            "Show a dropdown in the chat context menu to toggle plugin settings on the go.",
+        ),
+        (
+            "default-hidden",
+            "Whether to hide typing in DMs/channels/guilds by default or not.",
+        ),
+    ] {
+        options.push(Opt::new(name, BOOLEAN, description, false));
+    }
+    options
+}
+
 fn share_text(message: &str, link: &str) -> String {
     if message.is_empty() {
         link.to_owned()
@@ -168,6 +269,26 @@ impl Root {
                         "specific user to try and refresh",
                         false,
                     )],
+                    Does::SilentTyping => silent_typing_options(),
+                    Does::GoogleThat => vec![super::super::slash::Opt::new(
+                        "input",
+                        super::super::slash::STRING,
+                        "The search query",
+                        true,
+                    )],
+                    Does::Signature => vec![super::super::slash::Opt::new(
+                        "value",
+                        super::super::slash::BOOLEAN,
+                        "Enable or disable signature (omit to toggle)",
+                        false,
+                    )],
+                    Does::InRole => vec![super::super::slash::Opt::new(
+                        "role",
+                        super::super::slash::ROLE,
+                        "The role",
+                        true,
+                    )],
+                    Does::PetPet => super::petpet::command_options(),
                     _ => Vec::new(),
                 };
                 built_in(
@@ -248,6 +369,77 @@ impl Root {
                 self.send(share_text(&string_value(filled, "message"), &link));
             }
             Does::Tags => self.message_tags_manage(filled, channel, cx),
+            Does::SilentTyping => {
+                let toggle = string_value(filled, "toggle");
+                let flag = |name: &str| {
+                    filled
+                        .iter()
+                        .find(|step| step.opt.name == name)
+                        .and_then(|step| step.value.as_bool())
+                };
+                // `chat-bar-indicators` is offered but, as in the original's `execute`, changes nothing.
+                let switches = [
+                    (
+                        "hideMembersListTypingIndicators",
+                        flag("members-list-indicators"),
+                    ),
+                    ("hideDmListTypingIndicators", flag("dm-list-indicators")),
+                    ("chatIcon", flag("chat-icon")),
+                    ("chatContextMenu", flag("chat-context-menu")),
+                    ("defaultHidden", flag("default-hidden")),
+                ];
+                self.silent_typing_command(
+                    Some(toggle.as_str()).filter(|toggle| !toggle.is_empty()),
+                    &switches,
+                    channel,
+                );
+            }
+            Does::GoogleThat => {
+                let query = string_value(filled, "input");
+                if !query.trim().is_empty() {
+                    let message = crate::plugins::with(|state| {
+                        let engine = state.value("GoogleThat", "defaultEngine");
+                        let custom = state.value("GoogleThat", "customEngineURL");
+                        let hyperlink = state.value("GoogleThat", "hyperlink");
+                        let embed = state.value("GoogleThat", "embed");
+                        let options = crate::plugins::google_that::Options {
+                            default_engine: engine.as_str().unwrap_or("Google").to_owned(),
+                            custom_engine_url: custom.as_str().unwrap_or("").to_owned(),
+                            hyperlink: hyperlink.as_bool().unwrap_or(false),
+                            embed: embed.as_bool().unwrap_or(true),
+                        };
+                        crate::plugins::google_that::format_search_message(&options, &query)
+                    });
+                    self.send(message);
+                }
+            }
+            Does::Signature => {
+                let next = match filled
+                    .iter()
+                    .find(|step| step.opt.name == "value")
+                    .and_then(|step| step.value.as_bool())
+                {
+                    Some(enabled) => {
+                        super::signature::set_signature_enabled(enabled);
+                        enabled
+                    }
+                    None => super::signature::toggle_signature(),
+                };
+                let status = if next { "enabled" } else { "disabled" };
+                self.clyde_says(channel, &format!("Signature {status}."), "Clyde");
+            }
+            Does::InRole => {
+                let Some(guild_id) = self.guild_of_channel(channel) else {
+                    self.clyde_says(channel, "Make sure that you are in a server.", "Clyde");
+                    return;
+                };
+                if let Ok(role_id) = string_value(filled, "role").parse::<Id>() {
+                    self.open_in_role_modal(guild_id, role_id, cx);
+                }
+            }
+            Does::PetPet => self.petpet_run(filled, channel, cx),
+            Does::SaveGifs => self.save_favorite_gifs_export(cx),
+            Does::SaveWorkingGifs => self.save_working_favorite_gifs_export(cx),
             Does::Refresh => {
                 // `APPLICATION_COMMAND_INDEX_FETCH_REQUEST` for the channel's (or server's) index, fetched again.
                 self.clyde_says(channel, "Refreshing application commands...", "Clyde");

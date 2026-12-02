@@ -22,6 +22,8 @@ pub const MAX_HEIGHT: u32 = 2160;
 
 /// Frame rates the picker offers.
 pub const FRAME_RATES: [u32; 4] = [5, 15, 30, 60];
+/// The highest frame rate a share runs at ([`Settings::unlocked`]); the official picker stops at 60.
+pub const MAX_FPS: u32 = 240;
 
 /// Top bitrate for 720p or smaller at 30 fps or less (`lo` in the official constants), in bits per second.
 pub const BITRATE_STANDARD: u32 = 3_500_000;
@@ -29,6 +31,9 @@ pub const BITRATE_STANDARD: u32 = 3_500_000;
 pub const BITRATE_HIGH: u32 = 9_000_000;
 /// The lowest rate a share is asked to run at (`desktopBitrate.min`).
 pub const BITRATE_MIN: u32 = 500_000;
+/// Bounds for plugin-overridden stream encoder bitrates (`EquibopStreamFixes`).
+pub const BITRATE_OVERRIDE_MIN: u32 = 10_000;
+pub const BITRATE_OVERRIDE_MAX: u32 = 40_000_000;
 
 /// A picker resolution: the capture's height, or the source's own size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +43,9 @@ pub enum Resolution {
     P1080,
     P1440,
     Source,
+    /// Not in the pinned client: a height off the official table (gravecord's LimitlessScreenshare plugin). The
+    /// official ladder has no pair for it, so [`Settings::new`] refuses it; [`Settings::unlocked`] takes it.
+    Custom(u32),
 }
 
 impl Resolution {
@@ -57,6 +65,7 @@ impl Resolution {
             Self::P1080 => 1080,
             Self::P1440 => 1440,
             Self::Source => 0,
+            Self::Custom(height) => height,
         }
     }
 
@@ -137,8 +146,9 @@ pub fn preset_box(resolution: Resolution) -> Option<(u32, u32)> {
 /// The capture size for a choice from a source of `source_width` x `source_height`: the source scaled down, keeping
 /// its aspect ratio, until it fits the preset's [`preset_box`] (or 4K for the source's own size), both sides rounded
 /// to even. A source wider than 16:9 is limited by the box's width, so a 3440x1440 window at 1080p sends 1920x804, as
-/// the official encoder does, not 2580x1080. `None` when the source is unknown or shorter than the preset: nothing is
-/// upscaled.
+/// the official encoder does, not 2580x1080. The box is a ceiling, as `setGoLiveSource` hands it to the encoder
+/// (`maxResolution`): a source that already fits is sent at its own size, never upscaled, so a 1920x1040 window at
+/// 1080p goes out sharp at 1920x1040, not scaled down to the next preset. `None` when the source is unknown.
 pub fn output_size(
     resolution: Resolution,
     source_width: u32,
@@ -149,6 +159,11 @@ pub fn output_size(
     }
     let (width, height) = match preset_box(resolution) {
         None => (source_width, source_height),
+        Some((box_width, box_height))
+            if source_width <= box_width && source_height <= box_height =>
+        {
+            (source_width, source_height)
+        }
         Some((box_width, box_height)) => {
             let (sw, sh) = (u64::from(source_width), u64::from(source_height));
             let (bw, bh) = (u64::from(box_width), u64::from(box_height));
@@ -211,6 +226,18 @@ pub enum SourceId {
     Window(u64),
 }
 
+/// Optional stream encoder and rate overrides configured by plugins.
+///
+/// Leaving every field at its default preserves the pinned client's behavior identically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    pub min_bitrate: Option<u32>,
+    pub max_bitrate: Option<u32>,
+    pub start_bitrate: Option<u32>,
+    pub keyframe_interval_ms: Option<u64>,
+    pub prevent_frame_drop: bool,
+}
+
 /// One share. Build it with [`Settings::new`] and check it with [`Settings::validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -224,6 +251,10 @@ pub struct Settings {
     pub cursor: bool,
     /// Share system audio with the screen; never the microphone.
     pub audio: bool,
+    /// What the stream says it sends at most (`maxResolution` of the stream parameters): the preset's
+    /// [`preset_box`], or `None` for the source's own size (`type: "source"`, 0 x 0).
+    pub max_resolution: Option<(u32, u32)>,
+    pub overrides: Overrides,
 }
 
 impl Settings {
@@ -248,6 +279,41 @@ impl Settings {
             bitrate: max_bitrate(resolution, fps),
             cursor,
             audio,
+            max_resolution: preset_box(resolution),
+            overrides: Overrides::default(),
+        })
+    }
+
+    /// Settings for any resolution and frame rate the encoder takes, off the official table too (at most
+    /// [`MAX_FPS`], never upscaled, at most 4K). `None` when the pair does not fit the source.
+    pub fn unlocked(
+        source: &super::Source,
+        resolution: Resolution,
+        fps: u32,
+        cursor: bool,
+        audio: bool,
+    ) -> Option<Self> {
+        if !(1..=MAX_FPS).contains(&fps) {
+            return None;
+        }
+        let (width, height) = output_size(resolution, source.width, source.height)?;
+        Some(Self {
+            source: source.id,
+            width,
+            height,
+            fps,
+            bitrate: max_bitrate(resolution, fps),
+            cursor,
+            audio,
+            max_resolution: preset_box(resolution),
+            overrides: Overrides::default(),
+        })
+    }
+
+    /// The lower bitrate bound for this share (`BITRATE_MIN` unless overridden).
+    pub fn effective_min_bitrate(&self) -> u32 {
+        self.overrides.min_bitrate.map_or(BITRATE_MIN, |bps| {
+            bps.clamp(BITRATE_OVERRIDE_MIN, BITRATE_OVERRIDE_MAX)
         })
     }
 
@@ -265,18 +331,23 @@ impl Settings {
         {
             return bad("size must be even and between 2x2 and 3840x2160");
         }
-        if !FRAME_RATES.contains(&self.fps) {
-            return bad("frame rate must be 5, 15, 30 or 60");
+        // The picker's rates, or any up to MAX_FPS for an unlocked share.
+        if !(1..=MAX_FPS).contains(&self.fps) {
+            return bad("frame rate must be between 1 and 240");
         }
-        if !(BITRATE_MIN..=BITRATE_HIGH).contains(&self.bitrate) {
-            return bad("bitrate must be between 500 kb/s and 9 Mb/s");
+        let floor = self.effective_min_bitrate().min(BITRATE_MIN);
+        let ceiling = self.overrides.max_bitrate.map_or(BITRATE_HIGH, |cap| {
+            cap.clamp(BITRATE_HIGH, BITRATE_OVERRIDE_MAX)
+        });
+        if !(floor..=ceiling).contains(&self.bitrate) {
+            return bad("bitrate out of bounds");
         }
         Ok(())
     }
 
     /// A requested transport rate held to this share's bounds.
     pub fn clamp_bitrate(&self, requested: u32) -> u32 {
-        requested.clamp(BITRATE_MIN, self.bitrate)
+        requested.clamp(self.effective_min_bitrate().min(self.bitrate), self.bitrate)
     }
 }
 
@@ -383,8 +454,25 @@ mod tests {
             output_size(Resolution::P1440, 7000, 1500),
             Some((2560, 548))
         );
+        // A source inside the box goes at its own size: nothing is upscaled and nothing is scaled down a step.
         assert_eq!(output_size(Resolution::P1080, 1280, 720), Some((1280, 720)));
-        assert_eq!(output_size(Resolution::P1080, 1308, 662), Some((1308, 662)));
+        assert_eq!(
+            output_size(Resolution::P1080, 1920, 1040),
+            Some((1920, 1040))
+        );
+        assert_eq!(
+            output_size(Resolution::P1440, 2560, 1392),
+            Some((2560, 1392))
+        );
+        assert_eq!(
+            output_size(Resolution::P1440, 1921, 1081),
+            Some((1920, 1080))
+        );
+        // Taller than the box but narrower: the height decides.
+        assert_eq!(
+            output_size(Resolution::P1080, 1280, 1200),
+            Some((1152, 1080))
+        );
         assert_eq!(
             output_size(Resolution::Source, 1281, 721),
             Some((1280, 720))
@@ -419,13 +507,30 @@ mod tests {
             (1920, 1080, 60, 9_000_000)
         );
         settings.validate().unwrap();
+        // The stream names the preset's box, not the letterboxed size, and no box for the source's own size.
+        assert_eq!(settings.max_resolution, Some((1920, 1080)));
+        let ultrawide =
+            Settings::new(&display(3440, 1440), Resolution::P1080, 60, true, false).unwrap();
+        assert_eq!(
+            (ultrawide.width, ultrawide.height, ultrawide.max_resolution),
+            (1920, 804, Some((1920, 1080)))
+        );
+        let source =
+            Settings::new(&display(2560, 1440), Resolution::Source, 60, true, false).unwrap();
+        assert_eq!(
+            (source.width, source.height, source.max_resolution),
+            (2560, 1440, None)
+        );
         assert_eq!(settings.clamp_bitrate(100_000), BITRATE_MIN);
         assert_eq!(settings.clamp_bitrate(20_000_000), 9_000_000);
         assert_eq!(settings.clamp_bitrate(2_000_000), 2_000_000);
-        // 5 fps at 1080p is not offered; a preset larger than the source sends the source at its own size.
+        // 5 fps at 1080p is not offered. A preset larger than the source sends the source as it is, naming the box.
         assert!(Settings::new(&display(2560, 1440), Resolution::P1080, 5, true, false).is_none());
         let small = Settings::new(&display(1280, 720), Resolution::P1080, 30, true, false).unwrap();
-        assert_eq!((small.width, small.height), (1280, 720));
+        assert_eq!(
+            (small.width, small.height, small.max_resolution),
+            (1280, 720, Some((1920, 1080)))
+        );
     }
 
     #[test]
@@ -438,6 +543,8 @@ mod tests {
             bitrate: 3_500_000,
             cursor: true,
             audio: true,
+            max_resolution: Some((1280, 720)),
+            overrides: Overrides::default(),
         };
         good.validate().unwrap();
         let bad = [
@@ -466,8 +573,8 @@ mod tests {
                 height: 2162,
                 ..good
             },
-            Settings { fps: 24, ..good },
-            Settings { fps: 120, ..good },
+            Settings { fps: 0, ..good },
+            Settings { fps: 241, ..good },
             Settings {
                 bitrate: 499_999,
                 ..good
@@ -492,6 +599,29 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_settings_take_any_height_and_rate_the_encoder_does() {
+        let source = display(1920, 1080);
+        // Off the official table: refused by `new`, taken by `unlocked`.
+        assert!(Settings::new(&source, Resolution::Custom(900), 90, true, false).is_none());
+        let custom = Settings::unlocked(&source, Resolution::Custom(900), 90, true, false).unwrap();
+        assert_eq!((custom.width, custom.height, custom.fps), (1600, 900, 90));
+        assert_eq!(custom.bitrate, BITRATE_HIGH);
+        custom.validate().unwrap();
+        // An official height at a rate the picker does not list.
+        let rate = Settings::unlocked(&source, Resolution::P720, 24, true, false).unwrap();
+        assert_eq!(
+            (rate.width, rate.height, rate.fps, rate.bitrate),
+            (1280, 720, 24, BITRATE_STANDARD)
+        );
+        // Never upscaled, never past MAX_FPS.
+        let taller =
+            Settings::unlocked(&source, Resolution::Custom(1440), 30, true, false).unwrap();
+        assert_eq!((taller.width, taller.height), (1920, 1080));
+        assert!(Settings::unlocked(&source, Resolution::P720, MAX_FPS + 1, true, false).is_none());
+        assert_eq!(Resolution::from_height(900), None);
+    }
+
+    #[test]
     fn software_encoder_restarts_only_on_large_rate_moves() {
         assert!(software_rate_change(1_000_000, 850_000));
         assert!(!software_rate_change(1_000_000, 900_000));
@@ -500,5 +630,28 @@ mod tests {
         assert_eq!(Resolution::from_height(1080), Some(Resolution::P1080));
         assert_eq!(Resolution::from_height(0), Some(Resolution::Source));
         assert_eq!(Resolution::from_height(900), None);
+    }
+
+    #[test]
+    fn overrides_expand_bitrate_bounds_when_set_and_keep_defaults_when_unset() {
+        let source = display(1920, 1080);
+        let mut settings = Settings::new(&source, Resolution::P1080, 60, true, false).unwrap();
+        assert_eq!(settings.effective_min_bitrate(), BITRATE_MIN);
+        assert_eq!(settings.clamp_bitrate(100_000), BITRATE_MIN);
+
+        settings.bitrate = 25_000_000;
+        assert!(settings.validate().is_err());
+
+        settings.overrides = Overrides {
+            min_bitrate: Some(250_000),
+            max_bitrate: Some(25_000_000),
+            start_bitrate: Some(12_000_000),
+            keyframe_interval_ms: Some(1000),
+            prevent_frame_drop: true,
+        };
+        settings.validate().unwrap();
+        assert_eq!(settings.effective_min_bitrate(), 250_000);
+        assert_eq!(settings.clamp_bitrate(100_000), 250_000);
+        assert_eq!(settings.clamp_bitrate(30_000_000), 25_000_000);
     }
 }

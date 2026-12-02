@@ -38,7 +38,7 @@ if [ ! -f "$REPO/Cargo.toml" ] || [ ! -d "$REPO/vendor/zed/crates/gpui" ]; then
     echo "build-gravecord.sh: $REPO is not a gravecord checkout with vendor/zed in place" >&2
     exit 2
 fi
-if [ -n "$(git -C "$REPO/vendor/zed" status --porcelain -- crates/gpui_windows/src/directx_renderer.rs)" ]; then :; else
+if ! git -C "$REPO/vendor/zed" apply --reverse --check "$HERE/patches/gpui-runtime-shaders.patch" 2>/dev/null; then
     if ! git -C "$REPO/vendor/zed" apply --check "$HERE/patches/gpui-runtime-shaders.patch" 2>/dev/null; then
         echo "build-gravecord.sh: patches/gpui-runtime-shaders.patch does not apply to vendor/zed" >&2
         exit 2

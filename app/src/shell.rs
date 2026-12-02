@@ -43,7 +43,7 @@ pub struct Shell {
     _pump: Option<Task<()>>,
     _art: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
-    /// Capture builds never touch the credential store: a run with a test account must not drop the owner's login.
+    /// Capture builds never touch the credential store: a run with a test account must not drop the user's login.
     persist: bool,
     /// The next session replaces another account's: its main view announces the switch.
     switched: bool,
@@ -115,13 +115,13 @@ impl Shell {
         }
     }
 
-    /// What reaches the main view from the network task.
-    fn route(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+    /// What reaches the main view from the network task. Returns `false` when the session or app ended.
+    fn route(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Quit is not a main-view matter: the tray menu and the installer's quit request must work from the login
         // screen and while a session is still starting, where the main view does not exist to act on it.
         if quits_from_any_screen(&update) {
             cx.quit();
-            return;
+            return false;
         }
         // Whether the start cache's key (the account read from the login) is READY's account. Only the answer is
         // kept, never the id: a token of another shape would make every start a cold one without this saying so.
@@ -144,15 +144,32 @@ impl Shell {
                 debug!("the stored login is dead");
                 root.update(cx, |root, cx| root.leave_for_logout(cx));
                 self.end_session(false, window, cx);
+                false
             }
-            (Update::TokenRenewed(token), Screen::Main(_)) => self.adopt_token(token),
+            (Update::TokenRenewed(token), Screen::Main(_)) => {
+                self.adopt_token(token);
+                true
+            }
+            (Update::Tray(action), Screen::Main(root)) => {
+                root.update(cx, |root, cx| {
+                    root.update(Update::Tray(action), cx);
+                    if root.tray_action_opened_dialog(action) {
+                        crate::notifications::restore_window(window);
+                    }
+                });
+                true
+            }
             (update, Screen::Main(root)) => {
-                if matches!(&update, Update::NotificationClicked(_)) {
+                if matches!(
+                    &update,
+                    Update::NotificationClicked(_) | Update::Rpc(dc_rpc::Event::InviteBrowser { .. })
+                ) {
                     crate::notifications::restore_window(window);
                 }
                 root.update(cx, |root, cx| root.update(update, cx));
+                true
             }
-            _ => {}
+            _ => true,
         }
     }
 
@@ -223,6 +240,7 @@ impl Shell {
                 RootEvent::AccountSeen(id) => this.keep_account_token(*id),
                 RootEvent::AccountRemoved(id) => this.forget_account_token(*id),
                 RootEvent::SwitchAccount(id) => this.switch_account(*id, window, cx),
+                RootEvent::AddAccount => this.add_account(window, cx),
                 RootEvent::LogOut => {
                     if !crate::inert::skip("log out") {
                         crate::ui::start_cache::forget();
@@ -233,9 +251,23 @@ impl Shell {
         ];
         self.screen = Screen::Main(root);
         self._pump = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(update) = update_rx.recv().await {
+            while let Some(first) = update_rx.recv().await {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(first);
+                while batch.len() < 64 {
+                    match update_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
                 if this
-                    .update_in(cx, |this, window, cx| this.route(update, window, cx))
+                    .update_in(cx, |this, window, cx| {
+                        for update in batch {
+                            if !this.route(update, window, cx) {
+                                break;
+                            }
+                        }
+                    })
                     .is_err()
                 {
                     return;
@@ -277,7 +309,47 @@ impl Shell {
         #[cfg(target_os = "linux")]
         crate::ui::stop_omarchy_theme();
         crate::ui::set_theme(dc_tokens::Theme::Darker);
+        let login = self.new_login(offline, cx);
+        login.update(cx, |login, cx| login.focus_first(window, cx));
+        self._subscriptions =
+            vec![
+                cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
+                    LoginEvent::Success(token) => this.signed_in(token.clone(), window, cx),
+                }),
+            ];
+        self.load_art(&login, cx);
+        self.screen = Screen::Login(login);
+        self._pump = None;
+        cx.notify();
+    }
+
+    /// The login screen's pictures (the artwork, the QR code's logo): from the CDN once, then from disk.
+    fn load_art(&mut self, login: &Entity<LoginView>, cx: &mut Context<Self>) {
+        let (art_tx, mut art_rx) = mpsc::unbounded_channel();
+        if let Ok(client) = dc_http::Client::new(Token::new(""), Identity::new()) {
+            self.handle.spawn(async move {
+                let _ = art_tx.send(login_art::load(&client).await);
+            });
+        }
+        let view = login.downgrade();
+        self._art = Some(cx.spawn(async move |_, cx| {
+            if let Some(bytes) = art_rx.recv().await {
+                let art = Art::from_bytes(bytes);
+                let _ = view.update(cx, |login, cx| login.set_art(art, cx));
+            }
+        }));
+    }
+
+    /// A login screen with its own auth controller and avatar fetcher. `offline` starts no controller.
+    fn new_login(&mut self, offline: bool, cx: &mut Context<Self>) -> Entity<LoginView> {
         // The controller spawns its tasks on the current runtime.
+        if !offline {
+            // What the login page's profile carries from earlier launches: its installation id and Discord's cookies.
+            crate::net::load_installation_id();
+            if let Some(dir) = crate::storage::data_dir() {
+                dc_http::chromium::keep_cookies_in(dir.join("cookies.json"));
+            }
+        }
         let guard = self.handle.enter();
         let started = (!offline).then(|| dc_auth::spawn(dc_auth::Config::pinned()));
         drop(guard);
@@ -298,7 +370,7 @@ impl Shell {
         let client = dc_http::Client::new(Token::new(""), Identity::new())
             .ok()
             .map(std::sync::Arc::new);
-        if let Some(client) = client.clone() {
+        if let Some(client) = client {
             self.handle.spawn(async move {
                 while let Some((user, hash)) = avatar_request_rx.recv().await {
                     if let Some(bytes) = login_art::avatar(&client, &user, &hash).await {
@@ -307,32 +379,41 @@ impl Shell {
                 }
             });
         }
-        let login =
-            cx.new(|cx| LoginView::new(commands, events, Some((avatar_request_tx, avatar_rx)), cx));
-        login.update(cx, |login, cx| login.focus_first(window, cx));
-        self._subscriptions =
-            vec![
-                cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
-                    LoginEvent::Success(token) => this.signed_in(token.clone(), window, cx),
-                }),
-            ];
-        // The artwork comes from the CDN once, then from disk.
-        let (art_tx, mut art_rx) = mpsc::unbounded_channel();
-        if let Some(client) = client {
-            self.handle.spawn(async move {
-                let _ = art_tx.send(login_art::load(&client).await);
-            });
+        cx.new(|cx| LoginView::new(commands, events, Some((avatar_request_tx, avatar_rx)), cx))
+    }
+
+    /// The Add Account dialog opened (module 365225): a login screen drawn inside it. Its success switches to the new
+    /// account as `switchAccountToken` does: this session ends without retiring its token (kept under its account
+    /// for Switch Accounts), and one opens with the new token. An inert run makes the form with no controller, so
+    /// nothing it does reaches Discord.
+    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Main(root) = &self.screen else {
+            return;
+        };
+        let root = root.clone();
+        let login = self.new_login(crate::inert::on(), cx);
+        login.update(cx, |login, _| login.embed());
+        self.load_art(&login, cx);
+        self._subscriptions.push(
+            cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
+                LoginEvent::Success(token) => this.added_account(token.clone(), window, cx),
+            }),
+        );
+        root.update(cx, |root, cx| root.set_add_account_login(login, cx));
+    }
+
+    /// The Add Account dialog signed in: the new account's session replaces this one.
+    fn added_account(&mut self, token: Token, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::inert::skip("add account") {
+            return;
         }
-        let view = login.clone();
-        self._art = Some(cx.spawn(async move |_, cx| {
-            if let Some(bytes) = art_rx.recv().await {
-                let art = Art::from_bytes(bytes);
-                view.update(cx, |login, cx| login.set_art(art, cx));
-            }
-        }));
-        self.screen = Screen::Login(login);
+        if let Some(session) = self.session.take() {
+            session.abort();
+        }
         self._pump = None;
-        cx.notify();
+        crate::ui::start_cache::forget();
+        self.switched = true;
+        self.signed_in(token, window, cx);
     }
 
     /// The signed in account's token goes into its own credential entry, so Switch Accounts can come back to it.
@@ -402,6 +483,7 @@ impl Shell {
     }
 
     fn signed_in(&mut self, token: Token, window: &mut Window, cx: &mut Context<Self>) {
+        debug!("signed in from the login screen, starting the session");
         if self.persist {
             let store = self.store.clone();
             let saved = token.clone();

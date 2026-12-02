@@ -690,14 +690,18 @@ impl Root {
                 }));
                 cx.notify();
             });
+            let (override_gallery, override_sort) =
+                super::plugin_hooks::override_forum_defaults::forum_defaults()
+                    .map_or((None, None), |(gallery, sort)| (Some(gallery), Some(sort)));
             entry.insert(Forum {
                 field,
                 _events: events,
                 debounce: None,
                 query: String::new(),
                 generation: 0,
-                sort: channel.default_sort_order.unwrap_or(0),
-                gallery: channel.is_media() || channel.default_forum_layout == 2,
+                sort: override_sort.unwrap_or(channel.default_sort_order.unwrap_or(0)),
+                gallery: override_gallery
+                    .unwrap_or(channel.is_media() || channel.default_forum_layout == 2),
                 tags: BTreeSet::new(),
                 match_all: false,
                 guidelines: false,
@@ -1007,7 +1011,7 @@ impl Root {
         let mut runs = Vec::new();
         for span in dc_markdown::inline(content) {
             let start = text.len();
-            text.push_str(&span.text.replace(['\r', '\n'], " "));
+            text.push_str(&span.source().replace(['\r', '\n'], " "));
             let style = span.style;
             let mut run = gpui::HighlightStyle::default();
             if style.bold {
@@ -1373,13 +1377,16 @@ impl Root {
                                                     .flex()
                                                     .flex_none()
                                                     .font_weight(FontWeight(600.))
-                                                    .child(self.anchor_probe(author_anchor))
                                                     .child(
                                                         div()
+                                                            .id(SharedString::from(format!(
+                                                                "{author_anchor}-name"
+                                                            )))
                                                             .text_color(author_color)
                                                             .hover(|s| s.underline())
                                                             .child(name_element),
                                                     )
+                                                    .child(self.anchor_probe(author_anchor))
                                                     .child(
                                                         div()
                                                             .text_color(color("--text-default"))
@@ -2812,16 +2819,31 @@ impl Root {
                             .child(list)
                             .child(super::settings::auto_scrollbar(scroll.clone())),
                     )
-                    .when(show_members, |row| {
-                        row.child(
-                            div()
-                                .w(px(1.))
+                    .when_some(
+                        super::motion::side_panel::step(
+                            super::motion::side_panel::Slot::ForumMembers,
+                            show_members,
+                            1. + self.member_list_width(),
+                        ),
+                        |row, frame| {
+                            let panel = div()
                                 .flex_none()
+                                .w(px(frame.full_width))
                                 .h_full()
-                                .bg(color("--background-mod-subtle")),
-                        )
-                        .child(self.member_panel(cx))
-                    }),
+                                .flex()
+                                .flex_row()
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .flex_none()
+                                        .h_full()
+                                        .bg(color("--background-mod-subtle")),
+                                )
+                                .child(self.member_panel(cx))
+                                .into_any_element();
+                            row.child(super::motion::side_panel::wrap(frame, panel))
+                        },
+                    ),
             );
         content.into_any_element()
     }

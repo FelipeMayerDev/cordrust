@@ -31,7 +31,7 @@ use std::{
 /// behind.
 const STREAM_AUDIO_FRAMES: usize = 6;
 /// RMS (about -50 dBFS) from which a mixed voice frame counts as someone speaking, for stream attenuation. The
-/// official engine's compressor is native code; this threshold is ours (BLOCKED.md, stream attenuation).
+/// official engine's compressor is native code; this threshold is ours.
 #[cfg(test)]
 const VOICE_AUDIBLE: f32 = 0.003;
 
@@ -53,6 +53,8 @@ pub struct RemoteFrame {
     pub user: u64,
     pub source: VideoSource,
     pub picture: dc_media::Picture,
+    /// What the samples mean, as the stream's SPS declares it (BT.601 limited range when it declares nothing).
+    pub colour: dc_media::Colour,
 }
 
 /// Receives decoded pictures on a decoder thread. It must return quickly and never block.
@@ -119,6 +121,16 @@ impl VideoHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Shows a locally captured camera picture in the call's camera tile.
+    pub fn camera_picture(&self, user: u64, picture: dc_media::Picture) {
+        self.deliver(RemoteFrame {
+            user,
+            source: VideoSource::Camera,
+            picture,
+            colour: dc_media::Colour::default(),
+        });
     }
 
     pub(crate) fn deliver(&self, frame: RemoteFrame) {
@@ -402,6 +414,7 @@ mod tests {
             user: 1,
             source: VideoSource::Camera,
             picture,
+            colour: dc_media::Colour::default(),
         };
         hub.deliver(frame.clone());
         assert!(!hub.has_sink());

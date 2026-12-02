@@ -8,7 +8,7 @@
 
 mod create;
 mod detail;
-mod list;
+pub(super) mod list;
 mod menu;
 pub(super) mod pickers;
 mod prompt;
@@ -205,6 +205,7 @@ impl Root {
                     .child(icon("events", 20., "--channels-default"))
                     .child(
                         div()
+                            .id("guild-events-row-name")
                             .flex_1()
                             .truncate()
                             .text_size(px(16.))
@@ -220,18 +221,25 @@ impl Root {
                             })
                             .child(label),
                     )
-                    .when(event_mentions > 0, |this| {
-                        this.child(super::unread_badges::number(
-                            event_mentions,
-                            "--background-feedback-notification",
-                            None,
-                        ))
-                    }),
+                    .children(super::unread_badges::animated_number(
+                        super::motion::key(&("guild-events-badge", self.guild.unwrap_or(0))),
+                        event_mentions,
+                        "--background-feedback-notification",
+                        None,
+                    )),
             )
             .into_any_element()
     }
 
     /// Opens the Events modal of the current server and asks for its events (`getGuildEventsForCurrentUser`).
+    /// Capture only: the server of the open Events modal and the event whose details show.
+    #[cfg(feature = "capture")]
+    pub(super) fn events_open(&self) -> Option<(Id, Option<Id>)> {
+        self.guild_events
+            .as_ref()
+            .map(|open| (open.guild, open.detail.as_ref().map(|detail| detail.event)))
+    }
+
     pub(super) fn open_guild_events(&mut self, cx: &mut Context<Self>) {
         let Some(guild) = self.guild else {
             return;

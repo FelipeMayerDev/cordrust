@@ -3,24 +3,36 @@
 //! read once and written through on every change. Never holds tokens.
 //!
 //! Capture runs (`--capture`, or a build with the `capture` feature: the parity harness) keep theirs at
-//! `%LOCALAPPDATA%\gravecord-capture\storage.json`, so tests never read or change the owner's settings, and they
+//! `%LOCALAPPDATA%\gravecord-capture\storage.json`, so tests never read or change the user's settings, and they
 //! do not write it either unless the run sets `GRAVECORD_STORAGE_WRITE=1`.
 
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-/// The folder under `%LOCALAPPDATA%` that holds the storage file.
-fn folder(capture: bool) -> &'static str {
+/// The folder under `%LOCALAPPDATA%` that holds the storage file: `gravecord-<profile>` for a profile that
+/// `GRAVECORD_PROFILE` names (`dc_auth::credentials::profile`), which also keeps its own login entry.
+fn folder(capture: bool, profile: Option<&str>) -> String {
     if capture {
-        "gravecord-capture"
+        "gravecord-capture".to_owned()
     } else {
-        "gravecord"
+        dc_auth::credentials::service_for(profile)
     }
 }
 
+#[cfg(test)]
 fn file_in(local_app_data: &Path, capture: bool) -> PathBuf {
-    local_app_data.join(folder(capture)).join("storage.json")
+    local_app_data
+        .join(folder(capture, dc_auth::credentials::profile()))
+        .join("storage.json")
+}
+
+/// This run keeps a separate profile (`GRAVECORD_PROFILE`): it leaves what belongs to the install alone, such as
+/// the Open on Startup entry.
+pub fn is_profile_run() -> bool {
+    dc_auth::credentials::profile().is_some()
 }
 
 /// This run is a harness run: the `capture` feature, or `--capture <png>` on the command line.
@@ -34,24 +46,51 @@ pub fn settings_writes_blocked() -> bool {
     cfg!(feature = "capture") && std::env::var_os("GRAVECORD_NO_SETTINGS_WRITE").is_some()
 }
 
-/// The data folder this run keeps its files in: `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`) on
-/// Windows, `$XDG_DATA_HOME/gravecord` (`~/.local/share`) elsewhere.
-pub fn data_dir() -> Option<PathBuf> {
-    base().map(|dir| dir.join(folder(is_capture_run())))
-}
-
-/// The folder a run's files live under, above the run's own folder.
-fn base() -> Option<PathBuf> {
+/// The per-user folder the data folder sits in: `%LOCALAPPDATA%` on Windows; elsewhere `$XDG_CONFIG_HOME`, else
+/// `~/.config`, where Electron keeps the official client's data on Linux.
+pub fn local_app_data() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("XDG_DATA_HOME")
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .or_else(|| home_dir().map(|home| home.join(".config")))
     }
+}
+
+/// The user's home folder: `%USERPROFILE%` on Windows, `$HOME` elsewhere.
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// `%LOCALAPPDATA%\gravecord` (or `gravecord-capture`): where this run keeps its files.
+pub fn data_dir() -> Option<PathBuf> {
+    let name = folder(is_capture_run(), dc_auth::credentials::profile());
+    #[cfg(target_os = "linux")]
+    {
+        let previous = std::env::var_os("XDG_DATA_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|home| home.join(".local/share")))
+            .map(|dir| dir.join(&name));
+        if let Some(previous) = previous.filter(|dir| dir.join("storage.json").is_file()) {
+            return Some(previous);
+        }
+    }
+    local_app_data().map(|dir| dir.join(name))
 }
 
 /// Where the start cache and the picture cache live: the data folder, or in a capture build the folder
@@ -154,7 +193,7 @@ mod tests {
         assert_ne!(owner, harness);
         assert!(
             !harness.starts_with(owner.parent().unwrap()),
-            "the capture folder is not inside the owner's"
+            "the capture folder is not inside the user's"
         );
     }
 

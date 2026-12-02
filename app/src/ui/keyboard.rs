@@ -616,6 +616,10 @@ pub(super) fn lookup(keystroke: &Keystroke) -> Option<Hit> {
         .filter(|entry| entry.availability == Availability::Active)
         .find_map(|entry| {
             entry.binds.iter().find_map(|bind| {
+                // Not in the pinned client: NoF1 (Vencord `src/plugins/noF1`) drops F1 from TOGGLE_HELP's binds.
+                if *bind == "f1" && entry.action == A::ToggleHelp && crate::plugin_on!("NoF1") {
+                    return None;
+                }
                 parse(bind)
                     .filter(|combo| combo.matches(keystroke))
                     .map(|_| Hit { entry, bind })
@@ -871,6 +875,47 @@ mod tests {
             route(&stroke("ctrl-shift-m"), modal),
             Route::Global(hit) if hit.entry.action == Action::ToggleMute
         ));
+    }
+
+    /// A field inside a dialog (Add Account's login, Create Channel's name, a report form, the MFA code): the
+    /// dialog's route never swallows the key and never sends it to the composer, so the field's own input handler
+    /// gets it.
+    #[test]
+    fn a_field_inside_a_dialog_keeps_its_typing() {
+        let field_in_dialog = Facts {
+            modal: true,
+            typing: true,
+            ..Facts::default()
+        };
+        for key in [
+            "a",
+            "shift-a",
+            "1",
+            "@",
+            "space",
+            "backspace",
+            "delete",
+            "left",
+            "home",
+            "enter",
+            "tab",
+        ] {
+            assert!(
+                matches!(route(&stroke(key), field_in_dialog), Route::Overlay),
+                "{key}"
+            );
+        }
+        let field_in_layer = Facts {
+            layers: true,
+            typing: true,
+            ..Facts::default()
+        };
+        for key in ["a", "space", "backspace"] {
+            assert!(
+                matches!(route(&stroke(key), field_in_layer), Route::Input),
+                "{key}"
+            );
+        }
     }
 
     #[test]

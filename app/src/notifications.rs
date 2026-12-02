@@ -47,8 +47,13 @@ impl SoundThrottle {
 }
 
 /// The application identity, from the one file the installer's shortcut uses as well.
+#[cfg(any(windows, test))]
 #[path = "../../crates/dc-setup/src/app_id.rs"]
 mod app_id;
+#[cfg(windows)]
+pub(crate) mod call_toolbar;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 pub(crate) mod native_icon;
 #[cfg(windows)]
@@ -57,8 +62,11 @@ pub(crate) mod taskbar;
 mod window_hook;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
 pub use app_id::APP_ID;
 
+// Elsewhere the capture check is all there is, and its `return` ends the body.
+#[cfg_attr(not(windows), allow(clippy::needless_return))]
 pub fn configure_process() {
     if storage::is_capture_run() {
         return;
@@ -119,6 +127,8 @@ pub(super) enum Command {
     Badge(i64, crate::branding::IconSet),
     Flash(bool),
     TaskbarReady,
+    #[cfg(windows)]
+    CallButtonsChanged,
 }
 
 pub struct Runtime {
@@ -129,12 +139,16 @@ pub struct Runtime {
     binding: Option<window_hook::Binding>,
     #[cfg(windows)]
     taskbar_generation: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(windows)]
+    call_buttons: std::sync::Arc<Mutex<call_toolbar::Buttons>>,
 }
 impl Runtime {
     pub fn new(updates: UnboundedSender<Update>) -> Self {
         let capture = storage::is_capture_run();
         #[cfg(windows)]
         let taskbar_generation = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(windows)]
+        let call_buttons = std::sync::Arc::new(Mutex::new(call_toolbar::Buttons::default()));
         if capture {
             return Self {
                 sender: None,
@@ -144,15 +158,19 @@ impl Runtime {
                 binding: None,
                 #[cfg(windows)]
                 taskbar_generation,
+                #[cfg(windows)]
+                call_buttons,
             };
         }
         let (sender, receiver) = sync_channel(20);
         #[cfg(windows)]
         let worker_generation = taskbar_generation.clone();
         #[cfg(windows)]
+        let worker_buttons = call_buttons.clone();
+        #[cfg(windows)]
         if std::thread::Builder::new()
             .name("gravecord-notifications".to_owned())
-            .spawn(move || windows::run(receiver, updates, worker_generation))
+            .spawn(move || windows::run(receiver, updates, worker_generation, worker_buttons))
             .is_err()
         {
             tracing::warn!("could not start the notification worker");
@@ -164,9 +182,24 @@ impl Runtime {
                 binding: None,
                 #[cfg(windows)]
                 taskbar_generation,
+                #[cfg(windows)]
+                call_buttons,
             };
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if std::thread::Builder::new()
+            .name("gravecord-notifications".to_owned())
+            .spawn(move || linux::run(receiver, updates))
+            .is_err()
+        {
+            tracing::warn!("could not start the notification worker");
+            return Self {
+                sender: None,
+                capture,
+                badge: None,
+            };
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (receiver, updates);
         Self {
             sender: Some(sender),
@@ -176,6 +209,8 @@ impl Runtime {
             binding: None,
             #[cfg(windows)]
             taskbar_generation,
+            #[cfg(windows)]
+            call_buttons,
         }
     }
     pub fn attach(&mut self, window: &gpui::Window) {
@@ -195,6 +230,18 @@ impl Runtime {
         }
         #[cfg(not(windows))]
         let _ = window;
+    }
+    #[cfg(windows)]
+    pub fn call_buttons(&self, voice: crate::tray::Voice) {
+        if let Some(sender) = &self.sender {
+            let buttons = call_toolbar::Buttons::from_voice(voice);
+            let mut desired = self.call_buttons.lock().unwrap();
+            if *desired != buttons {
+                *desired = buttons;
+                // A full queue already guarantees the worker will check the latest state.
+                let _ = sender.try_send(Command::CallButtonsChanged);
+            }
+        }
     }
     pub fn badge(&mut self, count: i64) {
         let set = crate::branding::selected();

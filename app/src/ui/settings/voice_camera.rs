@@ -99,7 +99,7 @@ impl Root {
         // The stored Video Background is on the engine before the camera opens.
         self.video_background_restore(cx);
         // The call's camera owns the device while it is on.
-        if self.call.as_ref().is_some_and(|call| call.camera) {
+        if self.call.as_ref().is_some_and(|call| call.camera_wanted()) {
             return;
         }
         let devices = dc_voice::camera_devices();
@@ -199,25 +199,47 @@ impl Root {
     pub(super) fn camera_preview_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let test = self.voice.camera.test.as_ref();
         let running = test.is_some();
-        let image = test.and_then(|test| test.image.clone());
+        let in_call = self.call.as_ref().is_some_and(|call| call.camera_wanted());
+        let image = if in_call {
+            self.stores.current_user.as_ref().and_then(|me| {
+                self.video.images.image(&(me.id, dc_voice::VideoSource::Camera)).cloned()
+            })
+        } else {
+            test.and_then(|test| test.image.clone())
+        };
         let message = test.and_then(|test| test.error.clone());
-        let in_call = self.call.as_ref().is_some_and(|call| call.camera);
+        let mut test_button = (!in_call).then(|| {
+            div()
+                .id("camera-test")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.voice.camera.test.is_some() {
+                        this.camera_test_stop(cx);
+                    } else {
+                        this.camera_test_start(cx);
+                    }
+                }))
+                .child(button(
+                    "camera-test-button",
+                    if running { dc_intl::tr("Stop Testing") } else { dc_intl::tr("Test Video") },
+                    if running { ButtonKind::Secondary } else { ButtonKind::Primary },
+                ))
+        });
+        let idle_button = if running { None } else { test_button.take() };
         div()
-            .h(px(236.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .py(px(8.))
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h(px(220.))
+                    .flex_none()
                     .rounded(px(4.))
                     .overflow_hidden()
                     .bg(color("--background-base-low"))
-                    .children(image.map(|image| {
-                        gpui::img(image)
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Contain)
-                    }))
+                    .children(image.map(crate::ui::video_tiles::camera_frame))
                     .children(message.map(|message| {
                         div()
                             .absolute()
@@ -231,42 +253,17 @@ impl Root {
                             .text_color(color("--text-muted"))
                             .child(message)
                     }))
-                    .child(
+                    .children(idle_button.map(|button| {
                         div()
                             .absolute()
                             .inset_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(running, |this| this.items_end().pb(px(16.)))
-                            .when(!in_call, |this| {
-                                this.child(
-                                    div()
-                                        .id("camera-test")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.voice.camera.test.is_some() {
-                                                this.camera_test_stop(cx);
-                                            } else {
-                                                this.camera_test_start(cx);
-                                            }
-                                        }))
-                                        .child(button(
-                                            "camera-test-button",
-                                            if running {
-                                                dc_intl::tr("Stop Testing")
-                                            } else {
-                                                dc_intl::tr("Test Video")
-                                            },
-                                            if running {
-                                                ButtonKind::Secondary
-                                            } else {
-                                                ButtonKind::Primary
-                                            },
-                                        )),
-                                )
-                            }),
-                    ),
+                            .child(button)
+                    })),
             )
+            .children(test_button.map(|button| div().flex().justify_center().child(button)))
             .into_any_element()
     }
 
@@ -473,11 +470,7 @@ impl Root {
             .rounded(px(4.))
             .overflow_hidden()
             .bg(color("--background-base-low"))
-            .children(image.map(|image| {
-                gpui::img(image)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Contain)
-            }))
+            .children(image.map(crate::ui::video_tiles::camera_frame))
             .children(message.map(|message| {
                 div()
                     .absolute()

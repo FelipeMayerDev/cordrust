@@ -25,6 +25,10 @@ code of this repository. If you find something this page does not mention, pleas
 - **What:** Discord's API, its real-time gateway, its CDN and media proxy, and its voice and video servers. These are
   the same services the official app uses, with the same requests.
 - **What travels:** your token goes in the requests that need it (see [Your token](#your-token)).
+- **How it connects:** with the TLS and HTTP/2 handshake of the Chromium inside the official app, so the connection
+  looks like the official app's. The other hosts below get a plain connection instead.
+- **Cookies:** the cookies Discord's servers set (Cloudflare's and Discord's own) are kept in memory while gravecord
+  runs and sent back only to Discord's hosts, as a browser does. They are not written to disk.
 - **Discord's own files:** fonts, interface text, sounds and some artwork come from Discord's servers too, as they do
   in the official app.
 - **Pictures in embeds:** they load through Discord's media proxy. A picture comes straight from its own site only
@@ -81,17 +85,40 @@ Every plugin below is off by default and contacts nothing until you switch it on
 
 | Plugin | Service | What it sends | When |
 | - | - | - | - |
+| FockyTV | The selected FockyTV service (fockytv.felipemayer.com.br or fockytv-insider.felipemayer.com.br), its LiveKit deployment, and peers for P2P sessions. | Screen video and shared audio when going live, camera video when enabled, Discord identifiers for presence and sessions, stream quality and announcement details, and soundboard events on insider. | While the plugin is enabled and when using its call or streaming features. |
 | GlobalBadges | `badges.equicord.org` (address editable), plus the hosts of the badge images it lists | A request for the badge list | While on: at start, then every 30 minutes |
 | UserPFP | UserPFP's list on GitHub Pages and its images on GitHub (address editable), plus image hosts in the list | A request for the list, then the pictures | While on, when a listed person's avatar is shown |
 | USRBG | `usrbg.is-hardly.online` and the image host it names | A request for the list, then banner requests. A banner request contains the Discord user id of the person whose profile you are viewing. | While on, when a listed person's profile or voice tile is shown |
+| Decor | `decor.fieryflames.dev` (address editable) and its picture host `ugc.decor.fieryflames.dev` | The Discord user ids of the people whose avatars are shown, to look up their decorations, then the pictures. After you sign in through Discord's consent screen: the sign-in code, then the service's token with your own decoration changes | While on |
+| Streaks | `streaks.equicord.org` | After you sign in through Discord's consent screen: the sign-in code, then for each DM message the other person's user id, who sent it and your time zone | While on and signed in |
 | Translate+ | Google's translation service (`translate.googleapis.com`); for Toki Pona text, `aiapi.serversmp.xyz`; dictionaries from GitHub | **The text of the message you translate** | Only when you click Translate on a message |
 | GifProviderSwitcher | Tenor or Giphy | Your GIF searches, and which GIF you sent | While on, when you use the GIF picker |
 | MoreCommands | The Dog API, The Cat API, nekos.best, Reddit | A plain request for a random picture, sent as your message | Only when you run those commands |
 | OpenInApp | `spotify.link`, `s.team` and the address they redirect to | A request that follows the short link to find the real one | When you click such a link |
 | BetterActivities | Spotify's image server | Picture requests | While on, when member and DM lists show Spotify activities |
 | ZipPreview | Discord only | A download of the ZIP file, size-capped. A ZIP stored anywhere but Discord is not downloaded. | When you open the preview. For an attachment it asks first, as the original plugin does. |
+| SaveFavoriteGIFs | Hosts of your saved Favorite GIFs | Plain reachability checks with no Discord identity headers | Only when you export working GIFs |
+| Animalese, Equissant, KeyboardSounds, Moyai | `github.com/Equicord/Equibored` (`raw.githubusercontent.com`) | Plain sound file downloads cached locally (no Discord headers) | Only when those plugins are enabled and play a sound |
 | ReverseImageSearch | Google Lens, Yandex, SauceNAO, IQDB, Bing, TinEye, ImgOps | Nothing from the app. It opens your browser with the picture's address. | When you choose it from the menu |
-| FockyTV | The FockyTV server (`fockytv.felipemayer.com.br`, or `fockytv-insider.felipemayer.com.br` by the plugin's Server setting), which hands the media to its LiveKit. Not Discord's hosts: the requests carry none of the client's Discord headers and no token. | **Your Go Live: the screen's pictures and the share's sound**, the same ones Discord's viewers get. Your Discord username, twice: as the live's name on the server, and as the session's key. Once the live is up, the voice channel's id, the live's title, the name of the window or screen and a small picture of it, for the server's bot to post in that channel; and the height and frame rate you share at, for other plugins to show. On the insider channel, the live's watch room hears the soundboard you play: a sound's CDN id and how loud you play it, with your Discord id as the room's nick; and the room can tell you a sound, which the app plays if its member is in your call. | While on, whenever you go live, until you stop. A live in a DM call sends no announcement. The watch room lasts exactly as long as the live. |
+| Questify | Discord (`discord.com`) and, for Activity achievement quests, `<app_id>.discordsays.com` (through the Chromium client, without your Discord `Authorization` header) | When auto-complete is explicitly unlocked and started (all auto-complete switches are off by default): Quest enrollment (`POST /quests/{id}/enroll`), video progress (`POST /quests/{id}/video-progress`), play/stream heartbeats (`POST /quests/{id}/heartbeat`), and for Activity achievement quests a temporary OAuth2 code (`POST /oauth2/authorize`), activity JWT exchange (`/.proxy/acf/authorize`), progress (`/.proxy/acf/quest/progress`), and grant revocation (`DELETE /oauth2/tokens/{id}`). | Only when Questify is enabled and you unlock and run auto-complete or auto-enrollment |
+| Dearrow | `sponsor.ajay.app`, `dearrow-thumb.ajay.app` | The YouTube video id from the embed (and the replacement thumbnail image fetch) | When a YouTube embed renders while Dearrow is on |
+| GitHubRepos | GitHub (`api.github.com`) | The GitHub username on the user's connected GitHub account | When you view the GitHub tab or profile repositories section |
+| MessageTranslate | Google Translate (`translate.googleapis.com`), DeepL (`api-free.deepl.com` / `api.deepl.com`), Kagi (`translate.kagi.com`) | Message text, selected language pair, and any configured DeepL API key or Kagi session | When MessageTranslate translates an incoming message |
+| SongLink | `api.song.link` | Music link URLs from messages and your configured country code | On click or when resolving a music embed while SongLink is on |
+| TidalEmbeds | `embed.tidal.com` | Opening the embedded TIDAL player frame | When you load a TIDAL embed while TidalEmbeds is on |
+| Timezones | `timezone.creations.works` (or configured database URL) | Database lookups for user timezones | When the timezone database sync option is enabled |
+| Translate | Google Translate (`translate.googleapis.com`), DeepL (`api-free.deepl.com` / `api.deepl.com`), Kagi (`translate.kagi.com`) | Message text, selected language pair, and any configured DeepL API key or Kagi session | When you translate a message or auto-translate outgoing text |
+| MusicRichPresence | Last.fm (`ws.audioscrobbler.com`), ListenBrainz (`api.listenbrainz.org` or configured instance), MusicBrainz (`musicbrainz.org`), Cover Art Archive (`coverartarchive.org`) | Your configured Last.fm/ListenBrainz username (and optional API key) to poll recent tracks, plus artist/album metadata lookups for cover art. No Discord token is sent. | While on, while polling tracks |
+| PetPet | `raw.githubusercontent.com` (`VenPlugs/petpet`) | Plain requests for the 10 petpet hand sprite frames (and chosen user/custom image URLs) | Only when you run `/petpet` |
+| ReviewDB | `manti.vendicated.dev` | After you sign in through Discord's consent screen: the sign-in code, then ReviewDB's token with user ids of viewed profiles and reviews/votes/reports/blocks you submit | While on |
+| FontLoader | `fonts.google.com`, `fonts.googleapis.com`, `fonts.gstatic.com` | Plain requests for Google Fonts metadata, CSS2 definitions, and WOFF2 font files (no Discord headers or token) | While on, when loading a font or refreshing the font list |
+| RichPresence | User-configured AudioBookShelf, Jellyfin, Plex, Navidrome servers, local tosu WebSocket, `api.stats.fm`, `gensokyoradio.net`, Last.fm (`ws.audioscrobbler.com`, if configured) | Provider queries and configured API tokens/credentials for those services only (no Discord headers or token) | While on, while polling enabled presence services |
+| ShikiCodeblocks | `cdn.jsdelivr.net` or configured `customTheme` URL | Plain HTTPS requests to download JSON TextMate/VS Code theme files (no Discord headers or token) | While on, when loading a theme URL |
+| MoreStickers | `store.line.me`, sticker image CDNs | Plain requests to fetch LINE Sticker Store pages on import and download sticker images on send | When importing packs or picking Stickers+ items |
+| MusicControls | `lyrica.thororen.com`, `translate.googleapis.com`, configured Tidal WebSocket (`ws://localhost:24123`) | Plain requests for synced lyrics and optional translations, plus local TidaLuna WebSocket frames (Spotify playback uses Discord's linked Spotify token) | While on and enabled player or lyrics switches are active |
+| SekaiStickers | `st.ayaka.one`, `raw.githubusercontent.com` (`TheOriginalAyaka/sekai-stickers`) | Plain HTTPS requests to download character sticker PNGs and font files cached locally (no Discord headers or token) | Only when opening the Sekai Stickers picker or selecting a character |
+| SongSpotlight | `dc.songspotlight.nexpid.xyz`, Spotify embeds, `amp-api.music.apple.com`, `api-widget.soundcloud.com`, `api.tidal.com`, `song.link` | After you sign in through Discord's consent screen: the OAuth2 code and SongSpotlight token for your profile song list (`GET`/`PUT`/`DELETE api/data`); plus plain metadata/preview requests for added music links | While on and viewing profiles or editing your spotlight list |
+| FileUpload | Selected upload provider (Zipline, Nest, E-Z Host, Catbox, Litterbox, Gofile, PixelVault, PixelDrain, WebDAV, S3, or user-configured custom/ShareX hosts) and optional `discord.nfp.is` embed proxy | Uploaded files and configured API keys/credentials (stored locally in Windows Credential Manager via `dc-auth::credentials`) sent only to the selected upload host; no Discord headers or token are sent | When uploading files through FileUpload or re-uploading media from context menus |
 
 **Other plugins:**
 
@@ -107,6 +134,9 @@ Every plugin below is off by default and contacts nothing until you switch it on
   playing if activity sharing is on.
   - Game detection reads the list of running programs on your PC and compares it with Discord's list of games.
   - Only a match is shared, and only as your activity.
+- **An installation id**, which Discord hands out to every install, as the official app keeps it. It goes with every
+  request to Discord's API (`X-Installation-ID`) and in the gateway login. An install that has none asks Discord for
+  one once, as the logged-out official app does.
 - **A client-information header**, the same one the official app sends:
   - Windows version and build, processor architecture and system language
   - the client version
@@ -152,7 +182,7 @@ Everything below is in `%LOCALAPPDATA%\gravecord` and is never uploaded unless t
 
 | What | Contents |
 | - | - |
-| `storage.json` | Your client settings, plugin settings and the Switch Accounts list (names and avatars, no tokens) |
+| `storage.json` | Your client settings, plugin settings, the Switch Accounts list (names and avatars, no tokens) and the installation id Discord handed out |
 | Start cache | What the first screen needs, so it draws before Discord answers: your servers, channels, friends, settings, the recent messages of the last channel you had open, and the top of its member list |
 | Picture, font, sound and language caches | Files downloaded from Discord |
 | Web view data | Cookies of the captcha, Activities and video players, kept as a browser would keep them |

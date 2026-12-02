@@ -6,7 +6,7 @@
 use super::{Action, Icon, State};
 use crate::{branding::IconSet, net::Update};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 
@@ -73,7 +73,6 @@ impl ksni::Tray for Tray {
         let mut items = vec![ksni::MenuItem::Standard(ksni::menu::StandardItem {
             label: "Open gravecord".into(),
             activate: {
-                let sender = self.sender.clone();
                 Box::new(move |tray: &mut Tray| {
                     let _ = tray.sender.send(Update::Tray(Action::Open));
                 })
@@ -90,7 +89,6 @@ impl ksni::Tray for Tray {
                 }) => {}
                 None => items.push(ksni::MenuItem::Separator),
                 Some(item) => {
-                    let sender = self.sender.clone();
                     // The Windows labels double the & to escape it; ksni shows what it is given.
                     let label = item.label.replace("&&", "&");
                     let action = item.action;
@@ -131,7 +129,6 @@ pub(super) struct Binding {
 impl Binding {
     /// Puts the item on the panel with `state`; the refreshes follow through the handle.
     pub(super) fn new(sender: UnboundedSender<Update>, state: State) -> Option<Self> {
-        use ksni::blocking::TrayMethods;
         let item = Tray {
             state: Mutex::new(state),
             sender,

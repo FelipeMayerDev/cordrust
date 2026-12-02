@@ -7,6 +7,9 @@
 
 // Per-pixel loops over tight 4-byte pixels read better with `chunks_exact(4)` than with `as_chunks`.
 #![allow(clippy::chunks_exact_to_as_chunks)]
+// The platform-neutral halves of the Windows capture and encode paths (source lists, pixel conversions, rate steps)
+// have no caller where those paths are not built.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 pub mod background;
 pub mod camera;
@@ -26,10 +29,12 @@ mod encode;
 #[cfg(windows)]
 mod mfrt;
 mod picture;
+#[cfg(all(test, windows))]
+mod quality;
 
 pub use convert::fit_size;
 pub use encode::Backend;
-pub use picture::{Layout, Picture};
+pub use picture::{Colour, Layout, Picture, shrink_packed};
 
 /// One encoded H.264 access unit in Annex B form, as the encoders hand it over.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -165,7 +165,7 @@ fn codecs() -> Value {
 /// `selectProtocol` of module 921747 for UDP: `{protocol, data: {address, port, mode}, ...transport info, codecs,
 /// rtc_connection_id, experiments}`. `experiments` is what `_chooseExperiments` adds; every entry there opts into
 /// server behaviour behind a flag of the official media engine or an experiment this client has no reading of
-/// (`connection_log`, `fixed_keyframe_interval`, `voice_quality_scoring`, ...), so the list is empty (BLOCKED.md).
+/// (`connection_log`, `fixed_keyframe_interval`, `voice_quality_scoring`, ...), so the list is empty.
 pub(crate) fn select_protocol(
     address: IpAddr,
     port: u16,
@@ -200,8 +200,12 @@ pub(crate) fn session_update() -> String {
 pub(crate) struct Limits {
     pub bitrate: u32,
     pub framerate: u32,
+    /// The size the share encodes.
     pub width: u32,
     pub height: u32,
+    /// `max_resolution`: the preset's box (`fixed`), or `None` for the source's own size (`source`, 0 x 0), as
+    /// `setDesktopEncodingOptions` of module 31595 sets `maxResolution`.
+    pub resolution: Option<(u32, u32)>,
 }
 
 /// Op 12 announcing our video source: `{audio_ssrc, video_ssrc, rtx_ssrc, streams}` with the
@@ -219,8 +223,12 @@ pub(crate) fn video(
             if let Some(limits) = limits {
                 stream["max_bitrate"] = limits.bitrate.into();
                 stream["max_framerate"] = limits.framerate.into();
-                stream["max_resolution"] =
-                    json!({"type": "fixed", "width": limits.width, "height": limits.height});
+                stream["max_resolution"] = match limits.resolution {
+                    Some((width, height)) => {
+                        json!({"type": "fixed", "width": width, "height": height})
+                    }
+                    None => json!({"type": "source", "width": 0, "height": 0}),
+                };
             }
             (video, rtx, json!([stream]))
         }
@@ -844,6 +852,7 @@ mod tests {
             framerate: 30,
             width: 1280,
             height: 720,
+            resolution: Some((1280, 720)),
         };
         let live = parsed(&video(7, Some((8, 9, Context::Stream, Some(limits)))));
         let stream = &live["d"]["streams"][0];
@@ -853,6 +862,18 @@ mod tests {
         assert_eq!(
             stream["max_resolution"],
             json!({"type": "fixed", "width": 1280, "height": 720})
+        );
+        // A share of the source's own size names no box, whatever it encodes.
+        let source = Limits {
+            width: 2560,
+            height: 1440,
+            resolution: None,
+            ..limits
+        };
+        let live = parsed(&video(7, Some((8, 9, Context::Stream, Some(source)))));
+        assert_eq!(
+            live["d"]["streams"][0]["max_resolution"],
+            json!({"type": "source", "width": 0, "height": 0})
         );
         assert_eq!(
             parsed(&video(7, None)),

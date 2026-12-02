@@ -1,5 +1,5 @@
 //! Flux stores. M0 slice: the parts of UserStore, GuildStore, ChannelStore and MessageStore the first screen reads.
-//! Names and getters follow `STORES`; the rest of each store is tracked as open rows in `FEATURES.md`.
+//! Names and getters follow `STORES`; the rest of each store is not mirrored yet.
 
 pub mod account_events;
 pub mod autocomplete;
@@ -7,6 +7,7 @@ pub mod automod_messages;
 pub mod calls;
 pub mod channel_member_counts;
 pub mod channel_status;
+pub mod coded_links;
 pub mod collectibles;
 pub mod components;
 pub mod confusables;
@@ -22,6 +23,7 @@ pub mod folders;
 pub mod frecency;
 pub mod game_relationships;
 mod gateway_extra;
+pub mod gift_codes;
 pub mod grouping;
 pub mod guild_bans;
 pub mod guild_integrations;
@@ -1942,6 +1944,8 @@ pub struct Message {
     pub sticker_items: Vec<(Id, String, u64)>,
     /// Data only some message types carry: group targets, calls, polls, purchases (see `message_kinds`).
     pub extra: message_kinds::MessageExtra,
+    /// Client-generated send nonce snowflake, when present in the message payload.
+    pub nonce: Option<String>,
 }
 
 /// What a forward carries: the original's content, files and embeds, and its `message_reference`.
@@ -1953,6 +1957,12 @@ pub struct Forwarded {
     pub embeds: Vec<Embed>,
     /// The original's message flags (the copy of a voice message keeps `IS_VOICE_MESSAGE`).
     pub flags: u64,
+    /// The original's stickers and components, which module 387408 merges into the copy as well (`stickerItems`,
+    /// `stickers`, `components`).
+    pub sticker_items: Vec<(Id, String, u64)>,
+    pub components: Vec<components::Component>,
+    /// The sounds the original's soundmoji name (`soundboard_sounds`), which module 470020 reads from the snapshot.
+    pub soundboard_sounds: Vec<message_kinds::MessageSound>,
     pub guild_id: Option<Id>,
     pub channel_id: Option<Id>,
     pub message_id: Option<Id>,
@@ -1983,6 +1993,9 @@ impl Forwarded {
                 .collect(),
             embeds: Embed::list(&snapshot["embeds"], None),
             flags: snapshot["flags"].as_u64().unwrap_or(0),
+            sticker_items: sticker_items(snapshot),
+            components: components::parse(&snapshot["components"]),
+            soundboard_sounds: message_kinds::MessageSound::list(&snapshot["soundboard_sounds"]),
             guild_id: id(&message["message_reference"]["guild_id"]),
             channel_id: id(&message["message_reference"]["channel_id"]),
             message_id: id(&message["message_reference"]["message_id"]),
@@ -1992,6 +2005,23 @@ impl Forwarded {
     pub fn local_time(&self) -> DateTime<Local> {
         self.timestamp.with_timezone(&Local)
     }
+}
+
+/// `sticker_items` (else `stickers`) of a message or a snapshot: (id, name, `format_type`).
+fn sticker_items(value: &Value) -> Vec<(Id, String, u64)> {
+    value["sticker_items"]
+        .as_array()
+        .or_else(|| value["stickers"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|sticker| {
+            Some((
+                id(&sticker["id"])?,
+                text(&sticker["name"])?,
+                sticker["format_type"].as_u64()?,
+            ))
+        })
+        .collect()
 }
 
 /// `IS_VOICE_MESSAGE` in the message flags (module 652215, `pr7`).
@@ -2014,6 +2044,31 @@ pub fn split_silent_prefix(content: &str) -> (bool, &str) {
 }
 
 impl Message {
+    /// The forwarded copy drawn inside a forward: this message with the snapshot's content, attachments, embeds,
+    /// flags, components, timestamp and stickers in place of its own, no reactions, no edit and no snapshot (`A` of
+    /// module 387408), and the snapshot's `soundboard_sounds` for its soundmoji (module 470020 reads them there).
+    pub fn forwarded_copy(&self) -> Option<Message> {
+        let forwarded = self.forwarded.as_ref()?;
+        let mut extra = self.extra.clone();
+        extra.has_components = !forwarded.components.is_empty();
+        extra.components = forwarded.components.clone();
+        extra.soundboard_sounds = forwarded.soundboard_sounds.clone();
+        Some(Message {
+            content: forwarded.content.clone(),
+            attachments: forwarded.attachments.clone(),
+            embeds: forwarded.embeds.clone(),
+            flags: forwarded.flags,
+            timestamp: forwarded.timestamp,
+            sticker_items: forwarded.sticker_items.clone(),
+            extra,
+            reactions: Vec::new(),
+            edited: false,
+            edited_at: None,
+            forwarded: None,
+            ..self.clone()
+        })
+    }
+
     /// A voice message: the message flag is set (`hasFlag(IS_VOICE_MESSAGE)`), the player is drawn for its attachment.
     pub fn is_voice_message(&self) -> bool {
         self.flags & VOICE_MESSAGE_FLAG != 0
@@ -2041,25 +2096,14 @@ impl Message {
                 .any(|role| my_roles.contains(role))
     }
 
-    /// `hideSimpleEmbedContent` of module 354777 with `k5` and `iz` of module 448767: the text is not drawn when the
-    /// message has exactly one (merged) embed, an image or GIFV that draws as inline media, and the content is one
-    /// link and nothing else.
-    pub fn content_is_inline_media(&self) -> bool {
+    /// The embed half of `hideSimpleEmbedContent` (module 354777, `k5` of module 448767): the message has exactly
+    /// one (merged) embed, an image or GIFV that draws as inline media. With a lone link for content
+    /// (`dc_markdown::is_lone_link`), the text is not drawn.
+    pub fn has_lone_inline_media_embed(&self) -> bool {
         let [embed] = self.embeds.as_slice() else {
             return false;
         };
-        if !matches!(embed.kind.as_str(), "image" | "gifv") || !embed.is_inline_media() {
-            return false;
-        }
-        let content = self.content.trim();
-        let link = content
-            .strip_prefix('<')
-            .and_then(|inner| inner.strip_suffix('>'))
-            .unwrap_or(content);
-        !link.is_empty()
-            && !link.contains(char::is_whitespace)
-            && !link.contains(['<', '>'])
-            && (link.starts_with("https://") || link.starts_with("http://"))
+        matches!(embed.kind.as_str(), "image" | "gifv") && embed.is_inline_media()
     }
 
     pub fn from_value(value: &Value) -> Option<Self> {
@@ -2115,19 +2159,8 @@ impl Message {
             reference_channel_id: id(&value["message_reference"]["channel_id"]),
             reference_guild_id: id(&value["message_reference"]["guild_id"]),
             extra: message_kinds::MessageExtra::from_value(value),
-            sticker_items: value["sticker_items"]
-                .as_array()
-                .or_else(|| value["stickers"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|sticker| {
-                    Some((
-                        id(&sticker["id"])?,
-                        text(&sticker["name"])?,
-                        sticker["format_type"].as_u64()?,
-                    ))
-                })
-                .collect(),
+            sticker_items: sticker_items(value),
+            nonce: value["nonce"].as_str().map(str::to_owned),
         })
     }
 
@@ -2437,6 +2470,8 @@ pub struct Stores {
     /// answers true for stays in its channel's list and the window's caches; the rest of `MESSAGE_DELETE` (mention
     /// counts, the latest message) happens as usual.
     pub keep_deleted: Option<fn(&Message) -> bool>,
+    /// Not in the pinned client: SilenceUsers hook silencing `@mention` pings and mention badge counts per author.
+    pub silenced_author: Option<fn(Id) -> bool>,
     /// This account's experiment assignments from READY (`ApexExperimentStore`).
     pub experiments: experiments::Assignments,
     /// READY's `guild_experiments` (module 343446), evaluated per guild by `guild_experiment_bucket`.
@@ -2479,6 +2514,8 @@ pub struct Stores {
     pub message_requests: message_requests::MessageRequests,
     /// `EntitlementStore`.
     pub entitlements: entitlements::Entitlements,
+    /// `GiftCodeStore`.
+    pub gift_codes: gift_codes::GiftCodeStore,
     /// `GuildAutomodMessageStore`.
     pub automod: automod_messages::AutomodMessages,
     /// `NotificationCenterItemsStore`.
@@ -2594,6 +2631,11 @@ pub struct Stores {
 }
 
 impl Stores {
+    /// Whether `SilenceUsers` suppresses `@mention` pings and mention badge counts from `author`.
+    pub fn is_silenced_author(&self, author: Id) -> bool {
+        self.silenced_author.is_some_and(|check| check(author))
+    }
+
     pub fn dispatch(&mut self, name: &str, data: &Value) {
         // Only complete INITIAL_GUILD snapshots can use the replacement path (225123).
         // Partial payloads require cache hydration before they can become GUILD_CREATE.
@@ -3264,6 +3306,7 @@ impl Stores {
     fn after_dispatch(&mut self, name: &str, data: &Value) {
         self.message_requests_dispatch(name, data);
         self.entitlements_dispatch(name, data);
+        self.gift_codes_dispatch(name, data);
         self.automod_dispatch(name, data);
         self.notification_center_dispatch(name, data);
         self.join_requests_dispatch(name, data);
@@ -4675,7 +4718,26 @@ impl Stores {
         let window = self.windows.entry(channel).or_default();
         window.load_complete(list, fetched, &loaded);
         if spec.truncate && spec.is_before() != spec.is_after() {
-            window.truncate(list, spec.is_before(), spec.is_after());
+            let limit = spec.truncate_limit.unwrap_or(message_window::TRUNCATE_LIMIT);
+            let keep = spec.truncate_keep.unwrap_or(message_window::TRUNCATE_KEEP);
+            if spec.is_before() {
+                if window.at_bottom {
+                    if list.len() > limit {
+                        window.truncate_top(list, keep);
+                    }
+                } else {
+                    let anchor_survives = window.anchor_message_id.is_none_or(|anchor| {
+                        list.iter()
+                            .position(|m| m.id >= anchor)
+                            .is_some_and(|idx| idx < keep)
+                    });
+                    if list.len() > limit && anchor_survives {
+                        window.truncate_bottom(list, keep);
+                    }
+                }
+            } else {
+                window.truncate_with(list, false, true, limit, keep);
+            }
         }
     }
 
@@ -4891,6 +4953,55 @@ mod tests {
             super::VOICE_MESSAGE_FLAG
         );
         assert_eq!(copy.attachments[0].duration_secs, Some(6.0065));
+    }
+
+    /// Module 387408: the forwarded copy takes the snapshot's stickers, components and timestamp, not the
+    /// forwarding message's, and keeps the snapshot's soundmoji sounds (470020).
+    #[test]
+    fn a_forwarded_copy_carries_the_snapshot_stickers_components_and_sounds() {
+        let forward = serde_json::json!({
+            "id": "5", "channel_id": "7", "type": 0, "content": "", "flags": 0,
+            "timestamp": "2026-11-11T10:00:00.000000+00:00",
+            "author": {"id": "1", "username": "a"},
+            "sticker_items": [], "components": [],
+            "message_reference": {"type": 1, "message_id": "4", "channel_id": "7"},
+            "message_snapshots": [{"message": {
+                "content": "look <sound:0:3>", "flags": 32768,
+                "timestamp": "2026-11-10T09:00:00.000000+00:00",
+                "attachments": [], "embeds": [],
+                "sticker_items": [{"id": "11", "name": "wave", "format_type": 1}],
+                "components": [{"type": 10, "content": "hi"}],
+                "soundboard_sounds": [{"sound_id": "3", "name": "quack", "volume": 0.5,
+                    "emoji_name": "\u{1f986}", "guild_id": "0"}],
+            }}],
+        });
+        let message = super::Message::from_value(&forward).unwrap();
+        assert!(message.sticker_items.is_empty());
+        let copy = message.forwarded_copy().unwrap();
+        assert_eq!(copy.id, 5);
+        assert_eq!(copy.content, "look <sound:0:3>");
+        assert_eq!(copy.sticker_items, vec![(11, "wave".to_owned(), 1)]);
+        assert!(copy.extra.has_components);
+        assert!(matches!(
+            copy.extra.components.as_slice(),
+            [super::components::Component::TextDisplay { content, .. }] if content == "hi"
+        ));
+        assert_eq!(copy.extra.soundboard_sounds[0].name, "quack");
+        assert_eq!(copy.extra.soundboard_sounds[0].volume, 0.5);
+        assert!(copy.extra.soundboard_sounds[0].available);
+        assert_eq!(copy.flags, 32768);
+        assert_eq!(copy.timestamp.to_rfc3339(), "2026-11-10T09:00:00+00:00");
+        assert!(copy.reactions.is_empty() && copy.forwarded.is_none());
+        // A message that is not a forward has no copy.
+        let plain = super::Message::from_value(&serde_json::json!({
+            "id": "6", "channel_id": "7", "type": 0, "content": "x",
+            "timestamp": "2026-11-11T10:00:00.000000+00:00", "author": {"id": "1", "username": "a"},
+            "soundboard_sounds": [{"sound_id": 9, "name": "a"}],
+        }))
+        .unwrap();
+        assert!(plain.forwarded_copy().is_none());
+        assert_eq!(plain.extra.soundboard_sounds[0].sound_id, "9");
+        assert_eq!(plain.extra.soundboard_sounds[0].guild_id, "0");
     }
 
     /// Module 677413: `^@silent(\s|$)`, then the rest trimmed.
@@ -5121,7 +5232,9 @@ mod tests {
             verification_level: Some(1),
             ..Guild::default()
         };
-        guild.apply_update(&json!({"id": "1", "verification_level": 3, "verification_role_id": "9"}));
+        guild.apply_update(
+            &json!({"id": "1", "verification_level": 3, "verification_role_id": "9"}),
+        );
         assert_eq!(guild.verification_level, Some(3));
         assert_eq!(guild.verification_role_id, Some(9));
         guild.apply_update(&json!({"id": "1", "verification_role_id": null}));
@@ -5268,7 +5381,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_lone_link_to_one_inline_image_or_gifv_hides_the_text() {
+    fn only_one_inline_image_or_gifv_embed_can_hide_the_text() {
         let mut stores = Stores::default();
         // A 2026 id: before 2017-04-23 a video needs a listed provider.
         let mut payload = message("1438000000000000000", "https://tenor.com/view/x");
@@ -5277,17 +5390,14 @@ mod tests {
             "video": {"url": "https://t/v.mp4", "width": 498, "height": 280}}]);
         stores.dispatch("MESSAGE_CREATE", &payload);
         let known = &stores.messages[&23][0];
-        assert!(known.content_is_inline_media());
-        let mut with_text = known.clone();
-        with_text.content = "look https://tenor.com/view/x".into();
-        assert!(!with_text.content_is_inline_media());
+        assert!(known.has_lone_inline_media_embed());
         // A video embed keeps its link text.
         let mut video = known.clone();
         video.embeds[0].kind = "video".into();
-        assert!(!video.content_is_inline_media());
+        assert!(!video.has_lone_inline_media_embed());
         let mut two = known.clone();
         two.embeds.push(two.embeds[0].clone());
-        assert!(!two.content_is_inline_media());
+        assert!(!two.has_lone_inline_media_embed());
         assert_eq!(
             fit_rounded(720., 1280., 400., 300., 150., 144.),
             (169., 300.)

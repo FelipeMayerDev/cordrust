@@ -170,6 +170,7 @@ fn loading() -> &'static Mutex<Vec<&'static str>> {
 /// Shows `code` from now on, loading its catalog first if it is not here yet (the frames in between show en-US, as
 /// the official loader's fallback does). Called every frame; cheap when nothing changed.
 pub fn apply(code: &'static str, cx: &mut App) {
+    dc_http::set_locale(code);
     if dc_intl::set_locale(code) {
         tracing::info!(locale = code, "interface locale");
         cx.refresh_windows();
@@ -443,6 +444,12 @@ mod guard {
         (
             "ui/menu.rs",
             "Translate",
+            "a plugin's own label, not translated by the original",
+        ),
+        // Not in the pinned client: MoreUserTags's BOT tag replacement, English in the original.
+        (
+            "ui/message_header.rs",
+            "BOT",
             "a plugin's own label, not translated by the original",
         ),
         // The Mute/Unmute pairs are looked up by their English text and shown through `tr`.

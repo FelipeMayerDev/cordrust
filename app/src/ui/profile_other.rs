@@ -151,8 +151,13 @@ impl Root {
                                 .into_any_element(),
                         )
                     });
-                    let weak = self.weak.clone();
+                    let weak_right = self.weak.clone();
+                    let weak_left = self.weak.clone();
+                    let clickable = super::plugin_hooks::clickable_roles::is_enabled();
+                    let probe_key = format!("profile-role-{id}");
                     div()
+                        .id(gpui::SharedString::from(probe_key.clone()))
+                        .relative()
                         .min_h(px(24.))
                         .max_w_full()
                         .pl(px(2.))
@@ -162,12 +167,24 @@ impl Root {
                         .rounded(px(8.))
                         .flex()
                         .items_center()
+                        .when(clickable, |this| {
+                            let key = probe_key.clone();
+                            this.cursor_pointer().on_mouse_up(
+                                gpui::MouseButton::Left,
+                                move |_, _, app: &mut gpui::App| {
+                                    let _ = weak_left.update(app, |this, cx| {
+                                        this.clickable_role_open(id, &key, cx);
+                                    });
+                                },
+                            )
+                        })
+                        .child(self.anchor_probe(&probe_key))
                         // Module 166005 `K`: the chip's `dev-context` menu (Copy Role ID) in developer mode, in the
                         // popout and the full profile alike.
                         .on_mouse_up(
                             gpui::MouseButton::Right,
                             move |event: &gpui::MouseUpEvent, _, app: &mut gpui::App| {
-                                let _ = weak.update(app, |this, cx| {
+                                let _ = weak_right.update(app, |this, cx| {
                                     if this.open_role_chip_menu(id, event.position, cx) {
                                         cx.stop_propagation();
                                     }
@@ -228,7 +245,7 @@ impl Root {
                 ..super::editor_style()
             };
             let mut editor = Editor::new(style, cx);
-            editor.set_placeholder(format!("Message @{name}"));
+            editor.set_placeholder(dc_intl::format("0ZQw/X", &[("name", name.clone().into())]));
             editor
         });
         let events = cx.subscribe(&editor, move |this, _, event: &EditorEvent, cx| {
@@ -286,7 +303,13 @@ impl Root {
         let strong: Hsla = palette.text;
         let body = self.fetched.get(&format!("profile:{id}"));
         let private = !bot && body.is_some_and(|body| body["private"] == true);
-        let display_name = self.guild_display_name(&user);
+        let display_name = self
+            .smyn_first_name(
+                &user,
+                self.guild,
+                super::plugin_hooks::show_me_your_name::Place::ProfilePopout,
+            )
+            .unwrap_or_else(|| self.guild_display_name(&user));
         let presence = self.stores.status(id).to_owned();
         let banner = if palette.themed {
             palette.top
@@ -328,25 +351,8 @@ impl Root {
             .filter(|bio| !bio.is_empty())
             .map(str::to_owned);
         let bio = super::dm_profile::shown_bio(id, bio);
-        let friends = body
-            .and_then(|body| {
-                body["mutual_friends"]
-                    .as_array()
-                    .map(Vec::len)
-                    .or_else(|| body["mutual_friends_count"].as_u64().map(|n| n as usize))
-            })
-            .unwrap_or(0);
-        let servers = body
-            .and_then(|body| body["mutual_guilds"].as_array().map(Vec::len))
-            .unwrap_or(0);
         let subtle = palette.subtle;
-        let plural = |count: usize, one: &str, many: &str| {
-            if count == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{count} {many}")
-            }
-        };
+        let default: Hsla = palette.token("--text-default").into();
         let header: AnyElement = div()
             .relative()
             .h(px(138.))
@@ -474,32 +480,43 @@ impl Root {
             )
             .into_any_element()
         } else {
+            let platform = self.platform_icons(id, super::plugin_hooks::PlatformPlace::Profile, cx);
+            let has_platform = platform.is_some();
+            let has_pronouns = pronouns.is_some();
+            let has_tag = user.tag.is_some() && !super::plugin_hooks::declutter::hides_clan_tag();
             div()
                 .flex()
                 .flex_col()
                 .child(
                     div()
-                        .id("popout-display-name")
-                        .cursor_pointer()
-                        .hover(|style| style.underline())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.profile = None;
-                            this.open_full_profile(id, window, cx);
-                        }))
                         .h(px(24.))
-                        .text_size(px(20.))
-                        .line_height(px(24.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(strong)
-                        .child(super::name_styles::probed(
-                            super::name_styles::name(
-                                format!("popout-name-{id}"),
-                                display_name.clone(),
-                                self.name_styles(&user, self.guild).as_ref(),
-                                super::name_styles::Display::Animated,
-                            ),
-                            "profile-name-styled",
-                        )),
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("popout-display-name")
+                                .cursor_pointer()
+                                .hover(|style| style.underline())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.profile = None;
+                                    this.open_full_profile(id, window, cx);
+                                }))
+                                .text_size(px(20.))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(strong)
+                                .child(super::name_styles::probed(
+                                    super::name_styles::name(
+                                        format!("popout-name-{id}"),
+                                        display_name.clone(),
+                                        self.name_styles(&user, self.guild).as_ref(),
+                                        super::name_styles::Display::Animated,
+                                    ),
+                                    "profile-name-styled",
+                                )),
+                        )
+                        // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
+                        .children(self.more_user_tags_profile_tag(&user, self.guild)),
                 )
                 .child(
                     div()
@@ -507,7 +524,11 @@ impl Root {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_x(px(6.))
+                        .gap_x(px(if has_pronouns || has_platform || has_tag {
+                            6.
+                        } else {
+                            9.33
+                        }))
                         .gap_y(px(2.))
                         .text_size(px(14.))
                         .line_height(px(18.))
@@ -539,64 +560,72 @@ impl Root {
                                 line.into_any_element()
                             }
                         })
-                        .when_some(pronouns, |this, pronouns| {
-                            this.child(div().size(px(4.)).rounded_full().bg(strong))
-                                .child(pronouns)
+                        .when_some(platform, |row, icons| {
+                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                                .child(icons)
                         })
-                        .children(self.badge_pill("popout", id, &palette, cx)),
+                        .when_some(pronouns, |this, pronouns| {
+                            let tip = super::tooltip::Tip::text(
+                                dc_intl::t!("GI2A8C"),
+                                super::tooltip::Side::Top,
+                            )
+                            .after(300);
+                            let target = div()
+                                .id(gpui::SharedString::from(format!("popout-pronouns-{id}")))
+                                .mr(px(2.))
+                                .child(pronouns);
+                            this.when(!has_platform, |row| {
+                                row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                            })
+                            .child(self.with_tip(
+                                format!("popout-pronouns-tip-{id}"),
+                                tip,
+                                target,
+                                cx,
+                            ))
+                        })
+                        .children(
+                            (!super::plugin_hooks::declutter::hides_clan_tag())
+                                .then_some(user.tag.as_ref())
+                                .flatten()
+                                .map(|tag| {
+                                    if let Some(url) = tag.badge_url()
+                                        && !self.images.contains_key(&url)
+                                    {
+                                        self.want_image(url.clone(), url, cx);
+                                    }
+                                    self.profile_server_tag_button(
+                                        tag,
+                                        &palette,
+                                        format!("popout-tag-{id}"),
+                                        cx,
+                                    )
+                                }),
+                        )
+                        .children(self.badge_pill("popout", id, &palette, cx))
+                        .children(self.timezones_profile_badge(format!("tz-pop-{id}"), id, cx))
+                        .when(super::plugin_hooks::review_db::config().is_some(), |row| {
+                            let name = display_name.clone();
+                            row.child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("rdb-pop-{id}")))
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(super::color("--background-mod-subtle"))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(super::color("--text-link"))
+                                    .child("Reviews")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.profile = None;
+                                        this.open_review_db_modal(id, name.clone(), cx);
+                                    })),
+                            )
+                        }),
                 )
                 .into_any_element()
         };
-        let mutuals: AnyElement = div()
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(12.))
-            .line_height(px(16.))
-            .text_color(subtle)
-            .when(friends > 0, |this| {
-                this.child(
-                    div()
-                        .id("popout-mutual-friends")
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.profile = None;
-                            this.open_full_profile_tab(
-                                id,
-                                super::full_profile::Tab::Friends,
-                                window,
-                                cx,
-                            )
-                        }))
-                        .child(self.mutual_avatars(body))
-                        .child(plural(friends, "Mutual Friend", "Mutual Friends")),
-                )
-            })
-            .when(friends > 0 && servers > 0, |this| {
-                this.child(div().size(px(4.)).rounded_full().bg(subtle))
-            })
-            .when(servers > 0, |this| {
-                this.child(
-                    div()
-                        .id("popout-mutual-servers")
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.profile = None;
-                            this.open_full_profile_tab(
-                                id,
-                                super::full_profile::Tab::Servers,
-                                window,
-                                cx,
-                            )
-                        }))
-                        .child(plural(servers, "Mutual Server", "Mutual Servers")),
-                )
-            })
-            .into_any_element();
         let content: AnyElement = div()
             .pl(px(16.))
             .pt(px(4.))
@@ -608,8 +637,8 @@ impl Root {
             .gap(px(12.))
             .children(self.profile_fetch_warning(id))
             .child(names)
-            .when(!bot && (friends > 0 || servers > 0), |this| {
-                this.child(mutuals)
+            .when(!bot, |this| {
+                this.children(self.profile_mutuals("popout", id, &palette, cx))
             })
             .when(bot, |this| {
                 // 791556 as the DM profile draws it (`body-sm` for one count, avatars before the friends).
@@ -656,6 +685,8 @@ impl Root {
             })
             // Not in the pinned client: ShowConnections (`plugin_hooks/show_connections.rs`).
             .children(self.connections_row(id, false, cx))
+            .children(self.github_repos_popout_card(id, cx))
+            .children(self.song_spotlight_profile_section(id, false, cx))
             .into_any_element();
         // 848674: a bot's popout has the field only when the account may write to it (module 570287).
         let message_shown = !bot || self.bot_can_message(id);
@@ -1130,25 +1161,15 @@ impl Root {
                 .when(truncated, |this| {
                     let btn = div()
                         .id("view-full-bio")
-                        .h(px(32.))
-                        .px(px(11.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette.token("--control-secondary-border-default"))
-                        .bg(palette.token("--control-secondary-background-default"))
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .text_size(px(12.))
                         .line_height(px(16.))
-                        .text_color(palette.token("--control-secondary-text-default"))
+                        .font_weight(FontWeight(400.))
+                        .text_color(palette.token("--text-strong"))
                         .child(dc_intl::t("YDiPq8"))
                         .when(disabled, |b| b.opacity(0.5).cursor_not_allowed())
                         .when(!disabled, |b| {
                             b.cursor_pointer()
-                                .hover(|style| {
-                                    style.bg(palette.token("--control-secondary-background-hover"))
-                                })
+                                .hover(|style| style.underline())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if close_popout {
                                         this.profile = None;
@@ -1156,7 +1177,7 @@ impl Root {
                                     this.open_full_profile(user, window, cx);
                                 }))
                         });
-                    // The button keeps its own width (`viewFullBio_BcddaK` is a block, the button inline).
+                    // `viewFullBio_BcddaK`: 8px top margin, inline text button (`123292` `textButton` secondary).
                     this.child(div().mt(px(8.)).flex().child(btn))
                 })
                 .into_any_element(),

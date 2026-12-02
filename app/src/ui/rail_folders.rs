@@ -236,11 +236,11 @@ pub(super) fn guild_folders_request(patch: &str) -> Option<crate::net::Request> 
     })
 }
 
-fn folder_color(value: Option<u64>) -> Option<Rgba> {
+pub(super) fn folder_color(value: Option<u64>) -> Option<Rgba> {
     value.map(|value| gpui::rgb(value as u32))
 }
 
-fn with_alpha(mut colour: Rgba, alpha: f32) -> Rgba {
+pub(super) fn with_alpha(mut colour: Rgba, alpha: f32) -> Rgba {
     colour.a = alpha;
     colour
 }
@@ -272,6 +272,8 @@ impl Root {
     /// `toggleGuildFolderExpand`.
     pub(super) fn toggle_folder(&mut self, folder: Id, cx: &mut Context<Self>) {
         self.stores.folders.toggle_expanded(folder);
+        // Not in the pinned client: BetterFolders' Close Others (`plugin_hooks/better_folders.rs`).
+        self.better_folders_toggled(folder);
         self.save_expanded();
         cx.notify();
     }
@@ -339,6 +341,9 @@ impl Root {
         for item in roots {
             match item {
                 Item::Guild(id) => {
+                    if self.is_rail_guild_hidden(*id) {
+                        continue;
+                    }
                     if let Some(guild) = self.stores.guild(*id) {
                         out.push(
                             self.rail_draggable(*id, false, None, AVATAR, cx, |this, cx| {
@@ -347,7 +352,12 @@ impl Root {
                         );
                     }
                 }
-                Item::Folder(folder) => out.push(self.rail_folder(folder, cx)),
+                Item::Folder(folder) => {
+                    if self.is_rail_folder_hidden(folder) {
+                        continue;
+                    }
+                    out.push(self.rail_folder(folder, cx));
+                }
             }
         }
         // The target over Add a Server: it sits in the rail's flow with no height, so the tile after it keeps its place.
@@ -397,12 +407,19 @@ impl Root {
     ) -> AnyElement {
         let dragging = self.rail_folders.drag == Some((id, folder));
         let guild = (!folder).then(|| self.stores.guild(id)).flatten();
+        let image = (!folder)
+            .then(|| self.images.get(&format!("guild:{id}")).cloned())
+            .flatten();
+        if image.is_none()
+            && let Some(hash) = guild.and_then(|guild| guild.icon.as_deref())
+        {
+            self.images
+                .want(format!("guild:{id}"), super::guild_icon_url(id, hash));
+        }
         let drag = RailDrag {
             id,
             folder,
-            image: (!folder)
-                .then(|| self.images.get(&format!("guild:{id}")).cloned())
-                .flatten(),
+            image,
             label: guild
                 .map(|guild| guild.acronym())
                 .unwrap_or_default()
@@ -516,17 +533,23 @@ impl Root {
                             .map_corner(corner, outer),
                     )
                     .into_any_element(),
-                None => tile
-                    .bg(color("--background-base-lower"))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    // `.acronym_qqAqr1` at the mini size: 10px over a 20px line.
-                    .text_size(px(10.))
-                    .line_height(px(20.))
-                    .text_color(color("--text-default"))
-                    .child(guild.acronym())
-                    .into_any_element(),
+                None => {
+                    if let Some(hash) = guild.icon.as_deref() {
+                        self.images
+                            .want(format!("guild:{id}"), super::guild_icon_url(id, hash));
+                    }
+                    tile
+                        .bg(color("--background-base-lower"))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        // `.acronym_qqAqr1` at the mini size: 10px over a 20px line.
+                        .text_size(px(10.))
+                        .line_height(px(20.))
+                        .text_color(color("--text-default"))
+                        .child(guild.acronym())
+                        .into_any_element()
+                }
             },
             // An unknown server: the red error tile (`folderPreviewGuildIconError`).
             None => tile
@@ -536,7 +559,7 @@ impl Root {
     }
 
     /// The default folder name: its servers' names in order (`defaultFolderName`).
-    fn folder_label(&self, folder: &Folder) -> String {
+    pub(super) fn folder_label(&self, folder: &Folder) -> String {
         match folder.name.as_deref().filter(|name| !name.is_empty()) {
             Some(name) => name.to_owned(),
             None => folder
@@ -552,7 +575,8 @@ impl Root {
     /// An open or closed folder: the header row (the pill, the folder button) and, below, its servers.
     fn rail_folder(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
         let id = folder.id;
-        let expanded = self.stores.folders.is_expanded(id);
+        // Not in the pinned client: BetterFolders moves an open folder's servers out (`plugin_hooks/better_folders.rs`).
+        let (expanded, listed) = Self::better_folders_rail(self.stores.folders.is_expanded(id));
         let dragging = self.rail_folders.drag == Some((id, true));
         let selected = self
             .guild
@@ -572,14 +596,18 @@ impl Root {
         let row_key = format!("folder-{id}");
         let grow = motion::value(
             motion::key(&("folder-height", id)),
-            f32::from(expanded),
+            f32::from(listed),
             css(FOLDER_MS, Ease::Linear),
         );
-        let slide = motion::value(
-            motion::key(&("folder-slide", id)),
-            f32::from(expanded),
-            css(FOLDER_MS, Ease::EaseOut),
-        );
+        let slide = if super::plugin_hooks::plain_folder_icon::is_enabled() {
+            1.
+        } else {
+            motion::value(
+                motion::key(&("folder-slide", id)),
+                f32::from(expanded),
+                css(FOLDER_MS, Ease::EaseOut),
+            )
+        };
         let n = folder.guilds.len() as f32;
         let label = self.folder_label(folder);
         let over = self.rail_folders.over;
@@ -645,7 +673,12 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(8.));
-            for (index, guild_id) in folder.guilds.iter().enumerate() {
+            for (index, guild_id) in folder
+                .guilds
+                .iter()
+                .filter(|guild_id| !self.is_rail_guild_hidden(**guild_id))
+                .enumerate()
+            {
                 let Some(guild) = self.stores.guild(*guild_id) else {
                     continue;
                 };
@@ -730,16 +763,32 @@ impl Root {
         for (index, guild_id) in folder.guilds.iter().take(4).enumerate() {
             preview = preview.child(self.mini(*guild_id, 19., index, 13.));
         }
-        let preview_half = div()
-            .flex_none()
-            .size(px(FOLDER))
-            .p(px(4.))
-            .rounded(px(16.))
-            // `color-mix(in srgb, var(--custom-folder-color), transparent 60%)`.
-            .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
-                with_alpha(tint, 0.4)
-            }))
-            .child(preview);
+        let preview_half = if let Some((image, size_pct, solid)) = self.custom_folder_icon(id, cx) {
+            let icon_px = AVATAR * (size_pct as f32 / 100.0);
+            div()
+                .flex_none()
+                .size(px(FOLDER))
+                .p(px(4.))
+                .rounded(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
+                    if solid { tint } else { with_alpha(tint, 0.4) }
+                }))
+                .child(img(image).size(px(icon_px)).rounded(px(8.)))
+        } else {
+            div()
+                .flex_none()
+                .size(px(FOLDER))
+                .p(px(4.))
+                .rounded(px(16.))
+                // `color-mix(in srgb, var(--custom-folder-color), transparent 60%)`.
+                .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
+                    with_alpha(tint, 0.4)
+                }))
+                .child(preview)
+        };
         let content = div()
             .absolute()
             .left(px(0.))
@@ -791,8 +840,13 @@ impl Root {
                 .h(px(AVATAR))
                 .child(motion::rail::pill(row_key, selected, unread))
         });
-        let badge = (!expanded && mentions > 0)
-            .then(|| unread_badges::rail_number(mentions, high == 0, None).right(px(10.)));
+        let badge = unread_badges::animated_rail_number(
+            motion::key(&("folder-badge", id)),
+            if expanded { 0 } else { mentions },
+            high == 0,
+            None,
+        )
+        .map(|badge| badge.right(px(10.)));
         div()
             .relative()
             .w(px(WIDTH))

@@ -64,7 +64,7 @@ pub(super) fn window_allowed_on(capture: bool, desktop: Option<&str>) -> bool {
 }
 
 /// Whether this run does any overlay work at all: a harness run, or any normal non-test desktop run unless
-/// disabled with `GRAVECORD_OVERLAY=0`. BLOCKED.md, "Injected overlay anticheat compatibility".
+/// disabled with `GRAVECORD_OVERLAY=0` (for games whose anticheat objects to an overlay).
 pub(super) fn gate_on(capture: bool, inert_or_test: bool, env: Option<&str>) -> bool {
     capture || (!inert_or_test && env != Some("0"))
 }
@@ -165,7 +165,7 @@ impl Render for OverlayView {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let _ = this.root.update(cx, |root, cx| {
                     // The Chat widget's composer is the app's own: its keys first (Enter sends).
-                    if root.composer_key(&event.keystroke, window, cx) {
+                    if root.composer_key(&event.keystroke, event.is_held, window, cx) {
                         cx.notify();
                         return;
                     }
@@ -2600,7 +2600,7 @@ impl Root {
                     server_mute: state.mute || state.suppress,
                     deaf: state.self_deaf,
                     server_deaf: state.deaf,
-                    video: state.self_video,
+                    video: self.camera_badge(state),
                     current: Some(state.user_id) == me,
                 },
             ));
@@ -3356,6 +3356,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), allow(clippy::field_reassign_with_default))]
     fn overlay_gate_runs_capture_and_normal_desktop_unless_disabled() {
         assert!(gate_on(true, false, None));
         assert!(gate_on(true, true, None));
@@ -3367,6 +3368,7 @@ mod tests {
         if !crate::storage::is_capture_run() {
             assert!(!gate());
             let mut overlay = Overlay::default();
+            #[cfg(windows)]
             assert!(overlay.watcher.is_none());
             overlay.locked = false;
             assert!(!overlay.locked);

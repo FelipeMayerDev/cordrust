@@ -11,19 +11,31 @@
 //! its own overlays (a menu, a modal, a tooltip) is open and shows it again afterwards. The surface is cut to the
 //! visible part of its box and follows the app window by itself ([`surface`]).
 
+// Without WebView2 the surface's thread is not built: what only it reads stays unread.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+pub mod browser;
 pub mod sdk;
 pub mod surface;
+pub mod youtube;
 
+pub use browser::BrowserCaptcha;
 pub use surface::{Area, Layout, Placement, Px, layout};
+pub use youtube::YoutubeEmbedPolicy;
 
-use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+use raw_window_handle::HasWindowHandle;
+#[cfg(windows)]
+use raw_window_handle::{HandleError, RawWindowHandle, WindowHandle};
 use serde_json::{Value, json};
+#[cfg(windows)]
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(windows)]
 use wry::dpi::{PhysicalPosition, PhysicalSize};
+#[cfg(windows)]
 use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
 /// The relay page: frames the activity with the attributes the official client gives its iframe (358415 `em`) and
@@ -68,40 +80,127 @@ document.addEventListener('DOMContentLoaded',apply);
 /// The origin the captcha page reports its messages under, in place of a framed page's origin.
 pub const CAPTCHA_ORIGIN: &str = "gravecord-captcha";
 
+/// The hostname the browser page tells hCaptcha it stands for (`host=` of its script): the official page's own
+/// hostname, which is what hCaptcha checks the sitekey against. The page in the app needs none: it is served at
+/// discord.com ([`CAPTCHA_URL`]), and loads hCaptcha as the official client's component does, with no `host`.
+pub const CAPTCHA_HOST: &str = "discord.com";
+
 /// The captcha page: renders hCaptcha's own widget (its script, loaded from hCaptcha) for the sitekey the server sent,
 /// and reports the result to Rust over the same IPC the relay uses. The page decides nothing and solves nothing: the
-/// token comes from a person completing the widget. `host=discord.com` is the hostname hCaptcha checks the sitekey
-/// against, as the official page's own origin does. `__SITEKEY__` and `__RQDATA__` are JSON strings ([`captcha_page`]).
+/// token comes from a person completing the widget. `__SITEKEY__` and `__RQDATA__` are JSON strings
+/// ([`captcha_page`]); a script that throws or fails to load reports an error instead of leaving the slot empty. The
+/// page is transparent: the dialog shows through round the widget. No
+/// global may be named `ipc`: wry defines `window.ipc` as a fixed property before any page script, and a top-level
+/// `const ipc` beside it is a SyntaxError that stops the whole script. The
+/// `rendered` is reported only
+/// once hCaptcha's frame is in the page: a sitekey it refuses can leave the slot empty without any error callback.
+/// `challenge` says when hCaptcha's challenge opens and closes: the app then spreads the surface over the window and
+/// calls `slotAt(x, y)` with the slot's place in it, so the checkbox stays in its slot, the window is dimmed as under
+/// hCaptcha's own overlay, and the page keeps the challenge's box centred whatever position hCaptcha gives it;
+/// `slotAt()` puts the page back in the slot.
 const CAPTCHA_TEMPLATE: &str = r#"<!doctype html>
 <meta charset="utf-8">
-<style>html,body{margin:0;background:transparent;overflow:hidden}#c{display:flex;justify-content:center}</style>
+<style>html,body{margin:0;width:100%;height:100%;background:transparent;overflow:hidden;color-scheme:dark}#c{display:flex;justify-content:center}body.open{background:rgba(0,0,0,.5)}body.open #c{position:absolute;justify-content:flex-start}</style>
 <div id="c"></div>
 <script>
-const ipc=m=>window.chrome.webview.postMessage(JSON.stringify({t:'msg',origin:'gravecord-captcha',data:m}));
+const tell=m=>window.chrome.webview.postMessage(JSON.stringify({t:'msg',origin:'gravecord-captcha',data:m}));
+window.addEventListener('error',e=>tell({error:String(e.message||'error')}));
+tell({loaded:true});
+const centre=()=>{for(const f of document.querySelectorAll('iframe[src*="frame=challenge"]')){let box=f;while(box.parentElement&&box.parentElement!==document.body)box=box.parentElement;for(const [k,v] of [['position','fixed'],['left','50%'],['top','50%'],['transform','translate(-50%,-50%)']])if(box.style.getPropertyValue(k)!==v||box.style.getPropertyPriority(k)!=='important')box.style.setProperty(k,v,'important')}};
+window.slotAt=(x,y)=>{const c=document.getElementById('c');document.body.classList.toggle('open',x!=null);c.style.left=x==null?'':x+'px';c.style.top=y==null?'':y+'px'};
 window.captchaReady=function(){
-const id=hcaptcha.render('c',{sitekey:__SITEKEY__,theme:'dark',
-callback:t=>ipc({token:t}),
-'expired-callback':()=>ipc({expired:true}),
-'error-callback':e=>ipc({error:String(e)})});
+try{
 const rq=__RQDATA__;
-if(rq)hcaptcha.setData(id,{rqdata:rq});
-ipc({rendered:true});
+const invisible=__INVISIBLE__;
+let id=null;
+const apply=()=>{if(id==null)return;if(rq)hcaptcha.setData(id,{rqdata:rq});if(invisible)hcaptcha.execute(id)};
+const passing=new Set(['challenge-closed','challenge-expired','challenge-error','rate-limited','network-error']);
+id=hcaptcha.render('c',{sitekey:__SITEKEY__,theme:'dark',size:invisible?'invisible':'normal',
+callback:t=>tell({token:t,length:t.length}),
+'open-callback':()=>tell({challenge:true}),
+'close-callback':()=>{tell({challenge:false});apply()},
+'chalexpired-callback':()=>{tell({challenge:false});apply()},
+'expired-callback':()=>{tell({expired:true});apply()},
+'error-callback':e=>{apply();if(passing.has(String(e)))tell({challenge:false,note:String(e)});else tell({error:String(e)})}});
+apply();
+window.captchaId=id;
+new MutationObserver(centre).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['style']});
+let waited=0;
+const shown=()=>{if(invisible||document.querySelector('#c iframe'))return tell({rendered:true});waited+=250;if(waited>=20000)return tell({error:'no-frame'});setTimeout(shown,250)};
+shown();
+}catch(e){tell({error:String(e)})}
 };
 </script>
-<script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=captchaReady&host=discord.com" async defer onerror="ipc({error:'script'})"></script>"#;
+<script src="https://js.hcaptcha.com/1/api.js?render=explicit&onload=captchaReady&recaptchacompat=off" async defer onload="tell({script:true})" onerror="tell({error:'script'})"></script>"#;
+
+/// An opaque colour for a page's background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    /// `#rrggbb`.
+    pub fn css(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
+    }
+}
+
+/// A value as a JavaScript string literal that cannot end the string or the script element.
+pub(crate) fn js_string(text: &str) -> String {
+    json!(text).to_string().replace("</", "<\\/")
+}
 
 /// The captcha page for one challenge. The values are put in as JSON strings, so nothing the server sends can end the
 /// string or the script.
-pub fn captcha_page(sitekey: &str, rqdata: Option<&str>) -> String {
-    let quote = |text: &str| json!(text).to_string().replace("</", "<\\/");
+pub fn captcha_page(sitekey: &str, rqdata: Option<&str>, invisible: bool) -> String {
     CAPTCHA_TEMPLATE
-        .replace("__SITEKEY__", &quote(sitekey))
-        .replace("__RQDATA__", &rqdata.map_or("null".to_owned(), quote))
+        .replace("__INVISIBLE__", if invisible { "true" } else { "false" })
+        .replace("__SITEKEY__", &js_string(sitekey))
+        .replace("__RQDATA__", &rqdata.map_or("null".to_owned(), js_string))
+}
+
+/// Where Microsoft offers the WebView2 Runtime, for a system without it.
+pub const WEBVIEW2_DOWNLOAD: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// Whether this system has a WebView2 Runtime a surface can start, by its version string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    /// Installed (or named by `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER`), with its version.
+    Installed(String),
+    /// None was found: nothing can host a web page until one is installed.
+    Missing,
+}
+
+/// Looks for the WebView2 Runtime the way a surface's setup does. Cheap; safe on any thread.
+pub fn runtime() -> Runtime {
+    #[cfg(windows)]
+    {
+        match wry::webview_version() {
+            Ok(version) if !version.trim().is_empty() => Runtime::Installed(version),
+            _ => Runtime::Missing,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Runtime::Missing
+    }
+}
+
+/// A captcha token as the debug log shows it: its length and its first and last six characters, enough to tell two
+/// tokens apart and to see one arrive whole, never enough to use it.
+pub fn token_print(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    let head: String = chars.iter().take(6).collect();
+    let tail: String = chars[chars.len().saturating_sub(6)..].iter().collect();
+    format!("{} chars, {head}...{tail}", chars.len())
 }
 
 /// What the captcha page said, from a [`HostEvent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptchaEvent {
+    /// hCaptcha's script arrived.
+    ScriptLoaded,
+    /// The image challenge opened (true) or closed (false): it needs far more room than the checkbox.
+    Challenge(bool),
     /// The widget is on screen.
     Rendered,
     /// A person solved it: the response token (`captcha_key`).
@@ -129,17 +228,549 @@ pub fn captcha_event(event: &HostEvent) -> Option<CaptchaEvent> {
     if data["rendered"].as_bool() == Some(true) {
         return Some(CaptchaEvent::Rendered);
     }
+    if let Some(open) = data["challenge"].as_bool() {
+        return Some(CaptchaEvent::Challenge(open));
+    }
+    if data["script"].as_bool() == Some(true) {
+        return Some(CaptchaEvent::ScriptLoaded);
+    }
     data.get("error").map(|_| CaptchaEvent::Failed)
 }
 
 /// What the surface shows first: a page of its own, or a web address loaded as the top page (a provider's player),
 /// with the `Referer` the official client's frame would send.
 enum Page {
-    Html(String),
+    /// A page of its own; with a colour, an opaque one ([`Page::opaque`]).
+    Html(String, Option<Rgb>, YoutubeEmbedPolicy),
+    /// The captcha page, served at [`CAPTCHA_URL`] so its origin is discord.com, with the user agent of the client
+    /// that sends the token back.
+    Captcha {
+        html: String,
+        user_agent: Option<String>,
+    },
+    /// A page loaded from its address as it is, nothing injected but the IPC bridge every view has.
+    Site(String),
     Url {
         url: String,
         referer: Option<String>,
+        youtube: YoutubeEmbedPolicy,
     },
+}
+
+impl Page {
+    /// The colour an opaque page paints under everything. An opaque surface is an ordinary window that WebView2 may
+    /// draw into in any way, its software output included; a transparent one has no redirection surface and shows
+    /// only what WebView2 composites through DirectComposition.
+    fn opaque(&self) -> Option<Rgb> {
+        match self {
+            Self::Html(_, background, _) => *background,
+            Self::Captcha { .. } | Self::Site(_) | Self::Url { .. } => None,
+        }
+    }
+}
+
+/// Reads the page's state for the debug log; names and counts only, never content.
+#[cfg(windows)]
+const PROBE_SCRIPT: &str = "JSON.stringify({bridge:typeof (window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage),hcaptcha:typeof window.hcaptcha,ready:document.readyState,frames:document.getElementsByTagName('iframe').length,origin:location.origin,webdriver:navigator.webdriver,agent:navigator.userAgent,brands:(navigator.userAgentData&&navigator.userAgentData.brands||[]).map(b=>b.brand+' '+b.version),plugins:navigator.plugins.length,languages:navigator.languages,chrome:Object.keys(window.chrome||{}),scripts:[...document.scripts].map(s=>s.src?new URL(s.src).host:'inline'),loads:performance.getEntriesByType('resource').map(e=>new URL(e.name).host+' '+Math.round(e.duration)+'ms '+e.responseStatus)})";
+
+/// Where the captcha page is served: a path of discord.com that answers nothing there, answered by the view itself
+/// and never sent to the network. The page's origin is the official login page's own, so the token hCaptcha issues is
+/// bound to the host Discord expects.
+pub const CAPTCHA_URL: &str = "https://discord.com/__gravecord/captcha";
+
+/// Answers [`CAPTCHA_URL`] with `html` in `view` and opens it. Only that exact address (a `GET`) is answered here;
+/// every other request, discord.com's included, goes to the network as usual.
+#[cfg(windows)]
+fn serve_captcha(view: &WebView, html: String) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    use webview2_com::WebResourceRequestedEventHandler;
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::core::{HSTRING, PWSTR};
+    use wry::WebViewExtWindows;
+    let core = view.webview();
+    let environment = view.environment();
+    let html = html.into_bytes();
+    // SAFETY: COM calls on the thread that made the view; every pointer outlives its call.
+    unsafe {
+        core.AddWebResourceRequestedFilter(
+            &HSTRING::from(format!("{CAPTCHA_URL}*")),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        )?;
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let request = args.Request()?;
+            let mut uri = PWSTR::null();
+            request.Uri(&mut uri)?;
+            let uri = webview2_com::take_pwstr(uri);
+            let mut method = PWSTR::null();
+            request.Method(&mut method)?;
+            let method = webview2_com::take_pwstr(method);
+            if uri != CAPTCHA_URL || method != "GET" {
+                return Ok(());
+            }
+            let stream = CreateStreamOnHGlobal(Default::default(), true)?;
+            stream
+                .Write(html.as_ptr().cast(), html.len() as u32, None)
+                .ok()?;
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let response = environment.CreateWebResourceResponse(
+                &stream,
+                200,
+                &HSTRING::from("OK"),
+                &HSTRING::from(
+                    "Content-Type: text/html; charset=utf-8
+Cache-Control: no-store",
+                ),
+            )?;
+            args.SetResponse(&response)?;
+            tracing::debug!("webhost: captcha page served");
+            Ok(())
+        }));
+        let mut token = 0i64;
+        core.add_WebResourceRequested(&handler, &mut token)?;
+        core.Navigate(&HSTRING::from(CAPTCHA_URL))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn call_cdp(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    session_id: &str,
+    method: &str,
+    params: &str,
+    on_done: Box<dyn FnOnce(Result<String, ()>)>,
+) {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_11;
+    use windows::core::{HSTRING, Interface};
+
+    let mut cb_slot = Some(on_done);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, raw| {
+        if let Some(cb) = cb_slot.take() {
+            let res = if hr.is_ok() { Ok(raw) } else { Err(()) };
+            cb(res);
+        }
+        Ok(())
+    }));
+    let method_h = HSTRING::from(method);
+    let params_h = HSTRING::from(params);
+    // SAFETY: called on the WebView2 UI thread.
+    let res = unsafe {
+        if session_id.is_empty() {
+            core.CallDevToolsProtocolMethod(&method_h, &params_h, &handler)
+        } else if let Ok(core11) = core.cast::<ICoreWebView2_11>() {
+            core11.CallDevToolsProtocolMethodForSession(
+                &HSTRING::from(session_id),
+                &method_h,
+                &params_h,
+                &handler,
+            )
+        } else {
+            return;
+        }
+    };
+    if res.is_err() {
+        tracing::debug!("webhost: cdp call {method} failed to dispatch");
+    }
+}
+
+#[cfg(windows)]
+fn continue_cdp_paused(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    session_id: &str,
+    request_id: &str,
+    has_error: bool,
+) {
+    let params = json!({ "requestId": request_id }).to_string();
+    if has_error {
+        call_cdp(
+            core,
+            session_id,
+            "Fetch.continueRequest",
+            &params,
+            Box::new(|_| {}),
+        );
+        return;
+    }
+    let core_fb = core.clone();
+    let sid_fb = session_id.to_owned();
+    let params_fb = params.clone();
+    call_cdp(
+        core,
+        session_id,
+        "Fetch.continueResponse",
+        &params,
+        Box::new(move |res| {
+            if res.is_err() {
+                call_cdp(
+                    &core_fb,
+                    &sid_fb,
+                    "Fetch.continueRequest",
+                    &params_fb,
+                    Box::new(|_| {}),
+                );
+            }
+        }),
+    );
+}
+
+#[cfg(windows)]
+fn build_fetch_enable_params(policy: YoutubeEmbedPolicy) -> String {
+    let mut patterns = Vec::new();
+    if policy.fix_blocked_embeds {
+        patterns.push(json!({
+            "urlPattern": "https://www.youtube.com/embed/*",
+            "requestStage": "Response"
+        }));
+    }
+    if policy.block_ads {
+        patterns.push(json!({
+            "urlPattern": "https://www.youtube.com/youtubei/v1/player*",
+            "requestStage": "Response"
+        }));
+        patterns.push(json!({
+            "urlPattern": "https://www.youtube-nocookie.com/youtubei/v1/player*",
+            "requestStage": "Response"
+        }));
+    }
+    json!({ "patterns": patterns }).to_string()
+}
+
+#[cfg(windows)]
+fn navigate_with_referer(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    env: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+    url: &str,
+    referer: Option<&str>,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_2, ICoreWebView2Environment2,
+    };
+    use windows::core::{HSTRING, Interface};
+
+    // SAFETY: COM calls on the WebView2 UI thread.
+    unsafe {
+        if let Some(ref_val) = referer
+            && let (Ok(core2), Ok(env2)) = (
+                core.cast::<ICoreWebView2_2>(),
+                env.cast::<ICoreWebView2Environment2>(),
+            )
+        {
+            let hdrs = format!("Referer: {ref_val}\r\n");
+            let req = env2.CreateWebResourceRequest(
+                &HSTRING::from(url),
+                &HSTRING::from("GET"),
+                None,
+                &HSTRING::from(hdrs),
+            )?;
+            core2.NavigateWithWebResourceRequest(&req)?;
+            return Ok(());
+        }
+        core.Navigate(&HSTRING::from(url))
+    }
+}
+
+#[cfg(windows)]
+fn install_youtube_cdp(
+    view: &WebView,
+    policy: YoutubeEmbedPolicy,
+    initial_url: Option<(String, Option<String>)>,
+) -> windows::core::Result<()> {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+    use webview2_com::DevToolsProtocolEventReceivedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DevToolsProtocolEventReceivedEventArgs2;
+    use windows::core::{HSTRING, Interface, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    let env = view.environment();
+    let fetch_params = build_fetch_enable_params(policy);
+    let redirected: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+
+    // SAFETY: COM event receivers are registered and invoked on the WebView2 UI thread.
+    unsafe {
+        let paused_rx =
+            core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Fetch.requestPaused"))?;
+        let core_paused = core.clone();
+        let redirected_paused = redirected.clone();
+        let paused_handler =
+            DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut json_raw = PWSTR::null();
+                args.ParameterObjectAsJson(&mut json_raw)?;
+                let params_str = webview2_com::take_pwstr(json_raw);
+                let session_id = args
+                    .cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>()
+                    .ok()
+                    .and_then(|a2| {
+                        let mut sid = PWSTR::null();
+                        a2.SessionId(&mut sid).ok()?;
+                        Some(if sid.is_null() {
+                            String::new()
+                        } else {
+                            webview2_com::take_pwstr(sid)
+                        })
+                    })
+                    .unwrap_or_default();
+
+                let Ok(params) = serde_json::from_str::<Value>(&params_str) else {
+                    return Ok(());
+                };
+                let Some(request_id) = params["requestId"].as_str().map(str::to_owned) else {
+                    return Ok(());
+                };
+                let req_url = params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let status_code = params["responseStatusCode"].as_u64().unwrap_or(0) as u16;
+                let has_err = params["responseErrorReason"].as_str().is_some();
+                if has_err || status_code != 200 {
+                    continue_cdp_paused(&core_paused, &session_id, &request_id, has_err);
+                    return Ok(());
+                }
+
+                let is_embed = policy.fix_blocked_embeds
+                    && req_url.starts_with("https://www.youtube.com/embed/");
+                let is_player = policy.block_ads && req_url.contains("/youtubei/v1/player");
+                if !is_embed && !is_player {
+                    continue_cdp_paused(&core_paused, &session_id, &request_id, false);
+                    return Ok(());
+                }
+
+                let raw_headers = params["responseHeaders"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let core_body = core_paused.clone();
+                let sid_body = session_id.clone();
+                let rid_body = request_id.clone();
+                let redir_cb = redirected_paused.clone();
+                let req_url_cb = req_url.clone();
+                call_cdp(
+                    &core_paused,
+                    &session_id,
+                    "Fetch.getResponseBody",
+                    &json!({ "requestId": request_id }).to_string(),
+                    Box::new(move |res| {
+                        let Ok(resp_json) = res else {
+                            continue_cdp_paused(&core_body, &sid_body, &rid_body, false);
+                            return;
+                        };
+                        let Ok(body_val) = serde_json::from_str::<Value>(&resp_json) else {
+                            continue_cdp_paused(&core_body, &sid_body, &rid_body, false);
+                            return;
+                        };
+                        let Some(body_str) = body_val["body"].as_str() else {
+                            continue_cdp_paused(&core_body, &sid_body, &rid_body, false);
+                            return;
+                        };
+                        let decoded = if body_val["base64Encoded"].as_bool() == Some(true) {
+                            let Some(bytes) = youtube::base64_decode(body_str) else {
+                                continue_cdp_paused(&core_body, &sid_body, &rid_body, false);
+                                return;
+                            };
+                            bytes
+                        } else {
+                            body_str.as_bytes().to_vec()
+                        };
+
+                        if is_embed
+                            && let Some(nocookie) =
+                                youtube::blocked_embed_nocookie_url(&req_url_cb, &decoded)
+                        {
+                            let fresh = redir_cb.borrow_mut().insert(nocookie.clone());
+                            if fresh {
+                                tracing::debug!(
+                                    "webhost: youtube blocked embed redirected natively"
+                                );
+                                let fulfill = json!({
+                                    "requestId": rid_body,
+                                    "responseCode": 302,
+                                    "responseHeaders": [{ "name": "Location", "value": nocookie }],
+                                })
+                                .to_string();
+                                let core_f = core_body.clone();
+                                let sid_f = sid_body.clone();
+                                let rid_f = rid_body.clone();
+                                call_cdp(
+                                    &core_body,
+                                    &sid_body,
+                                    "Fetch.fulfillRequest",
+                                    &fulfill,
+                                    Box::new(move |fres| {
+                                        if fres.is_err() {
+                                            continue_cdp_paused(&core_f, &sid_f, &rid_f, false);
+                                        }
+                                    }),
+                                );
+                                return;
+                            }
+                        }
+
+                        if is_player && let Some(cleaned) = youtube::strip_player_ads(&decoded) {
+                            tracing::debug!("webhost: youtube player ads stripped natively");
+                            let headers =
+                                youtube::rewrite_response_headers(&raw_headers, cleaned.len());
+                            let fulfill = json!({
+                                "requestId": rid_body,
+                                "responseCode": status_code,
+                                "responseHeaders": headers,
+                                "body": youtube::base64_encode(&cleaned),
+                            })
+                            .to_string();
+                            let core_f = core_body.clone();
+                            let sid_f = sid_body.clone();
+                            let rid_f = rid_body.clone();
+                            call_cdp(
+                                &core_body,
+                                &sid_body,
+                                "Fetch.fulfillRequest",
+                                &fulfill,
+                                Box::new(move |fres| {
+                                    if fres.is_err() {
+                                        continue_cdp_paused(&core_f, &sid_f, &rid_f, false);
+                                    }
+                                }),
+                            );
+                            return;
+                        }
+
+                        continue_cdp_paused(&core_body, &sid_body, &rid_body, false);
+                    }),
+                );
+                Ok(())
+            }));
+        let mut paused_tok = 0i64;
+        paused_rx.add_DevToolsProtocolEventReceived(&paused_handler, &mut paused_tok)?;
+
+        if initial_url.is_none() {
+            let attach_rx =
+                core.GetDevToolsProtocolEventReceiver(&HSTRING::from("Target.attachedToTarget"))?;
+            let core_attach = core.clone();
+            let fetch_sub = fetch_params.clone();
+            let attach_handler =
+                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut json_raw = PWSTR::null();
+                    args.ParameterObjectAsJson(&mut json_raw)?;
+                    let params_str = webview2_com::take_pwstr(json_raw);
+                    let Ok(params) = serde_json::from_str::<Value>(&params_str) else {
+                        return Ok(());
+                    };
+                    let sid = params["sessionId"].as_str().unwrap_or_default().to_owned();
+                    let waiting = params["waitingForDebugger"].as_bool() == Some(true);
+                    let ttype = params["targetInfo"]["type"].as_str().unwrap_or_default();
+                    if sid.is_empty() {
+                        return Ok(());
+                    }
+                    let core_resume = core_attach.clone();
+                    let sid_resume = sid.clone();
+                    if ttype == "iframe" || ttype == "page" {
+                        call_cdp(
+                            &core_attach,
+                            &sid,
+                            "Fetch.enable",
+                            &fetch_sub,
+                            Box::new(move |_| {
+                                if waiting {
+                                    call_cdp(
+                                        &core_resume,
+                                        &sid_resume,
+                                        "Runtime.runIfWaitingForDebugger",
+                                        "{}",
+                                        Box::new(|_| {}),
+                                    );
+                                }
+                            }),
+                        );
+                    } else if waiting {
+                        call_cdp(
+                            &core_attach,
+                            &sid,
+                            "Runtime.runIfWaitingForDebugger",
+                            "{}",
+                            Box::new(|_| {}),
+                        );
+                    }
+                    Ok(())
+                }));
+            let mut attach_tok = 0i64;
+            attach_rx.add_DevToolsProtocolEventReceived(&attach_handler, &mut attach_tok)?;
+            call_cdp(
+                &core,
+                "",
+                "Target.setAutoAttach",
+                &json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true
+                })
+                .to_string(),
+                Box::new(|_| {}),
+            );
+        }
+
+        let core_nav = core.clone();
+        call_cdp(
+            &core,
+            "",
+            "Fetch.enable",
+            &fetch_params,
+            Box::new(move |_| {
+                tracing::debug!("webhost: youtube cdp Fetch.enable ready");
+                if let Some((url, referer)) = initial_url {
+                    let _ = navigate_with_referer(&core_nav, &env, &url, referer.as_deref());
+                }
+            }),
+        );
+    }
+    Ok(())
+}
+
+/// The scheme the app's own pages are served under. WebView2 shows them at `https://gravecord-page.localhost/`.
+#[cfg(windows)]
+const PAGE_SCHEME: &str = "gravecord-page";
+
+/// Loads `html` as the top page from a scheme of the app's own, at the one path `/`.
+///
+/// Not `NavigateToString` (wry's `with_html`): a page loaded that way is `about:blank`, and wry drops every IPC
+/// message whose source address does not parse as a URI with a host, so nothing such a page posts ever arrives.
+#[cfg(windows)]
+fn serve_page(builder: WebViewBuilder<'_>, html: String) -> WebViewBuilder<'_> {
+    use wry::WebViewBuilderExtWindows;
+    let html = Arc::new(html.into_bytes());
+    builder
+        .with_https_scheme(true)
+        .with_custom_protocol(PAGE_SCHEME.to_owned(), move |_, request| {
+            let found = request.method() == wry::http::Method::GET && request.uri().path() == "/";
+            tracing::debug!(
+                "webhost: page request {} {}",
+                request.method(),
+                if found { "served" } else { "refused" }
+            );
+            wry::http::Response::builder()
+                .status(if found { 200 } else { 404 })
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .body(std::borrow::Cow::Owned(if found {
+                    html.as_ref().clone()
+                } else {
+                    Vec::new()
+                }))
+                .unwrap_or_else(|_| wry::http::Response::new(std::borrow::Cow::Owned(Vec::new())))
+        })
+        .with_url(format!("{PAGE_SCHEME}://localhost/"))
 }
 
 /// What the surface reports.
@@ -155,6 +786,9 @@ pub enum HostEvent {
     Failed(String),
 }
 
+/// The newest picture a provider player took of its page (PNG), replaced by the next: [`WebHost::take_still`].
+type StillSlot = Arc<Mutex<Option<Vec<u8>>>>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the window has no Win32 handle")]
@@ -168,12 +802,20 @@ enum Command {
     Place(Placement),
     Visible(bool),
     Close,
+    /// Take one picture of the page ([`WebHost::capture`]).
+    Still,
+    /// Load the page again ([`WebHost::reload`]).
+    Reload,
+    /// Run a script in the page ([`WebHost::evaluate`]).
+    Evaluate(String),
     Shutdown,
 }
 
 /// The parent's `HWND`, passed to the surface's thread.
+#[cfg(windows)]
 struct Parent(NonZeroIsize);
 
+#[cfg(windows)]
 impl HasWindowHandle for Parent {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let handle = raw_window_handle::Win32WindowHandle::new(self.0);
@@ -287,9 +929,11 @@ pub struct WebHost {
     events: Receiver<HostEvent>,
     waker: Arc<Waker>,
     shown: Arc<Mutex<Shown>>,
+    still: StillSlot,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 fn physical(rect: Px) -> Rect {
     Rect {
         position: PhysicalPosition::new(rect.left, rect.top).into(),
@@ -316,11 +960,6 @@ fn pump() -> bool {
     true
 }
 
-#[cfg(not(windows))]
-fn pump() -> bool {
-    true
-}
-
 /// Sleeps until a message arrives for the thread, a command is sent, or `timeout` passes.
 #[cfg(windows)]
 fn wait(waker: &Waker, timeout: Duration) {
@@ -340,13 +979,67 @@ fn wait(waker: &Waker, timeout: Duration) {
     }
 }
 
-#[cfg(not(windows))]
-fn wait(_: &Waker, timeout: Duration) {
-    std::thread::sleep(timeout.min(Duration::from_millis(8)));
+/// How often the surface checks its owner window without being told to: a net under the owner's own events.
+#[cfg(windows)]
+const RECHECK: Duration = Duration::from_millis(250);
+/// How often a provider player on screen takes a picture of itself ([`WebHost::take_still`]).
+pub const STILL_EVERY: Duration = Duration::from_secs(2);
+
+/// Asks the view for a PNG of what it shows; the picture replaces the one in `slot` when WebView2 has made it (on this
+/// thread, from its message pump). Nothing changes when it cannot.
+#[cfg(windows)]
+fn capture_still(view: &WebView, slot: &StillSlot) {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use wry::WebViewExtWindows;
+    // SAFETY: COM calls on the thread that made the view; the stream lives until the handler has read it.
+    unsafe {
+        let Ok(core) = view.controller().CoreWebView2() else {
+            return;
+        };
+        let Ok(stream) = CreateStreamOnHGlobal(Default::default(), true) else {
+            return;
+        };
+        let read = stream.clone();
+        let slot = slot.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            if result.is_ok()
+                && let Some(png) = read_stream(&read)
+                && let Ok(mut newest) = slot.lock()
+            {
+                *newest = Some(png);
+            }
+            Ok(())
+        }));
+        let _ = core.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        );
+    }
 }
 
-/// How often the surface checks its owner window without being told to: a net under the owner's own events.
-const RECHECK: Duration = Duration::from_millis(250);
+/// All the bytes of a stream, from its start.
+#[cfg(windows)]
+fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+    // SAFETY: reads of a stream this thread owns into a buffer of the size the stream reports.
+    unsafe {
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let size = usize::try_from(stat.cbSize).ok().filter(|size| *size > 0)?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut bytes = vec![0u8; size];
+        let mut read = 0u32;
+        stream
+            .Read(bytes.as_mut_ptr().cast(), size as u32, Some(&mut read))
+            .ok()
+            .ok()?;
+        bytes.truncate(read as usize);
+        Some(bytes)
+    }
+}
 
 #[cfg(windows)]
 mod owner_events {
@@ -494,7 +1187,7 @@ impl Popup {
         name
     }
 
-    fn new(owner: NonZeroIsize) -> Option<Self> {
+    fn new(owner: NonZeroIsize, transparent: bool) -> Option<Self> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
             DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
@@ -506,12 +1199,18 @@ impl Popup {
         use windows::core::w;
         let owner = HWND(owner.get() as *mut std::ffi::c_void);
         let class = Self::class_name();
-        // SAFETY: a borderless popup owned by the app's live main window, with
+        // SAFETY: a borderless popup owned by the app's live main window. A transparent one has
         // WS_EX_NOREDIRECTIONBITMAP so DWM composites WebView2's transparent DirectComposition
         // visual directly over GPUI without an opaque white GDI backing surface.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | if transparent {
+                        WS_EX_NOREDIRECTIONBITMAP
+                    } else {
+                        Default::default()
+                    },
                 class,
                 w!(""),
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -654,6 +1353,7 @@ impl Drop for Popup {
 }
 
 /// What one surface thread keeps between turns.
+#[cfg(windows)]
 struct Surface {
     placement: Placement,
     /// The app wants it shown (no overlay of its own over it).
@@ -661,12 +1361,14 @@ struct Surface {
     /// The web view's rectangle and visibility as last set.
     view: Option<Px>,
     view_visible: bool,
+    /// Where the surface was last logged on screen.
+    shown_once: Option<Px>,
     shown: Arc<Mutex<Shown>>,
 }
 
+#[cfg(windows)]
 impl Surface {
     /// Makes the window and the view match the placement, the app's wish and the owner's state.
-    #[cfg(windows)]
     fn apply(&mut self, popup: &mut Popup, view: &WebView) {
         let target = popup.target(self.placement, self.wanted);
         if let Some(layout) = target
@@ -677,6 +1379,15 @@ impl Surface {
         }
         let on_screen = popup.apply(target);
         let visible = on_screen.is_some();
+        if visible != self.view_visible || self.shown_once != on_screen {
+            tracing::debug!(
+                "webhost: surface {} at {:?} (view {:?})",
+                if visible { "shown" } else { "hidden" },
+                on_screen,
+                self.view
+            );
+            self.shown_once = on_screen;
+        }
         if visible != self.view_visible {
             // A hidden view stops drawing (WebView2 suspends its rendering), so a player out of view costs nothing.
             let _ = view.set_visible(visible);
@@ -691,17 +1402,9 @@ impl Surface {
             };
         }
     }
-
-    #[cfg(not(windows))]
-    fn apply(&mut self, view: &WebView) {
-        let target = layout(self.placement, (i32::MAX, i32::MAX)).filter(|_| self.wanted);
-        if let Some(layout) = target {
-            let _ = view.set_bounds(physical(layout.window));
-        }
-        let _ = view.set_visible(target.is_some());
-    }
 }
 
+#[cfg(windows)]
 fn run(
     parent: Parent,
     data_dir: PathBuf,
@@ -709,15 +1412,19 @@ fn run(
     page: Page,
     commands: Receiver<Command>,
     sender: Sender<HostEvent>,
-    (waker, shown): (Arc<Waker>, Arc<Mutex<Shown>>),
+    (waker, shown, still): (Arc<Waker>, Arc<Mutex<Shown>>, StillSlot),
 ) {
+    #[cfg(windows)]
+    let stills = matches!(page, Page::Url { .. });
     #[cfg(windows)]
     // SAFETY: once per thread, before any COM use.
     unsafe {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     #[cfg(windows)]
-    let popup = Popup::new(parent.0);
+    let background = page.opaque();
+    #[cfg(windows)]
+    let popup = Popup::new(parent.0, background.is_none());
     #[cfg(windows)]
     let Some(mut popup) = popup else {
         let _ = sender.send(HostEvent::Failed("no surface window".to_owned()));
@@ -732,8 +1439,19 @@ fn run(
         wanted: true,
         view: None,
         view_visible: true,
+        shown_once: None,
         shown,
     };
+    tracing::debug!(
+        "webhost: surface window made; building the web view ({} page, data in {})",
+        if background.is_some() {
+            "opaque"
+        } else {
+            "transparent"
+        },
+        data_dir.display()
+    );
+    let building = std::time::Instant::now();
     let mut context = WebContext::new(Some(data_dir));
     let ipc = sender.clone();
     // Made at the box's whole size; the first `apply` moves it into place.
@@ -745,19 +1463,55 @@ fn run(
             right: size.width(),
             bottom: size.height(),
         }))
-        .with_transparent(true)
+        .with_transparent(background.is_none())
         .with_autoplay(true);
+    let captcha_html = match &page {
+        Page::Captcha { html, .. } => Some(html.clone()),
+        _ => None,
+    };
+    let youtube_policy = match &page {
+        Page::Html(_, _, yt) | Page::Url { youtube: yt, .. } => *yt,
+        Page::Captcha { .. } | Page::Site(_) => YoutubeEmbedPolicy::default(),
+    };
+    let deferred_url = match &page {
+        Page::Url {
+            url,
+            referer,
+            youtube,
+        } if youtube.any_enabled() => Some((url.clone(), referer.clone())),
+        _ => None,
+    };
     let builder = match page {
-        Page::Html(html) => builder.with_html(html),
-        Page::Url { url, referer } => {
-            let mut headers = wry::http::HeaderMap::new();
-            if let Some(value) = referer.and_then(|r| wry::http::HeaderValue::from_str(&r).ok()) {
-                headers.insert(wry::http::header::REFERER, value);
+        Page::Html(html, _, _) => {
+            let builder = match background {
+                Some(Rgb(r, g, b)) => builder.with_background_color((r, g, b, 255)),
+                None => builder,
+            };
+            serve_page(builder, html)
+        }
+        Page::Captcha { user_agent, .. } => match user_agent {
+            Some(user_agent) => builder.with_user_agent(user_agent),
+            None => builder,
+        },
+        Page::Site(url) => builder.with_url(url),
+        Page::Url {
+            url,
+            referer,
+            youtube,
+        } => {
+            if youtube.any_enabled() {
+                builder.with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
+            } else {
+                let mut headers = wry::http::HeaderMap::new();
+                if let Some(value) = referer.and_then(|r| wry::http::HeaderValue::from_str(&r).ok())
+                {
+                    headers.insert(wry::http::header::REFERER, value);
+                }
+                builder
+                    .with_url(url)
+                    .with_headers(headers)
+                    .with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
             }
-            builder
-                .with_url(url)
-                .with_headers(headers)
-                .with_initialization_script(TRANSPARENT_STYLE_SCRIPT)
         }
     };
     let view: WebView = match builder
@@ -775,20 +1529,77 @@ fn run(
                 },
                 _ => return,
             };
+            if let HostEvent::Message { data, .. } = &event
+                && let Some(token) = data["token"].as_str()
+            {
+                tracing::debug!(
+                    "webhost: captcha token from the page: {} (the page counted {})",
+                    token_print(token),
+                    data["length"]
+                );
+            }
+            // Names only: a message's data can carry a captcha token.
+            tracing::debug!(
+                "webhost: message {}",
+                match &event {
+                    HostEvent::Message { data, .. } => data
+                        .as_object()
+                        .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
+                        .unwrap_or_default(),
+                    other => format!("{other:?}"),
+                }
+            );
             let _ = ipc.send(event);
         })
         // Links the page opens never get a window of their own.
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_on_page_load_handler(|event, url| {
+            let scheme = url.split(':').next().unwrap_or_default().to_owned();
+            match event {
+                wry::PageLoadEvent::Started => {
+                    tracing::debug!("webhost: page load started ({scheme})")
+                }
+                wry::PageLoadEvent::Finished => {
+                    tracing::debug!("webhost: page load finished ({scheme})")
+                }
+            }
+        })
         .build_as_child(&parent)
     {
-        Ok(view) => view,
+        Ok(view) => {
+            tracing::debug!(
+                "webhost: web view up after {}ms",
+                building.elapsed().as_millis()
+            );
+            if let Some(html) = captcha_html
+                && let Err(error) = serve_captcha(&view, html)
+            {
+                tracing::warn!("webhost: the captcha page could not be served: {error}");
+                let _ = sender.send(HostEvent::Failed(error.to_string()));
+                return;
+            }
+            if youtube_policy.any_enabled()
+                && let Err(error) = install_youtube_cdp(&view, youtube_policy, deferred_url)
+            {
+                tracing::warn!("webhost: youtube cdp setup failed: {error}");
+            }
+            view
+        }
         Err(error) => {
+            tracing::warn!("webhost: the web view failed: {error}");
             let _ = sender.send(HostEvent::Failed(error.to_string()));
             return;
         }
     };
     let mut dirty = true;
+    // What the page looks like a few seconds in, for the debug log: whether the IPC bridge exists, whether a script
+    // it loaded defined its global, and how far the document got.
+    let started = std::time::Instant::now();
+    let mut probes = [3u64, 12].into_iter().peekable();
     let mut checked = std::time::Instant::now();
+    // A provider player sends pictures of itself; the app's own pages (activities, captcha) do not.
+    #[cfg(windows)]
+    let mut still_at = stills.then(std::time::Instant::now);
     loop {
         if !pump() {
             return;
@@ -813,7 +1624,21 @@ fn run(
                 Ok(Command::Close) => {
                     let _ = view.evaluate_script("relay.close()");
                 }
-                Ok(Command::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                Ok(Command::Still) => capture_still(&view, &still),
+                Ok(Command::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Off the screen first: tearing the view down can take a while, and the app draws in its place.
+                    let _ = view.set_visible(false);
+                    #[cfg(windows)]
+                    popup.apply(None);
+                    return;
+                }
+                Ok(Command::Evaluate(script)) => {
+                    let _ = view.evaluate_script(&script);
+                }
+                Ok(Command::Reload) => {
+                    tracing::debug!("webhost: reloading the page");
+                    let _ = view.reload();
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -827,10 +1652,26 @@ fn run(
         if dirty {
             #[cfg(windows)]
             surface.apply(&mut popup, &view);
-            #[cfg(not(windows))]
-            surface.apply(&view);
             dirty = false;
             checked = std::time::Instant::now();
+        }
+        #[cfg(windows)]
+        if let Some(at) = still_at.as_mut()
+            && at.elapsed() >= STILL_EVERY
+            && surface.view_visible
+            && surface.wanted
+        {
+            capture_still(&view, &still);
+            *at = std::time::Instant::now();
+        }
+        if probes
+            .peek()
+            .is_some_and(|at| started.elapsed() >= Duration::from_secs(*at))
+        {
+            probes.next();
+            let _ = view.evaluate_script_with_callback(PROBE_SCRIPT, |result| {
+                tracing::debug!("webhost: page state {result}");
+            });
         }
         wait(&waker, RECHECK);
     }
@@ -845,18 +1686,55 @@ impl WebHost {
         data_dir: PathBuf,
         placement: Placement,
     ) -> Result<Self, Error> {
-        Self::with_page(window, data_dir, placement, RELAY_PAGE.to_owned())
+        Self::new_with_youtube(window, data_dir, placement, YoutubeEmbedPolicy::default())
     }
 
-    /// A surface showing the captcha page of one challenge ([`captcha_page`]); its answers are [`captcha_event`]s.
+    pub fn new_with_youtube(
+        window: &impl HasWindowHandle,
+        data_dir: PathBuf,
+        placement: Placement,
+        youtube: YoutubeEmbedPolicy,
+    ) -> Result<Self, Error> {
+        Self::with_page_kind(
+            window,
+            data_dir,
+            placement,
+            Page::Html(RELAY_PAGE.to_owned(), None, youtube),
+        )
+    }
+
+    /// A surface showing the captcha page of one challenge ([`captcha_page`]) at [`CAPTCHA_URL`]; its answers are
+    /// [`captcha_event`]s. `user_agent` is the one of the client that sends the token back: hCaptcha scores the
+    /// browser that solves it, and Discord compares that with the request that carries the token.
     pub fn captcha(
         window: &impl HasWindowHandle,
         data_dir: PathBuf,
         placement: Placement,
         sitekey: &str,
         rqdata: Option<&str>,
+        invisible: bool,
+        user_agent: Option<&str>,
     ) -> Result<Self, Error> {
-        Self::with_page(window, data_dir, placement, captcha_page(sitekey, rqdata))
+        Self::with_page_kind(
+            window,
+            data_dir,
+            placement,
+            Page::Captcha {
+                html: captcha_page(sitekey, rqdata, invisible),
+                user_agent: user_agent.map(str::to_owned),
+            },
+        )
+    }
+
+    /// A surface loading `url` as its top page as it is, with WebView2's own user agent: the browser captcha page
+    /// ([`BrowserCaptcha`]) shown in the app.
+    pub fn site(
+        window: &impl HasWindowHandle,
+        data_dir: PathBuf,
+        placement: Placement,
+        url: &str,
+    ) -> Result<Self, Error> {
+        Self::with_page_kind(window, data_dir, placement, Page::Site(url.to_owned()))
     }
 
     /// A surface loading `url` as its top page, for a provider's embedded player (YouTube, TikTok, Twitch, Spotify).
@@ -868,6 +1746,24 @@ impl WebHost {
         url: &str,
         referer: Option<&str>,
     ) -> Result<Self, Error> {
+        Self::player_with_youtube(
+            window,
+            data_dir,
+            placement,
+            url,
+            referer,
+            YoutubeEmbedPolicy::default(),
+        )
+    }
+
+    pub fn player_with_youtube(
+        window: &impl HasWindowHandle,
+        data_dir: PathBuf,
+        placement: Placement,
+        url: &str,
+        referer: Option<&str>,
+        youtube: YoutubeEmbedPolicy,
+    ) -> Result<Self, Error> {
         Self::with_page_kind(
             window,
             data_dir,
@@ -875,19 +1771,24 @@ impl WebHost {
             Page::Url {
                 url: url.to_owned(),
                 referer: referer.map(str::to_owned),
+                youtube,
             },
         )
     }
 
-    fn with_page(
+    /// Only WebView2 hosts a surface: elsewhere no surface is made and the caller keeps its fallback.
+    #[cfg(not(windows))]
+    fn with_page_kind(
         window: &impl HasWindowHandle,
         data_dir: PathBuf,
         placement: Placement,
-        html: String,
+        page: Page,
     ) -> Result<Self, Error> {
-        Self::with_page_kind(window, data_dir, placement, Page::Html(html))
+        let _ = (window, data_dir, placement, page);
+        Err(Error::NoHandle)
     }
 
+    #[cfg(windows)]
     fn with_page_kind(
         window: &impl HasWindowHandle,
         data_dir: PathBuf,
@@ -906,21 +1807,31 @@ impl WebHost {
         let (event_sender, events) = channel();
         let waker = Arc::new(Waker::new());
         let shown = Arc::new(Mutex::new(Shown::default()));
+        let still = StillSlot::default();
+        // A panic inside the web view's setup would end the thread with nothing said: it is reported as a failure.
+        let failed = event_sender.clone();
         let thread = std::thread::Builder::new()
             .name("dc-webhost".to_owned())
             .spawn({
                 let waker = waker.clone();
                 let shown = shown.clone();
+                let still = still.clone();
                 move || {
-                    run(
-                        parent,
-                        data_dir,
-                        placement,
-                        page,
-                        command_receiver,
-                        event_sender,
-                        (waker, shown),
-                    )
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        run(
+                            parent,
+                            data_dir,
+                            placement,
+                            page,
+                            command_receiver,
+                            event_sender,
+                            (waker, shown, still),
+                        )
+                    }));
+                    if ran.is_err() {
+                        let _ = failed
+                            .send(HostEvent::Failed("the surface thread panicked".to_owned()));
+                    }
                 }
             })
             .map_err(|_| Error::NoHandle)?;
@@ -929,6 +1840,7 @@ impl WebHost {
             events,
             waker,
             shown,
+            still,
             thread: Some(thread),
         })
     }
@@ -971,6 +1883,21 @@ impl WebHost {
         self.send(Command::Visible(visible));
     }
 
+    /// Runs `script` in the page, for tests that drive it.
+    pub fn evaluate(&self, script: &str) {
+        self.send(Command::Evaluate(script.to_owned()));
+    }
+
+    /// Loads the page again, for a page whose scripts never arrived.
+    pub fn reload(&self) {
+        self.send(Command::Reload);
+    }
+
+    /// Asks for one picture of the page (PNG), read with [`WebHost::take_still`] once WebView2 has made it.
+    pub fn capture(&self) {
+        self.send(Command::Still);
+    }
+
     /// Empties the frame (the activity was left).
     pub fn close(&self) {
         self.send(Command::Close);
@@ -979,6 +1906,12 @@ impl WebHost {
     /// What the surface's window last did.
     pub fn shown(&self) -> Shown {
         self.shown.lock().map(|shown| *shown).unwrap_or_default()
+    }
+
+    /// The newest picture a provider player took of its page while on screen (PNG), taken out of the slot; `None`
+    /// when none was taken since the last call. Only the newest is kept.
+    pub fn take_still(&self) -> Option<Vec<u8>> {
+        self.still.lock().ok()?.take()
     }
 }
 
@@ -997,11 +1930,65 @@ mod tests {
 
     #[test]
     fn the_page_carries_the_sitekey_and_rqdata_as_strings() {
-        let page = captcha_page("test-key", Some("rq-data"));
+        let page = captcha_page("test-key", Some("rq-data"), false);
         assert!(page.contains("sitekey:\"test-key\""));
         assert!(page.contains("const rq=\"rq-data\";"));
         assert!(page.contains("js.hcaptcha.com/1/api.js"));
-        assert!(captcha_page("k", None).contains("const rq=null;"));
+        // As the official component loads it: no `host`, the page's own origin (discord.com) stands.
+        assert!(!page.contains("host="));
+        assert!(!page.contains("__"));
+        assert!(captcha_page("k", None, false).contains("const rq=null;"));
+    }
+
+    /// wry defines `window.ipc` as a non-configurable property before page scripts run: a top-level declaration of
+    /// the same name throws and nothing on the page runs.
+    #[test]
+    fn the_page_declares_nothing_named_ipc() {
+        let page = captcha_page("k", Some("r"), false);
+        for declaration in ["const ipc", "let ipc", "var ipc", "function ipc"] {
+            assert!(!page.contains(declaration), "{declaration}");
+        }
+    }
+
+    /// rqdata goes to the widget with `setData` right after it is rendered, and again whenever hCaptcha may start a
+    /// new challenge (closed, expired, an error), as the official component does (module 198725, `S`).
+    #[test]
+    fn rqdata_is_set_after_render_and_again_after_each_challenge() {
+        let page = captcha_page("k", Some("RQ"), false);
+        let render = page.find("id=hcaptcha.render(").expect("render");
+        let first = page[render..].find("apply();").expect("set after render") + render;
+        assert!(first > render);
+        assert!(page.contains("hcaptcha.setData(id,{rqdata:rq})"));
+        assert!(page.contains("const rq=\"RQ\";"));
+        for callback in [
+            "'close-callback'",
+            "'chalexpired-callback'",
+            "'expired-callback'",
+            "'error-callback'",
+        ] {
+            let at = page.find(callback).expect(callback);
+            let line = &page[at..page[at..].find('\n').map_or(page.len(), |end| at + end)];
+            assert!(line.contains("apply()"), "{callback} applies rqdata again");
+        }
+        // A closed or expired challenge is no failure: the widget stays for the next try.
+        assert!(page.contains("'challenge-closed'"));
+        // No rqdata: nothing is set.
+        assert!(captcha_page("k", None, false).contains("const rq=null;"));
+    }
+
+    /// `should_serve_invisible`: the widget is invisible and run at once (`execute` after `setData`), and again after
+    /// a closed challenge, as the official component runs it.
+    #[test]
+    fn an_invisible_challenge_runs_after_its_rqdata() {
+        let page = captcha_page("k", Some("RQ"), true);
+        assert!(page.contains("const invisible=true;"));
+        assert!(page.contains("size:invisible?'invisible':'normal'"));
+        let apply = page.find("const apply=").expect("apply");
+        let line = &page[apply..apply + page[apply..].find('\n').unwrap()];
+        let set = line.find("setData").expect("setData");
+        let execute = line.find("execute").expect("execute");
+        assert!(set < execute, "rqdata before the challenge runs");
+        assert!(captcha_page("k", None, false).contains("const invisible=false;"));
     }
 
     #[test]
@@ -1009,6 +1996,7 @@ mod tests {
         let page = captcha_page(
             "\"};alert(1);//",
             Some("</script><script>alert(2)</script>"),
+            false,
         );
         assert!(!page.contains("</script><script>alert(2)"));
         assert!(page.contains(r"<\/script>"));
@@ -1047,6 +2035,18 @@ mod tests {
         assert_eq!(
             captcha_event(&message(CAPTCHA_ORIGIN, json!({"error": "script"}))),
             Some(CaptchaEvent::Failed)
+        );
+        assert_eq!(
+            captcha_event(&message(CAPTCHA_ORIGIN, json!({"script": true}))),
+            Some(CaptchaEvent::ScriptLoaded)
+        );
+        assert_eq!(
+            captcha_event(&message(CAPTCHA_ORIGIN, json!({"challenge": true}))),
+            Some(CaptchaEvent::Challenge(true))
+        );
+        assert_eq!(
+            captcha_event(&message(CAPTCHA_ORIGIN, json!({"challenge": false}))),
+            Some(CaptchaEvent::Challenge(false))
         );
         assert_eq!(captcha_event(&HostEvent::Ready), None);
     }

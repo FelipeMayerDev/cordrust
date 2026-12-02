@@ -3,6 +3,14 @@ use crate::tray::{Action, State, Voice};
 use gpui::Context;
 
 impl Root {
+    pub(crate) fn tray_action_opened_dialog(&self, action: Action) -> bool {
+        match action {
+            Action::Camera => self.voice_dialog_open(),
+            Action::Disconnect => self.voice_alert.is_some(),
+            _ => false,
+        }
+    }
+
     fn tray_voice(&self) -> Voice {
         let me = self.stores.current_user.as_ref().map(|user| user.id);
         let state = self
@@ -12,6 +20,7 @@ impl Root {
             .and_then(|states| states.iter().find(|state| Some(state.user_id) == me));
         Voice {
             connected: self.call.as_ref().is_some_and(|call| call.connected),
+            camera: self.call.as_ref().is_some_and(|call| call.camera),
             speaking: me.is_some_and(|me| self.speaking.contains(&me)),
             self_mute: self.engine_mute(),
             self_deaf: self.self_deaf,
@@ -21,11 +30,17 @@ impl Root {
         }
     }
     pub(super) fn refresh_tray(&mut self, unread: bool) {
+        let voice = self.tray_voice();
+        #[cfg(windows)]
+        self.notification_runtime.call_buttons(voice);
         self.tray_runtime.refresh(State {
-            voice: self.tray_voice(),
+            voice,
             unread,
             icons: crate::branding::selected(),
             close_to_tray: self.pref_on("os_minimize_to_tray", true),
+            // Not in the pinned client: NoSystemBadge (Vencord `src/plugins/noSystemBadge.discordDesktop`) makes
+            // `setSystemTrayIcon` do nothing.
+            still_icon: crate::plugin_on!("NoSystemBadge"),
         });
     }
     pub(super) fn tray_action(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -38,6 +53,8 @@ impl Root {
             return;
         }
         match action {
+            Action::Camera => self.voice_camera_clicked(cx),
+            Action::Disconnect => self.disconnect_from_call(cx),
             // The panel's Activate and the menu's Open: the window never closed, it is brought
             // forward.
             Action::Open => {

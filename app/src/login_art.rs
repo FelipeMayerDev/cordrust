@@ -1,5 +1,5 @@
 //! The login screen's artwork. Static files of the pinned build's CDN, fetched on first use and kept on disk next to the
-//! fonts (`fonts.rs` does the same); nothing is bundled (`DECISIONS.md`).
+//! fonts (`fonts.rs` does the same); nothing is bundled.
 
 use anyhow::{Context as _, Result};
 use dc_proto::pin;
@@ -60,5 +60,14 @@ pub async fn load(client: &dc_http::Client) -> ArtBytes {
 /// A scanned account's avatar from the public CDN.
 pub async fn avatar(client: &dc_http::Client, user: &str, hash: &str) -> Option<Vec<u8>> {
     let url = format!("https://cdn.discordapp.com/avatars/{user}/{hash}.png?size=240");
-    client.fetch_public(&url).await.ok()
+    let fetched = client.fetch_public(&url).await;
+    match &fetched {
+        Ok(bytes) => tracing::debug!(
+            "scanned account picture: {} bytes, png: {}",
+            bytes.len(),
+            bytes.starts_with(b"\x89PNG")
+        ),
+        Err(error) => tracing::debug!("scanned account picture not fetched: {error}"),
+    }
+    fetched.ok()
 }

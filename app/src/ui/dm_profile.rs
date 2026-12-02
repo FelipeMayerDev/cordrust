@@ -32,7 +32,7 @@ const CLASSIC_BIO_LINES: usize = 6;
 /// profile says; anyone else's is theirs.
 pub(super) fn shown_bio(user: Id, bio: Option<String>) -> Option<String> {
     if user != super::blocked::CHANGELOG_USER {
-        return bio;
+        return bio.map(|s| super::plugin_hooks::fake_profile_themes::visible_bio(&s).into_owned());
     }
     let mut catch_up = String::new();
     for (text, tag) in dc_intl::format_runs("RCYeBL", &[]) {
@@ -386,10 +386,30 @@ impl Root {
         guild: Option<Id>,
         sidebar: bool,
     ) -> Option<ProfileTheme> {
+        if super::plugin_hooks::no_profile_themes::blocks(
+            user,
+            self.stores.current_user.as_ref().map(|me| me.id),
+        ) {
+            return None;
+        }
         let body = self.fetched.get(&format!("profile:{user}"))?;
-        let known = self.stores.users.get(&user);
+        let known = self
+            .stores
+            .users
+            .get(&user)
+            .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == user));
+        let own_nitro = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user)
+            && self.premium() == dc_state::premium::PremiumType::Nitro;
         let palette = known.and_then(|known| self.avatar_palette_pair(known));
-        let colours = profile_theme::profile_colours(body, palette, guild)?;
+        let colours = super::plugin_hooks::fake_profile_themes::profile_colors(
+            body,
+            profile_theme::profile_colours_for(body, palette, guild, own_nitro),
+            guild,
+        )?;
         let viewer = super::theme();
         Some(ProfileTheme::new(
             colours,
@@ -410,15 +430,22 @@ impl Root {
                 themed: true,
                 theme: Some(theme),
             },
-            None => Palette {
-                top: color("--chat-background-default"),
-                bottom: color("--chat-background-default"),
-                overlay: hsla(0., 0., 0., 0.),
-                text: color("--text-default").into(),
-                subtle: color("--interactive-text-default").into(),
-                themed: false,
-                theme: None,
-            },
+            None => {
+                let surface = color(if super::settings::client_theme::active().is_some() {
+                    "--background-surface-high"
+                } else {
+                    "--chat-background-default"
+                });
+                Palette {
+                    top: surface,
+                    bottom: surface,
+                    overlay: hsla(0., 0., 0., 0.),
+                    text: color("--text-default").into(),
+                    subtle: color("--interactive-text-default").into(),
+                    themed: false,
+                    theme: None,
+                }
+            }
         }
     }
 
@@ -430,8 +457,16 @@ impl Root {
     /// palette colour, `PRIMARY_800` while that loads.
     pub(super) fn profile_banner_fill(&self, user: &User, guild: Option<Id>) -> Rgba {
         let body = self.fetched.get(&format!("profile:{}", user.id));
+        let no_themes = super::plugin_hooks::no_profile_themes::blocks(
+            user.id,
+            self.stores.current_user.as_ref().map(|me| me.id),
+        );
         let listed = body.and_then(|body| {
-            let theme = |profile: &Value| profile["theme_colors"][0].as_u64();
+            let theme = |profile: &Value| {
+                (!no_themes)
+                    .then(|| profile["theme_colors"][0].as_u64())
+                    .flatten()
+            };
             let for_guild = guild.is_some_and(|g| {
                 body["guild_member_profile"]["guild_id"].as_str() == Some(g.to_string().as_str())
             });
@@ -462,7 +497,9 @@ impl Root {
                 .collect();
             let links = super::link_runs(&spans);
             let root = cx.weak_entity();
-            crate::inline::inline(pieces, px(18.)).on_piece_click(move |piece, _, cx| {
+            crate::inline::inline(pieces, px(18.))
+                .direction(crate::inline::Direction::AutoStart)
+                .on_piece_click(move |piece, _, cx| {
                 if let Some(Some((url, label))) = links.get(piece).cloned() {
                     let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
                 }
@@ -516,6 +553,7 @@ impl Root {
         let root = cx.weak_entity();
         crate::inline::inline(pieces, px(18.))
             .line_clamp(lines, cut)
+            .direction(crate::inline::Direction::AutoStart)
             .on_piece_click(move |piece, _, cx| {
                 if let Some(Some((url, label))) = links.get(piece).cloned() {
                     let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
@@ -547,6 +585,58 @@ impl Root {
             }))
     }
 
+    pub(super) fn mutual_guild_icons(
+        &self,
+        body: Option<&serde_json::Value>,
+        palette: &Palette,
+    ) -> impl IntoElement {
+        let specs = mutual_guild_icon_specs(body, &self.stores.guilds);
+        let last = specs.len().saturating_sub(1);
+        let bg = palette.token("--background-surface-highest");
+        div()
+            .flex()
+            .items_center()
+            .children(specs.into_iter().enumerate().map(move |(index, spec)| {
+                let picture = self.images.get(&format!("guild:{}", spec.id)).cloned();
+                if picture.is_none()
+                    && let Some(hash) = spec.icon_hash.as_deref()
+                {
+                    self.images.want(
+                        format!("guild:{}", spec.id),
+                        super::guild_icon_url(spec.id, hash),
+                    );
+                }
+                div()
+                    .size(px(18.))
+                    .rounded(px(6.))
+                    .p(px(1.))
+                    .bg(bg)
+                    .when(index != last, |this| this.mr(px(-3.)))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .rounded(px(5.))
+                            .overflow_hidden()
+                            .bg(color("--background-mod-muted"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(8.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(palette.text)
+                            .children(picture.map(|img_arc| {
+                                img(img_arc)
+                                    .size(px(16.))
+                                    .rounded(px(5.))
+                                    .object_fit(gpui::ObjectFit::Cover)
+                            }))
+                            .when(!self.images.contains_key(&format!("guild:{}", spec.id)), |this| {
+                                this.child(spec.acronym)
+                            }),
+                    )
+            }))
+    }
+
     /// `container_IqWmhA managed_IqWmhA` (module 567556): the badges in a pill, six and a "+N" overflow button when
     /// badge management is on. `None` without badges.
     pub(super) fn badge_pill(
@@ -556,19 +646,34 @@ impl Root {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let mut badges = self.profile_badges(place, user, cx);
+        self.badge_pill_in(place, user, self.guild, palette, cx)
+    }
+
+    pub(super) fn badge_pill_in(
+        &self,
+        place: &'static str,
+        user: Id,
+        guild: Option<Id>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut badges = self.profile_badges_in(place, user, guild, cx);
         if badges.is_empty() {
             return None;
         }
         // Module 567556 `e8`: `isTargetUserBot` (the user's `bot`) turns badge management off and `eJ` draws the list
         // without the `managed_IqWmhA` pill (`ea && !isTargetUserBot`): bare `container_IqWmhA` (`margin: 1px 0`).
         let bot = self.stores.users.get(&user).is_some_and(|known| known.bot);
-        let (shown, overflow) = managed_badges(badges.len(), self.badge_management() && !bot);
+        let (shown, overflow) = managed_badges(
+            badges.len(),
+            self.badge_management() && !bot && !super::plugin_hooks::equi_tweaks::show_all_badges(),
+        );
         badges.truncate(shown);
         let username = self
             .stores
             .users
             .get(&user)
+            .or_else(|| self.stores.current_user.as_ref().filter(|me| me.id == user))
             .map(|known| known.display_name().to_owned());
         let hover = palette.pill_background(true);
         let overflow_button = (overflow > 0).then(|| {
@@ -727,6 +832,10 @@ impl Root {
         let has_pronouns = pronouns.is_some();
         let platform =
             self.platform_icons(user.id, super::plugin_hooks::PlatformPlace::Profile, cx);
+        let has_platform = platform.is_some();
+        // Not in the pinned client: UserVoiceShow (`plugin_hooks/user_voice_show.rs`).
+        let voice =
+            self.user_voice_indicator(user.id, super::plugin_hooks::VoicePlace::Profile, cx);
         let note = Some(self.stores.notes.text_of(user_id))
             .filter(|note| !note.is_empty())
             .map(str::to_owned);
@@ -759,11 +868,19 @@ impl Root {
         // `an` of module 289287 (a non-user bot: the system account, or a bot tagged `0000`): the names open nothing
         // (`onClickName` is unset) and there is no note button.
         let non_user_bot = user.non_user_bot();
-        let display_name = if guild.is_some() {
-            self.guild_display_name(user)
-        } else {
-            self.dm_display_name(user)
-        };
+        let display_name = self
+            .smyn_first_name(
+                user,
+                guild,
+                super::plugin_hooks::show_me_your_name::Place::ProfilePopout,
+            )
+            .unwrap_or_else(|| {
+                if guild.is_some() {
+                    self.guild_display_name(user)
+                } else {
+                    self.dm_display_name(user)
+                }
+            });
         let open = move |id: &'static str, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("{place}-{id}-{user_id}")))
@@ -779,7 +896,7 @@ impl Root {
         // into the 24px line), and `isBot_C2XpHA` on the username row (8px above it, 6px between its items).
         let tag_kind = if user.system {
             Some(super::message_header::AppTag::Official)
-        } else if user.bot {
+        } else if user.bot && !super::plugin_hooks::more_user_tags_hides_bot_tag() {
             Some(super::message_header::AppTag::App {
                 verified: user.verified_bot(),
             })
@@ -819,7 +936,13 @@ impl Root {
                                     self.app_tag_px(kind, format!("{place}-app-tag-{user_id}"), cx)
                                         .mt(px(if large { 7. } else { 3. })),
                                 )
-                            }),
+                            })
+                            .children(self.more_user_tags_profile_tag(user, guild).map(|tag| {
+                                div()
+                                    .flex_none()
+                                    .mt(px(if large { 7. } else { 3. }))
+                                    .child(tag)
+                            })),
                     )
                     .when(!non_user_bot && note_visible.is_some(), |this| {
                         this.child(div().flex_none().self_start().child(note_button))
@@ -832,8 +955,8 @@ impl Root {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_y(px(2.))
-                    .gap_x(px(if has_pronouns || tag_kind.is_some() {
+                    .gap_y(px(if large { 4. } else { 2. }))
+                    .gap_x(px(if has_pronouns || has_platform || tag_kind.is_some() {
                         6.
                     } else {
                         9.33
@@ -853,42 +976,46 @@ impl Root {
                     })
                     // Not in the pinned client: PlatformIndicators' icons before the pronouns, which then show
                     // even without pronouns (`plugin_hooks/platform_indicators.rs`).
+                    .children(voice)
                     .when_some(platform, |this, icons| {
-                        if pronouns.is_none() {
-                            this.child(div().mx(px(1.)).size(px(4.)).rounded_full().bg(default))
-                                .child(icons)
-                        } else {
-                            this.child(icons)
-                        }
+                        this.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                            .child(icons)
                     })
                     .when_some(pronouns, |this, pronouns| {
-                        let tip = Tip::text(dc_intl::tr("Pronouns"), Side::Top).after(300);
+                        let tip = Tip::text(dc_intl::t!("GI2A8C"), Side::Top).after(300);
                         let target = div()
                             .id(SharedString::from(format!("{place}-pronouns-{user_id}")))
                             .mr(px(2.))
                             .child(pronouns);
                         // `dotSpacer_C2XpHA`: 4px in `--text-default`, 1px of margin each side.
-                        this.child(div().mx(px(1.)).size(px(4.)).rounded_full().bg(default))
-                            .child(self.with_tip(
-                                format!("{place}-pronouns-tip-{user_id}"),
-                                tip,
-                                target,
-                                cx,
-                            ))
-                    })
-                    .children(user.tag.as_ref().map(|tag| {
-                        if let Some(url) = tag.badge_url()
-                            && !self.images.contains_key(&url)
-                        {
-                            self.want_image(url.clone(), url, cx);
-                        }
-                        self.profile_server_tag_button(
-                            tag,
-                            palette,
-                            format!("{place}-tag-{user_id}"),
+                        this.when(!has_platform, |row| {
+                            row.child(div().mx(px(1.)).flex_none().size(px(4.)).rounded_full().bg(default))
+                        })
+                        .child(self.with_tip(
+                            format!("{place}-pronouns-tip-{user_id}"),
+                            tip,
+                            target,
                             cx,
-                        )
-                    }))
+                        ))
+                    })
+                    .children(
+                        (!super::plugin_hooks::declutter::hides_clan_tag())
+                            .then_some(user.tag.as_ref())
+                            .flatten()
+                            .map(|tag| {
+                                if let Some(url) = tag.badge_url()
+                                    && !self.images.contains_key(&url)
+                                {
+                                    self.want_image(url.clone(), url, cx);
+                                }
+                                self.profile_server_tag_button(
+                                    tag,
+                                    palette,
+                                    format!("{place}-tag-{user_id}"),
+                                    cx,
+                                )
+                            }),
+                    )
                     .children(self.badge_pill(place, user_id, palette, cx)),
             )
     }
@@ -937,6 +1064,9 @@ impl Root {
         let divider = palette.token("--border-subtle");
         let dot_cutout = "--user-profile-overlay-background";
 
+        let server_guild_ids: Vec<Id> = server_ids.iter().map(|(gid, _)| *gid).collect();
+        self.prefetch_mutual_server_members(&server_guild_ids, user_id);
+
         let servers_section = (server_count > 0).then(|| {
             let title = dc_intl::t!("fGlxFS", count = server_count as f64).to_string();
             let rows: Vec<AnyElement> = if servers_open {
@@ -970,6 +1100,14 @@ impl Root {
                             })
                             .into_any_element();
                         let gid = *gid;
+                        let details = self.mutual_server_details(
+                            "dm-sidebar",
+                            gid,
+                            user_id,
+                            subtle,
+                            strong,
+                            cx,
+                        );
                         Some(
                             self.mutual_row(
                                 SharedString::from(format!("dm-sidebar-server-{gid}")),
@@ -979,6 +1117,7 @@ impl Root {
                                 row_hover,
                             )
                             .aria_label(label)
+                            .children(details)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select(gid, None);
                                 cx.notify();
@@ -1043,7 +1182,11 @@ impl Root {
                             .get(&friend.id)
                             .cloned()
                             .unwrap_or_else(|| "offline".to_owned());
-                        let mobile = self.stores.presence.is_mobile_online(friend.id);
+                        let mobile = super::plugin_hooks::mobile_status(
+                            &self.stores,
+                            friend.id,
+                            self.stores.presence.is_mobile_online(friend.id),
+                        );
                         let subtext = self.mutual_friend_subtext(friend.id);
                         let leading = div()
                             .relative()
@@ -1178,11 +1321,13 @@ impl Root {
         let servers = body
             .and_then(|body| body["mutual_guilds"].as_array().map(Vec::len))
             .unwrap_or(0);
-        if friends == 0 && servers == 0 {
+        let groups = super::plugin_hooks::mutual_group_dms::mutual_groups(&self.stores, user).len();
+        if friends == 0 && servers == 0 && groups == 0 {
             return None;
         }
-        let both = friends > 0 && servers > 0;
-        let (size, line) = if both { (12., 16.) } else { (14., 18.) };
+        let multi =
+            usize::from(friends > 0) + usize::from(servers > 0) + usize::from(groups > 0) > 1;
+        let (size, line) = if multi { (12., 16.) } else { (14., 18.) };
         let subtle = palette.subtle;
         let section = |id: String| {
             div()
@@ -1192,6 +1337,7 @@ impl Root {
                 .items_center()
                 .gap(px(4.))
                 .cursor_pointer()
+                .hover(|style| style.underline())
                 .text_size(px(size))
                 .line_height(px(line))
                 .text_color(subtle)
@@ -1220,7 +1366,7 @@ impl Root {
                             .child(dc_intl::t!("5s9jl+", count = friends)),
                     )
                 })
-                .when(both, |this| {
+                .when(friends > 0 && (servers > 0 || groups > 0), |this| {
                     this.child(div().size(px(4.)).rounded_full().bg(subtle))
                 })
                 .when(servers > 0, |this| {
@@ -1235,8 +1381,29 @@ impl Root {
                                     cx,
                                 )
                             }))
+                            .when(friends == 0, |row| {
+                                row.child(self.mutual_guild_icons(body, palette))
+                            })
                             // Module 791556: the count through 186272 (`eE3oep`).
                             .child(dc_intl::t!("eE3oep", count = servers)),
+                    )
+                })
+                .when(servers > 0 && groups > 0, |this| {
+                    this.child(div().size(px(4.)).rounded_full().bg(subtle))
+                })
+                .when(groups > 0, |this| {
+                    this.child(
+                        section(format!("{place}-mutual-groups"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.profile = None;
+                                this.open_full_profile_tab(
+                                    user,
+                                    super::full_profile::Tab::GroupDms,
+                                    window,
+                                    cx,
+                                )
+                            }))
+                            .child(super::plugin_hooks::mutual_group_dms::count_label(groups)),
                     )
                 })
                 .into_any_element(),
@@ -1390,7 +1557,7 @@ impl Root {
 
     /// The collection breadcrumb (`eo` of module 312294): "Game Collection" and up to four game icons, the last one
     /// counting the rest. Pressing it opens the full profile's Board.
-    fn game_collection(
+    pub(super) fn game_collection(
         &self,
         place: &str,
         user: Id,
@@ -1488,6 +1655,7 @@ impl Root {
             )
             .child(div().flex().items_center().gap(px(4.)).children(icons))
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.status_popout = None;
                 this.open_full_profile_tab(user, super::full_profile::Tab::Board, window, cx);
             }));
         // `container_M2WrKU`: with more than one card a background card peeks 8px under the first.
@@ -1718,13 +1886,47 @@ impl Root {
         }
     }
 
+    /// Exact width of the DM profile panel when `dm_profile()` will render `Some(_)`, or `None` when it is hidden.
+    /// Mirrors `dm_profile()`'s conditions so the cached `Kind::DmProfile` region matches its root element's width.
+    pub(super) fn dm_profile_region_width(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> Option<f32> {
+        if viewport_width < 1132. || !self.show_dm_profile || self.dm_call_shown() {
+            return None;
+        }
+        let channel = self.current_dm()?;
+        let user = self.stores.dm_recipient(channel)?;
+        let ignored = !self.is_blocked(user.id) && self.stores.is_ignored(user.id);
+        let gated = (self.is_blocked(user.id)
+            || (ignored && !self.stores.ignore_speedbump_disabled))
+            && !self.shown_blocked_profiles.contains(&user.id);
+        if gated {
+            return Some(320.);
+        }
+        let redesign = self.sidebar_redesign();
+        let loaded = self.fetched.contains_key(&format!("profile:{}", user.id));
+        let shown = SHOWN_SIDEBAR.get() == Some(user.id);
+        if redesign && !loaded && !shown {
+            return None;
+        }
+        if redesign {
+            Some(320. + 2. * self.sidebar_frame_margins(user.id, viewport_height).side)
+        } else {
+            Some(340.)
+        }
+    }
+
     pub(super) fn dm_profile(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let closing =
+            super::motion::side_panel::is_closing(super::motion::side_panel::Slot::DmProfile);
         if f32::from(window.viewport_size().width) < 1132.
-            || !self.show_dm_profile
+            || (!self.show_dm_profile && !closing)
             || self.dm_call_shown()
         {
             return None;
@@ -1997,6 +2199,7 @@ impl Root {
             .child(parts.member_since)
             .children(parts.voice_time)
             .children(parts.connections)
+            .children(self.song_spotlight_profile_section(user_id, true, cx))
             .when(has_cards, |this| {
                 this.child(
                     div()
@@ -2031,6 +2234,7 @@ impl Root {
                     .child(header)
                     .child(body),
             )
+            .child(super::scrollbar::thin_vertical_fade(scroll))
             .when(fades, |this| {
                 this.child(
                     div()
@@ -2264,6 +2468,7 @@ impl Root {
             .children(parts.requests)
             .children(parts.private)
             .children(parts.activity)
+            .children(self.song_spotlight_profile_section(user_id, true, cx))
             .child(overlay_box);
         let footer = (!self.full_profile_button_hidden() && !user.non_user_bot()).then(|| {
             div()
@@ -2662,6 +2867,38 @@ impl Root {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MutualGuildIcon {
+    id: Id,
+    icon_hash: Option<String>,
+    acronym: String,
+}
+
+fn mutual_guild_icon_specs(
+    body: Option<&serde_json::Value>,
+    guilds: &[dc_state::Guild],
+) -> Vec<MutualGuildIcon> {
+    body.and_then(|body| body["mutual_guilds"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?.parse::<Id>().ok()?;
+            let guild = guilds.iter().find(|g| g.id == id);
+            let icon_hash = guild.and_then(|g| g.icon.clone());
+            let name = guild
+                .map(|g| g.name.as_str())
+                .or_else(|| entry["nick"].as_str())
+                .unwrap_or("?");
+            Some(MutualGuildIcon {
+                id,
+                icon_hash,
+                acronym: dc_state::Guild::acronym_of(name),
+            })
+        })
+        .take(3)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2709,7 +2946,7 @@ mod tests {
 
     #[test]
     fn member_since_reads_the_snowflake() {
-        // loreanxavier's account, created on 29 October 2021 in the capture.
+        // An account created on 29 October 2021 in the capture.
         assert!(member_since(903_350_000_000_000_000).ends_with("2021"));
     }
 
@@ -2789,5 +3026,50 @@ mod tests {
         assert_eq!(assignments.variant(SIDEBAR_REDESIGN), None);
         assignments.force(SIDEBAR_REDESIGN, 1);
         assert_eq!(assignments.variant(SIDEBAR_REDESIGN), Some(1));
+    }
+
+    #[test]
+    fn mutual_guild_icons_take_top_three_with_acronym_fallback() {
+        let g1 = dc_state::Guild {
+            id: 10,
+            name: "Alpha Beta".into(),
+            icon: Some("h10".into()),
+            ..dc_state::Guild::default()
+        };
+        let g2 = dc_state::Guild {
+            id: 20,
+            name: "Gamma Delta".into(),
+            icon: None,
+            ..dc_state::Guild::default()
+        };
+        let body = json!({
+            "mutual_guilds": [
+                {"id": "10"},
+                {"id": "20"},
+                {"id": "30", "nick": "Unknown Guild"},
+                {"id": "40"}
+            ]
+        });
+        let specs = mutual_guild_icon_specs(Some(&body), &[g1, g2]);
+        assert_eq!(
+            specs,
+            vec![
+                MutualGuildIcon {
+                    id: 10,
+                    icon_hash: Some("h10".into()),
+                    acronym: "AB".into()
+                },
+                MutualGuildIcon {
+                    id: 20,
+                    icon_hash: None,
+                    acronym: "GD".into()
+                },
+                MutualGuildIcon {
+                    id: 30,
+                    icon_hash: None,
+                    acronym: "UG".into()
+                },
+            ]
+        );
     }
 }

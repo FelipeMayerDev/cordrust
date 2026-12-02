@@ -8,6 +8,7 @@
 use super::{Root, color, icon};
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, IntoElement, SharedString, div, prelude::*, px,
+    relative,
 };
 use std::collections::HashSet;
 
@@ -27,6 +28,11 @@ pub(super) fn glyph(copied: &HashSet<BlockKey>, key: BlockKey) -> Glyph {
     } else {
         Glyph::Copy
     }
+}
+
+/// `.markup_ku1OHH .codeContainer_ku1OHH { max-width: 50vw }` for a window `viewport_width` wide.
+fn code_container_cap(viewport_width: f32) -> f32 {
+    viewport_width * 0.5
 }
 
 /// `xs` icons are 16px (module 27989's size table).
@@ -64,23 +70,88 @@ impl Root {
                 let text = body.clone();
                 let _ = weak.update(cx, |this, cx| this.copy_code(key, text, cx));
             });
+        // `.markup pre`: a block at most 90% of the message's width; `.codeContainer_ku1OHH` inside it at most `50vw`;
+        // the `code` box fills both.
+        let cap = code_container_cap(self.viewport.0);
         div()
-            .group(group)
-            .relative()
             .mt(px(gap))
-            .w(px(640.))
-            .p(px(7.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(color("--background-mod-subtle"))
-            .bg(color("--background-code"))
-            .font_family(super::MONO)
-            .text_size(px(14.))
-            .line_height(px(18.))
-            .font_weight(FontWeight(400.))
-            .text_color(color("--text-code"))
-            .child(self.selectable_code(language, text, key))
-            .child(button)
+            .w_full()
+            .max_w(relative(0.9))
+            .child({
+                let shiki = super::plugin_hooks::shiki_codeblocks::shiki_code_theme(language);
+                let code_font: String = super::plugin_hooks::font_loader::active_code_font()
+                    .unwrap_or_else(|| super::MONO.to_owned());
+                let bg_color: gpui::Hsla = shiki
+                    .as_ref()
+                    .map(|t| t.background)
+                    .unwrap_or_else(|| color("--background-code").into());
+                let fg_color: gpui::Hsla = shiki
+                    .as_ref()
+                    .map(|t| t.foreground)
+                    .unwrap_or_else(|| color("--text-code").into());
+                let header = shiki.as_ref().and_then(|t| {
+                    use super::plugin_hooks::shiki_codeblocks::DeviconMode;
+                    let lang_label = language
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(|l| t.language_badge.map_or(l, |b| b.display_name))?;
+                    let mut row = div()
+                        .pb(px(4.))
+                        .mb(px(4.))
+                        .border_b_1()
+                        .border_color(color("--background-mod-subtle"))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.));
+                    if t.devicon_mode != DeviconMode::Disabled
+                        && let Some(badge) = t.language_badge
+                    {
+                        let badge_bg = if t.devicon_mode == DeviconMode::Color {
+                            gpui::rgb(badge.color)
+                        } else {
+                            gpui::rgb(0x6b7280)
+                        };
+                        row = row.child(
+                            div()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(badge_bg)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight(700.))
+                                .text_color(gpui::white())
+                                .child(badge.short_code),
+                        );
+                    }
+                    Some(
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(fg_color)
+                                .child(lang_label.to_owned()),
+                        ),
+                    )
+                });
+                div()
+                    .group(group)
+                    .relative()
+                    .w_full()
+                    .max_w(px(cap))
+                    .p(px(7.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .bg(bg_color)
+                    .font_family(code_font)
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight(400.))
+                    .text_color(fg_color)
+                    .children(header)
+                    .child(self.selectable_code(language, text, key))
+                    .child(button)
+            })
             .into_any_element()
     }
 
@@ -94,6 +165,13 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_block_is_at_most_half_the_window() {
+        assert_eq!(code_container_cap(1280.), 640.);
+        assert_eq!(code_container_cap(940.), 470.);
+        assert_eq!(code_container_cap(1920.), 960.);
+    }
 
     #[test]
     fn a_block_shows_the_copy_icon_until_it_is_copied() {

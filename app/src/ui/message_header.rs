@@ -137,7 +137,8 @@ pub(super) fn message_tag(system: bool, crosspost: bool, app: Option<AppTag>) ->
 /// `iconRoleId` (module 696451 `Y`) filtered by `fm` of module 376304: the member's highest role that has an icon,
 /// shown when the server has `ROLE_ICONS` or the role belongs to a subscription.
 pub(super) fn icon_role(guild: &dc_state::Guild, member_roles: &[Id]) -> Option<(Id, RoleIcon)> {
-    let shown = guild.features.iter().any(|feature| feature == "ROLE_ICONS");
+    let shown = guild.features.iter().any(|feature| feature == "ROLE_ICONS")
+        || super::plugin_hooks::equi_tweaks::force_role_icon();
     pick_icon_role(shown, &guild.role_icons, &guild.role_info, member_roles)
 }
 
@@ -252,7 +253,16 @@ impl Root {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mark = div()
+        let custom = self
+            .guild
+            .and_then(|guild| self.stores.members.get(guild, message.author.id))
+            .and_then(|member| member.timeout_until.as_deref())
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .and_then(|until| {
+                super::plugin_hooks::show_timeout_duration::display_for(until, chrono::Utc::now())
+            });
+        let mut mark = div()
             .flex_none()
             .flex()
             .items_center()
@@ -265,9 +275,24 @@ impl Root {
                 12.,
                 "--icon-feedback-critical",
             ));
+        let tip_text: SharedString = match custom {
+            Some((inline, tooltip)) => {
+                if let Some(countdown) = inline {
+                    mark = mark.gap(px(4.)).child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(color("--text-feedback-critical"))
+                            .child(countdown),
+                    );
+                }
+                tooltip.into()
+            }
+            None => dc_intl::t("AeYyL+").into(),
+        };
         self.with_tip(
             format!("message-timeout-{}", message.id),
-            Tip::body(Body::Text(dc_intl::t("AeYyL+").into()), Side::Top),
+            Tip::body(Body::Text(tip_text), Side::Top),
             mark,
             cx,
         )
@@ -284,11 +309,17 @@ impl Root {
         let author = &message.author;
         let id = message.id;
         // `y.Cw`: the server tag, which is a button opening the server's profile.
-        if let Some(tag) = author.tag.as_ref() {
+        if !super::plugin_hooks::declutter::hides_clan_tag()
+            && let Some(tag) = author.tag.as_ref()
+        {
             let guild = tag.guild_id;
-            let badge = tag
-                .badge_url()
-                .and_then(|url| self.images.get(&url).cloned());
+            let badge = tag.badge_url().and_then(|url| {
+                let found = self.images.get(&url).cloned();
+                if found.is_none() {
+                    self.images.want(url.clone(), url);
+                }
+                found
+            });
             let key = format!("message-tag-{id}");
             let chip = div()
                 .id(SharedString::from(key.clone()))
@@ -398,15 +429,34 @@ impl Root {
             is_crosspost(message),
             app_tag(author.bot, author.flags | author.public_flags, forum_owner),
         );
-        if let Some(kind) = kind {
+        if let Some(kind) = kind
+            && !(matches!(kind, AppTag::App { .. })
+                && super::plugin_hooks::more_user_tags_hides_bot_tag())
+        {
             chips.push(self.app_tag_chip(kind, id, cx));
         }
+        // Not in the pinned client: MoreUserTags (`plugin_hooks/more_user_tags.rs`).
+        chips.extend(self.more_user_tags_message_tag(message));
+        // Not in the pinned client: ShowBadgesInChat (`plugin_hooks/show_badges_in_chat.rs`).
+        chips.extend(self.show_badges_in_chat(author, id, cx));
         // Not in the pinned client: PlatformIndicators (`plugin_hooks/platform_indicators.rs`).
         chips.extend(self.platform_icons(
             author.id,
-            super::plugin_hooks::PlatformPlace::Message,
+            super::plugin_hooks::PlatformPlace::Message(id),
             cx,
         ));
+        // Not in the pinned client: Streaks' badge (`plugin_hooks/streaks.rs`).
+        chips.extend(self.streaks_message_badge(message, cx));
+        // Not in the pinned client: UserVoiceShow (`plugin_hooks/user_voice_show.rs`).
+        chips.extend(self.user_voice_indicator(
+            author.id,
+            super::plugin_hooks::VoicePlace::Message,
+            cx,
+        ));
+        // Not in the pinned client: ShowRolesInChat (`plugin_hooks/show_roles_in_chat.rs`).
+        chips.extend(self.show_roles_in_chat_badge(author, id, cx));
+        // Not in the pinned client: FriendshipRanks (`plugin_hooks/friendship_ranks.rs`).
+        chips.extend(self.friendship_rank_chat_icon(author.id, id, cx));
         chips
     }
 
@@ -418,26 +468,29 @@ impl Root {
         message: &Message,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if message.flags & dc_state::SUPPRESS_NOTIFICATIONS_FLAG == 0 {
+        let silent = (message.flags & dc_state::SUPPRESS_NOTIFICATIONS_FLAG != 0).then(|| {
+            let key = format!("message-silent-{}", message.id);
+            // `vertical-align: top` plus `top: .1875rem` on the 22px line: 3px above and below, as the row centers it.
+            let bell = div()
+                .size(px(16.))
+                .child(icon("bell_z", 16., "--interactive-text-default"));
+            div().mx(px(4.)).flex().items_center().child(self.with_tip(
+                key,
+                Tip::body(Body::Text(dc_intl::t("RO/KYj").into()), Side::Top),
+                bell,
+                cx,
+            ))
+        });
+        let latency = self.message_latency_badge(message, cx);
+        if silent.is_none() && latency.is_none() {
             return None;
         }
-        let key = format!("message-silent-{}", message.id);
-        // `vertical-align: top` plus `top: .1875rem` on the 22px line: 3px above and below, as the row centers it.
-        let bell = div()
-            .size(px(16.))
-            .child(icon("bell_z", 16., "--interactive-text-default"));
-        let tipped = self.with_tip(
-            key,
-            Tip::body(Body::Text(dc_intl::t("RO/KYj").into()), Side::Top),
-            bell,
-            cx,
-        );
         Some(
             div()
-                .mx(px(4.))
                 .flex()
                 .items_center()
-                .child(tipped)
+                .children(silent)
+                .children(latency)
                 .into_any_element(),
         )
     }
@@ -501,7 +554,13 @@ impl Root {
                     .child(match kind {
                         AppTag::OriginalPoster => dc_intl::tr("OP"),
                         AppTag::Server => dc_intl::tr("SERVER"),
-                        AppTag::App { .. } => dc_intl::tr("APP"),
+                        AppTag::App { .. } => {
+                            if super::plugin_hooks::more_user_tags_replaces_app() {
+                                "BOT"
+                            } else {
+                                dc_intl::tr("APP")
+                            }
+                        }
                         AppTag::Official => dc_intl::t("lKQ7Wt"),
                     }),
             );
@@ -572,7 +631,13 @@ impl Root {
                         AppTag::Official => dc_intl::t("lKQ7Wt"),
                         AppTag::OriginalPoster => dc_intl::tr("OP"),
                         AppTag::Server => dc_intl::tr("SERVER"),
-                        AppTag::App { .. } => dc_intl::tr("APP"),
+                        AppTag::App { .. } => {
+                            if super::plugin_hooks::more_user_tags_replaces_app() {
+                                "BOT"
+                            } else {
+                                dc_intl::tr("APP")
+                            }
+                        }
                     }),
             )
     }
@@ -586,47 +651,48 @@ impl Root {
         size: f32,
     ) -> Option<AnyElement> {
         let picture = guild.role_icons.get(&role)?;
-        let shown = guild.features.iter().any(|feature| feature == "ROLE_ICONS");
+        let shown = guild.features.iter().any(|feature| feature == "ROLE_ICONS")
+        || super::plugin_hooks::equi_tweaks::force_role_icon();
         if !shown && !picture.subscription {
             return None;
         }
         let image = match (picture.icon_url(role, 40), picture.unicode_emoji.as_deref()) {
-            (Some(url), _) => self.images.get(&role_icon_key(role, &url))?.clone(),
-            (None, Some(emoji)) => self.images.get(&format!("emoji:{emoji}"))?.clone(),
+            (Some(url), _) => {
+                let key = role_icon_key(role, &url);
+                match self.images.get(&key) {
+                    Some(image) => image.clone(),
+                    None => {
+                        self.images.want(key, url);
+                        return None;
+                    }
+                }
+            }
+            (None, Some(emoji)) => {
+                let key = format!("emoji:{emoji}");
+                match self.images.get(&key) {
+                    Some(image) => image.clone(),
+                    None => {
+                        if let Some(file) = dc_tokens::emoji_file(emoji) {
+                            self.images.want(
+                                key,
+                                format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+                            );
+                        }
+                        return None;
+                    }
+                }
+            }
             (None, None) => return None,
         };
         Some(img(image).size(px(size)).into_any_element())
     }
 
-    /// The role icons the open channel's authors show, and those of the server's roles that the profile chips show.
+    /// The role icons the open channel's authors show.
     pub(super) fn request_role_icon_images(&mut self) {
         let Some(guild) = self.current_guild() else {
             return;
         };
         let guild_id = guild.id;
-        let guild_shows = guild.features.iter().any(|feature| feature == "ROLE_ICONS");
-        let mut chips: Vec<(Id, RoleIcon)> = guild
-            .role_icons
-            .iter()
-            .filter(|(_, picture)| guild_shows || picture.subscription)
-            .map(|(role, picture)| (*role, picture.clone()))
-            .collect();
-        chips.sort_by_key(|(role, _)| *role);
-        for (role, picture) in chips {
-            if let Some(url) = picture.icon_url(role, 40) {
-                self.request_image(role_icon_key(role, &url), url);
-            } else if let Some(glyph) = picture.unicode_emoji
-                && let Some(file) = dc_tokens::emoji_file(&glyph)
-            {
-                self.request_image(
-                    format!("emoji:{glyph}"),
-                    format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
-                );
-            }
-        }
-        let Some(guild) = self.current_guild() else {
-            return;
-        };
         let Some(messages) = self
             .channel
             .and_then(|channel| self.stores.messages.get(&channel))
@@ -925,7 +991,11 @@ impl Root {
         }
     }
 
-    pub(super) fn header_popout_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn header_popout_layer(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let open = self.header_popout.as_ref()?;
         let (card, anchor): (AnyElement, Bounds<Pixels>) = match open {
             HeaderPopout::RoleIcon {
@@ -934,19 +1004,17 @@ impl Root {
                 anchor,
             } => (self.role_icon_card(*guild, *role, cx)?, *anchor),
             HeaderPopout::GuildTag { guild, anchor, .. } => {
-                (self.guild_profile_card(*guild, cx), *anchor)
+                (self.guild_profile_card(*guild, window, cx), *anchor)
             }
             HeaderPopout::CommunityUpdates { anchor } => (self.community_updates_card(cx), *anchor),
         };
-        // `position: "right"`, `align: "center"` for the role icon (module 549587 `S`).
-        let at = point(
-            anchor.right() + px(8.),
-            anchor.top() + anchor.size.height / 2.,
-        );
+        // `position: "right"`, `align: "center"` (module 549587 `S`), flipping left when near the right window
+        // edge so a wide popout stays beside its anchor instead of overlapping the card behind it.
+        let (at, anchor_side) = guild_popout_anchor(anchor, window.viewport_size());
         Some(
             deferred(
                 anchored()
-                    .anchor(gpui::Anchor::LeftCenter)
+                    .anchor(anchor_side)
                     .position(at)
                     .snap_to_window_with_margin(px(8.))
                     .child(super::keyboard::outside(
@@ -955,7 +1023,7 @@ impl Root {
                         cx,
                     )),
             )
-            .with_priority(1)
+            .with_priority(5)
             .into_any_element(),
         )
     }
@@ -1027,33 +1095,156 @@ impl Root {
 
     /// `191565` and `42780`: the banner, the server's picture, its name with the tag, the counts and the date, and the
     /// button under them (`461888`).
-    fn guild_profile_card(&self, guild: Id, cx: &mut Context<Self>) -> AnyElement {
+    fn guild_profile_card(
+        &self,
+        guild: Id,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let key = profile_key(guild);
         let body = self.fetched.get(&key);
         let failed = self.fetch_failures.contains_key(&key);
         let joined = self.stores.guild(guild).is_some();
         let Some(body) = body else {
-            // `d.y` spinner on the loading surface, or `R` when the request failed ("Unable to load server profile").
+            if !failed {
+                // `d.y` spinner dots on the loading surface (191565).
+                return div()
+                    .id("guild-profile-loading")
+                    .w(px(300.))
+                    .h(px(160.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(color("--border-subtle"))
+                    .bg(color("--background-surface-highest"))
+                    .shadow(vec![super::shadow_high()])
+                    .overflow_hidden()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .children((0..3).map(|_| {
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(color("--text-muted"))
+                            .into_any_element()
+                    }))
+                    .into_any_element();
+            }
+            // Module 191565 `R` / `377476.js`: full Unknown Server card with gradient banner, 70x70 cutout,
+            // icon/acronym, heading, and clickable warning retry row.
+            let known_guild = self.stores.guild(guild);
+            let fallback_name = known_guild
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| dc_intl::tr("Unknown Server").to_owned());
+            let banner_picture = self.banner_image(self.guild_banner_base(guild), 300, 120);
+            let icon_image = self.images.get(&format!("guild:{guild}")).cloned();
+            let acronym = dc_state::Guild::acronym_of(&fallback_name);
+            let retry_key = key.clone();
             return div()
+                .id("guild-profile-card-error")
                 .w(px(300.))
                 .rounded(px(16.))
-                .overflow_hidden()
+                .border_1()
+                .border_color(color("--border-subtle"))
                 .bg(color("--background-surface-highest"))
+                .shadow(vec![super::shadow_high()])
+                .overflow_hidden()
                 .occlude()
-                .p(px(16.))
-                .child(text(14., 18., 400., "--text-default").child(if failed {
-                    dc_intl::tr("Unable to load server profile")
-                } else {
-                    ""
-                }))
+                .flex()
+                .flex_col()
+                .child(
+                    img(banner_picture)
+                        .h(px(120.))
+                        .w_full()
+                        .rounded_t(px(15.))
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .child(
+                    div().mt(px(-34.)).px(px(16.)).flex().child(
+                        div()
+                            .size(px(70.))
+                            .rounded(px(20.))
+                            .bg(color("--background-surface-highest"))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .size(px(64.))
+                                    .rounded(px(16.))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(color("--background-mod-muted"))
+                                    .text_size(px(22.))
+                                    .text_color(color("--text-default"))
+                                    .children(
+                                        icon_image
+                                            .clone()
+                                            .map(|image| img(image).size(px(64.)).rounded(px(16.))),
+                                    )
+                                    .when(icon_image.is_none(), |this| this.child(acronym)),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .px(px(16.))
+                        .text_size(px(20.))
+                        .line_height(px(24.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .child(SharedString::from(fallback_name)),
+                )
+                .child(
+                    div()
+                        .id("guild-profile-retry")
+                        .mx(px(16.))
+                        .mt(px(8.))
+                        .mb(px(16.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .child(icon("shop_circle_error", 16., "--text-feedback-warning"))
+                        .child(
+                            text(14., 18., 400., "--text-feedback-warning")
+                                .child(dc_intl::tr("Unable to load server profile")),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.fetch_failures.remove(&retry_key);
+                            this.requested.remove(&retry_key);
+                            if this.requested.insert(retry_key.clone()) {
+                                let _ = this.requests.send(Request::Fetch {
+                                    key: retry_key.clone(),
+                                    route: format!("/guilds/{guild}/profile"),
+                                });
+                            }
+                            cx.notify();
+                        })),
+                )
                 .into_any_element();
         };
+        if super::fetch_failures::private_guild_profile(body) {
+            return self.private_server_card(guild, None, 300.);
+        }
+        let profile = super::discover::profile::parse_profile(body);
+        let verification = profile.as_ref().and_then(Self::profile_badge);
+        let traits = profile
+            .as_ref()
+            .and_then(|p| self.profile_traits(p, window));
         let name = body["name"]
             .as_str()
             .unwrap_or(dc_intl::tr("Unknown Server"))
             .to_owned();
         let tag = body["tag"].as_str().filter(|tag| !tag.is_empty());
-        let badge = body["badge_hash"].as_str().and_then(|hash| {
+        let badge_hash = body["badge_hash"].as_str().map(str::to_owned);
+        let badge = badge_hash.as_deref().and_then(|hash| {
             self.images
                 .get(&format!(
                     "https://cdn.discordapp.com/clan-badges/{guild}/{hash}.png?size=16"
@@ -1065,6 +1256,12 @@ impl Root {
         let discoverable = body["features"]
             .as_array()
             .is_some_and(|list| list.iter().any(|one| one == "DISCOVERABLE"));
+        let wearing = self
+            .stores
+            .current_user
+            .as_ref()
+            .and_then(|me| me.tag.as_ref())
+            .is_some_and(|current| current.guild_id == guild);
         // Module 42780 `A`: the splash of a discoverable server with its own banner, else module 649640 `n6`'s gradient
         // of the brand colour, or of the icon's main colour (`aG`).
         let splash = splash_url(body, guild).and_then(|url| self.images.get(&url).cloned());
@@ -1076,13 +1273,7 @@ impl Root {
         let banner_picture = splash.unwrap_or_else(|| self.banner_image(base, 300, 120));
         let icon_image = self.images.get(&format!("guild:{guild}")).cloned();
         let acronym = dc_state::Guild::acronym_of(&name);
-        let button = if joined {
-            Some(("guild-profile-go", dc_intl::tr("Go to Server")))
-        } else if discoverable {
-            Some(("guild-profile-join", dc_intl::tr("Join")))
-        } else {
-            None
-        };
+        let cta = guild_profile_cta(joined, tag.is_some(), wearing, discoverable);
         let count = |dot: &'static str, label: String| {
             div()
                 .flex()
@@ -1091,6 +1282,7 @@ impl Root {
                 .child(div().size(px(8.)).rounded_full().bg(color(dot)))
                 .child(text(14., 18., 400., "--text-subtle").child(SharedString::from(label)))
         };
+        let adopted_tag = tag.map(str::to_owned).unwrap_or_default();
         div()
             .id("guild-profile-card")
             .w(px(300.))
@@ -1098,6 +1290,7 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-highest"))
+            .shadow(vec![super::shadow_high()])
             .overflow_hidden()
             .occlude()
             .flex()
@@ -1153,11 +1346,30 @@ impl Root {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                text(16., 20., 600., "--text-strong")
+                                div()
+                                    .id("guild-profile-name")
                                     .min_w(px(0.))
-                                    .truncate()
-                                    .child(SharedString::from(name)),
+                                    .when(joined, |this| {
+                                        this.cursor_pointer()
+                                            .hover(|style| style.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.close_header_popout(cx);
+                                                this.full_profile = None;
+                                                this.profile = None;
+                                                this.profile_editor = None;
+                                                this.status_popout = None;
+                                                this.select(guild, None);
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(
+                                        text(16., 20., 600., "--text-strong")
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child(SharedString::from(name)),
+                                    ),
                             )
+                            .children(verification)
                             .children(tag.map(|tag| {
                                 div()
                                     .flex_none()
@@ -1195,20 +1407,115 @@ impl Root {
                             .child(SharedString::from(established(guild))),
                     ),
             )
-            .children(button.map(|(id, label)| {
+            .children(
+                body["description"]
+                    .as_str()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| {
+                        text(14., 18., 400., "--text-subtle")
+                            .px(px(16.))
+                            .mb(px(8.))
+                            .child(d.to_owned())
+                    }),
+            )
+            .children(traits.map(|chips| div().px(px(16.)).mb(px(12.)).child(chips)))
+            .children(cta.map(|action| {
+                let (btn_id, label) = match action {
+                    GuildProfileCta::GoToServer => ("guild-profile-go", dc_intl::tr("Go to Server")),
+                    GuildProfileCta::AdoptTag => ("guild-profile-adopt", dc_intl::t!("cQDYRu")),
+                    GuildProfileCta::Join => ("guild-profile-join", dc_intl::tr("Join")),
+                };
                 div().flex().w_full().px(px(16.)).pb(px(16.)).child(
-                    small_button(id, label, true).w_full().on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.close_header_popout(cx);
-                            if joined {
+                    small_button(btn_id, label, true)
+                        .bg(color("--control-connected-background-default"))
+                        .w_full()
+                        .on_click(cx.listener(move |this, _, _, cx| match action {
+                            GuildProfileCta::GoToServer => {
+                                this.close_header_popout(cx);
+                                this.full_profile = None;
+                                this.profile = None;
+                                this.profile_editor = None;
+                                this.status_popout = None;
                                 this.select(guild, None);
                                 cx.notify();
                             }
-                        },
-                    )),
+                            GuildProfileCta::AdoptTag => {
+                                let new_tag = dc_state::ServerTag {
+                                    guild_id: guild,
+                                    badge: badge_hash.clone(),
+                                    tag: adopted_tag.clone(),
+                                };
+                                let _ = this.requests.send(Request::Rest {
+                                    key: None,
+                                    method: reqwest::Method::PUT,
+                                    route: "/users/@me/clan".to_owned(),
+                                    body: Some(serde_json::json!({
+                                        "identity_guild_id": guild.to_string(),
+                                        "identity_enabled": true,
+                                    })),
+                                });
+                                if let Some(me) = this.stores.current_user.as_mut() {
+                                    me.tag = Some(new_tag.clone());
+                                    let me_id = me.id;
+                                    if let Some(known) = this.stores.users.get_mut(&me_id) {
+                                        known.tag = Some(new_tag);
+                                    }
+                                }
+                                this.close_header_popout(cx);
+                                cx.notify();
+                            }
+                            GuildProfileCta::Join => {
+                                this.close_header_popout(cx);
+                                this.servers_join(guild, cx);
+                            }
+                        })),
                 )
             }))
             .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuildProfileCta {
+    GoToServer,
+    AdoptTag,
+    Join,
+}
+
+fn guild_profile_cta(
+    joined: bool,
+    has_tag: bool,
+    wearing: bool,
+    discoverable: bool,
+) -> Option<GuildProfileCta> {
+    if joined {
+        Some(if has_tag && !wearing {
+            GuildProfileCta::AdoptTag
+        } else {
+            GuildProfileCta::GoToServer
+        })
+    } else if discoverable {
+        Some(GuildProfileCta::Join)
+    } else {
+        None
+    }
+}
+
+fn guild_popout_anchor(
+    anchor: Bounds<Pixels>,
+    viewport: gpui::Size<Pixels>,
+) -> (gpui::Point<Pixels>, gpui::Anchor) {
+    let right_space = f32::from(viewport.width) - f32::from(anchor.right());
+    if right_space < 316. && f32::from(anchor.left()) >= 316. {
+        (
+            point(anchor.left() - px(8.), anchor.top() + anchor.size.height / 2.),
+            gpui::Anchor::RightCenter,
+        )
+    } else {
+        (
+            point(anchor.right() + px(8.), anchor.top() + anchor.size.height / 2.),
+            gpui::Anchor::LeftCenter,
+        )
     }
 }
 
@@ -1356,6 +1663,7 @@ mod tests {
             reference_guild_id: Some(5),
             sticker_items: Vec::new(),
             extra: Default::default(),
+            nonce: None,
         }
     }
 
@@ -1409,6 +1717,39 @@ mod tests {
             AuthorPopoutTarget::UserProfile {
                 user_id: normal.author.id
             }
+        );
+    }
+
+    #[test]
+    fn guild_profile_cta_and_flip_left_anchor_rules() {
+        assert_eq!(
+            guild_profile_cta(true, true, false, false),
+            Some(GuildProfileCta::AdoptTag)
+        );
+        assert_eq!(
+            guild_profile_cta(true, true, true, false),
+            Some(GuildProfileCta::GoToServer)
+        );
+        assert_eq!(
+            guild_profile_cta(true, false, false, false),
+            Some(GuildProfileCta::GoToServer)
+        );
+        assert_eq!(
+            guild_profile_cta(false, true, false, true),
+            Some(GuildProfileCta::Join)
+        );
+        assert_eq!(guild_profile_cta(false, true, false, false), None);
+
+        let right_edge = Bounds::new(point(px(1100.), px(200.)), gpui::size(px(56.), px(20.)));
+        let viewport = gpui::size(px(1280.), px(800.));
+        assert_eq!(
+            guild_popout_anchor(right_edge, viewport),
+            (point(px(1092.), px(210.)), gpui::Anchor::RightCenter)
+        );
+        let left_anchor = Bounds::new(point(px(200.), px(200.)), gpui::size(px(56.), px(20.)));
+        assert_eq!(
+            guild_popout_anchor(left_anchor, viewport),
+            (point(px(264.), px(210.)), gpui::Anchor::LeftCenter)
         );
     }
 }

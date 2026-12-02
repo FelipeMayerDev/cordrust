@@ -8,7 +8,7 @@
 //! "User cancelled authorization", Authorize posts `authorize: true`, then the disclosures are acknowledged and the
 //! `code` of the returned `location` goes back to the page.
 //!
-//! Granting is the owner's decision: a capture build (`--features capture`, the parity and live test harness) never
+//! Granting is the user's decision: a capture build (`--features capture`, the parity and test harness) never
 //! sends an `authorize: true` POST, and does not post the Cancel button's `authorize: false` either; it answers the
 //! page as the close button does. `GRAVECORD_ALLOW_AUTHORIZE` lifts that for a deliberate run.
 
@@ -28,6 +28,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 pub(super) const GUILD_INSTALL: u64 = 0;
+/// The nonce of a grant the client asks for itself, with a redirect URI, whose answered location goes back to the one
+/// who asked (610056's `callback`) instead of an activity: `caller-<who>`.
+pub(super) const CALLER: &str = "caller-";
 pub(super) const USER_INSTALL: u64 = 1;
 /// `APPLICATIONS_COMMANDS` and `BOT`, the scopes that need a server chosen in a guild install.
 const COMMANDS: &str = "applications.commands";
@@ -828,6 +831,44 @@ impl Root {
         cx.notify();
     }
 
+    /// A grant asked for by the client itself (610056 with a `callback`): the application's install type decides the
+    /// GETs as for an activity, then the modal shows; the answered location's code goes back to `caller`
+    /// (`oauth_finish`).
+    pub(super) fn oauth_begin_caller(
+        &mut self,
+        caller: &str,
+        client_id: String,
+        redirect_uri: String,
+        scopes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let nonce = format!("{CALLER}{caller}");
+        tracing::info!(caller, "a grant asked for by the client: the application's install type first");
+        let args = Args {
+            client_id: client_id.clone(),
+            response_type: "code".to_owned(),
+            redirect_uri: Some(redirect_uri),
+            code_challenge: None,
+            code_challenge_method: None,
+            state: None,
+            nonce: None,
+            scopes,
+            permissions: 0,
+            guild_id: None,
+            channel_id: None,
+            prompt: None,
+            integration_type: None,
+        };
+        self.activities.oauth = Some(Flow::new(nonce.clone(), args));
+        let _ = self.requests.send(Request::Rest {
+            key: Some(format!("activity:oauth-public:{nonce}")),
+            method: reqwest::Method::GET,
+            route: format!("/applications/{client_id}/public"),
+            body: None,
+        });
+        cx.notify();
+    }
+
     fn oauth_send_gets(&mut self, integration: u64) {
         let Some(flow) = self.activities.oauth.as_mut() else {
             return;
@@ -1070,6 +1111,12 @@ impl Root {
             );
             return;
         }
+        if let Some(caller) = flow.nonce.strip_prefix(CALLER) {
+            // Not in the pinned client: a plugin's sign-in to its service (`plugin_hooks/service_auth.rs`).
+            self.service_auth_answered(caller, result, cx);
+            cx.notify();
+            return;
+        }
         match &result {
             Ok(_) => tracing::info!("authorization answered: code handed to the activity"),
             Err((code, message)) => {
@@ -1115,7 +1162,7 @@ impl Root {
         self.oauth_post(false, cx);
     }
 
-    /// The Authorize button, only ever by the owner's own click.
+    /// The Authorize button, only ever by the user's own click.
     pub(super) fn oauth_authorize(&mut self, cx: &mut Context<Self>) {
         if !grants_allowed() {
             tracing::info!("authorize: nothing is posted from a capture build");
@@ -1496,10 +1543,14 @@ impl Root {
         let want_title = self.activities.oauth.is_some();
         if want_title != self.activities.oauth_title_active {
             self.activities.oauth_title_active = want_title;
+            let restored = super::plugin_hooks::title::window_base_title("Gravecord");
+            if !want_title {
+                self.plugin_window_title = Some(restored.clone());
+            }
             window.set_window_title(if want_title {
                 dc_intl::t("3S2494")
             } else {
-                "Gravecord"
+                restored.as_str()
             });
         }
         let flow = self.activities.oauth.as_ref()?;

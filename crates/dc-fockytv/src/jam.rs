@@ -56,6 +56,16 @@ pub fn room(channel: u64) -> String {
 /// The room's WebSocket address on a server (`open` of the original), the query built the way the original's
 /// `URLSearchParams` serializes it.
 pub fn url(server: &str, channel: u64, nick: &str) -> String {
+    room_url(server, &room(channel), nick)
+}
+
+/// Webcam signaling is independent of screen sharing. A five-zero prefix reserves a watch room outside
+/// the Discord snowflake namespace while keeping the server's numeric watch-room format.
+pub fn camera_url(server: &str, owner: u64, nick: &str) -> String {
+    room_url(server, &format!("watch:00000{owner}"), nick)
+}
+
+fn room_url(server: &str, room: &str, nick: &str) -> String {
     let base = server.trim_end_matches('/');
     let base = base
         .strip_prefix("https://")
@@ -65,9 +75,8 @@ pub fn url(server: &str, channel: u64, nick: &str) -> String {
                 .map(|rest| format!("ws://{rest}"))
         })
         .unwrap_or_else(|| base.to_owned());
-    let room = room(channel);
     let mut query = String::new();
-    for (key, value) in [("room", room.as_str()), ("nick", nick), ("watch", "1")] {
+    for (key, value) in [("room", room), ("nick", nick), ("watch", "1")] {
         if !query.is_empty() {
             query.push('&');
         }
@@ -116,6 +125,9 @@ pub enum P2p {
     Left(String),
     /// A member's offer, addressed to us: complete, its candidates inside.
     Offer { from: String, sdp: String },
+    Ready { from: String },
+    Answer { from: String, sdp: String },
+    Unavailable { from: String },
     /// A member ends its session.
     Bye { from: String },
 }
@@ -182,18 +194,17 @@ pub fn read(line: &str, nick: &str, peers: &mut Vec<String>) -> Option<Told> {
                 from: from.to_owned(),
             })
         }
-        kind @ ("p2p-offer" | "p2p-bye") => {
+        kind @ ("p2p-offer" | "p2p-bye" | "p2p-ready" | "p2p-answer" | "p2p-gone" | "p2p-refused") => {
             let from = as_nick(msg.get("from"))?.to_owned();
             if msg.get("to")?.as_str()? != nick || !peers.iter().any(|known| *known == from) {
                 return None;
             }
-            Some(Told::P2p(if kind == "p2p-offer" {
-                P2p::Offer {
-                    from,
-                    sdp: msg.get("sdp")?.as_str()?.to_owned(),
-                }
-            } else {
-                P2p::Bye { from }
+            Some(Told::P2p(match kind {
+                "p2p-offer" => P2p::Offer { from, sdp: msg.get("sdp")?.as_str()?.to_owned() },
+                "p2p-answer" => P2p::Answer { from, sdp: msg.get("sdp")?.as_str()?.to_owned() },
+                "p2p-ready" => P2p::Ready { from },
+                "p2p-bye" => P2p::Bye { from },
+                _ => P2p::Unavailable { from },
             }))
         }
         "evicted" => Some(Told::Evicted),
@@ -220,6 +231,10 @@ pub fn p2p(kind: &str, to: &str) -> String {
 /// Our answer to a member's offer.
 pub fn p2p_answer(to: &str, sdp: &str) -> String {
     json!({"type": "p2p-answer", "to": to, "sdp": sdp}).to_string()
+}
+
+pub fn p2p_offer(to: &str, sdp: &str) -> String {
+    json!({"type": "p2p-offer", "to": to, "sdp": sdp}).to_string()
 }
 
 /// A member's offer refused: `off`, `full`, `no-live` or `error`.
@@ -521,6 +536,14 @@ mod tests {
                 from: "24680".to_owned()
             }))
         );
+        assert_eq!(
+            read(r#"{"type":"p2p-ready","to":"12345","from":"24680"}"#, "12345", &mut peers),
+            Some(Told::P2p(P2p::Ready { from: "24680".to_owned() }))
+        );
+        assert_eq!(
+            read(r#"{"type":"p2p-answer","to":"12345","sdp":"v=0","from":"24680"}"#, "12345", &mut peers),
+            Some(Told::P2p(P2p::Answer { from: "24680".to_owned(), sdp: "v=0".to_owned() }))
+        );
         // Addressed to someone else, from a stranger, or an offer without its SDP: none is told.
         for line in [
             r#"{"type":"p2p-offer","to":"24680","sdp":"v=0","from":"67890"}"#,
@@ -547,6 +570,14 @@ mod tests {
             p2p_refused("24680", "full"),
             r#"{"type":"p2p-refused","to":"24680","reason":"full"}"#
         );
+    }
+
+    #[test]
+    fn camera_signaling_uses_a_separate_valid_watch_room() {
+        let vip = u64::MAX;
+        let url = camera_url("https://example.test", vip, "12345");
+        assert!(url.ends_with("room=watch%3A0000018446744073709551615&nick=12345&watch=1"));
+        assert_ne!(url, super::url("https://example.test", vip, "12345"));
     }
 
     #[test]

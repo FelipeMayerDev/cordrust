@@ -1,13 +1,184 @@
 //! Where the built-in plugins (`crate::plugins`) act on the chat. Not part of the pinned client.
 
 mod account_panel;
+pub(in crate::ui) mod add_attachments;
 mod alt_krisp_switch;
 pub(in crate::ui) use alt_krisp_switch::noise_popout_off;
-mod always_animate;
+pub(in crate::ui) mod always_animate;
+pub(in crate::ui) mod animalese;
+pub(in crate::ui) mod at_someone;
+mod auto_dnd_while_playing;
+pub(in crate::ui) mod auto_jump_to_message;
+pub(in crate::ui) mod auto_zipper;
 mod better_activities;
 mod better_audio_player;
+pub(in crate::ui) mod better_backreading;
+pub(in crate::ui) mod better_ban_reasons;
+mod better_folders;
 mod better_forwards;
 mod better_gif_alt_text;
+pub(in crate::ui) mod better_image_editor;
+pub(in crate::ui) mod better_invites;
+pub(in crate::ui) mod better_mutual_servers;
+pub(in crate::ui) mod better_sessions;
+mod blur_nsfw;
+pub(in crate::ui) mod clean_channel_name;
+pub(in crate::ui) mod clickable_roles;
+pub(in crate::ui) mod client_side_block;
+pub(in crate::ui) mod command_palette;
+mod content_warning;
+pub(in crate::ui) mod copy_file_contents;
+pub(in crate::ui) mod copy_profile_colors;
+pub(in crate::ui) mod copy_status_urls;
+pub(in crate::ui) mod cursor_buddy;
+pub(in crate::ui) mod custom_folder_icons;
+pub(crate) mod custom_sounds;
+pub(in crate::ui) mod custom_status_timeouts;
+mod custom_timestamps;
+pub(in crate::ui) use custom_timestamps::{custom_header_time, custom_tooltip_time};
+pub(in crate::ui) mod banners_everywhere;
+pub(in crate::ui) mod client_theme;
+pub(in crate::ui) mod custom_user_colors;
+pub(in crate::ui) mod dearrow;
+pub(in crate::ui) mod declutter;
+pub(in crate::ui) mod decode_base64;
+pub(in crate::ui) mod discord_dev_banner;
+pub(in crate::ui) mod drag_favorite_emotes;
+pub(in crate::ui) mod draft_navigator;
+pub(in crate::ui) mod dragify;
+pub(in crate::ui) mod duplicate_category;
+pub(in crate::ui) mod equi_tweaks;
+pub(in crate::ui) mod equicord_toolbox;
+pub(in crate::ui) mod equissant;
+pub(in crate::ui) mod exit_sounds;
+pub(in crate::ui) mod export_messages;
+pub(in crate::ui) mod fake_profile_themes;
+pub(in crate::ui) mod fast_delete_channels;
+pub(in crate::ui) mod favorite_anything;
+pub(in crate::ui) mod file_upload;
+pub(in crate::ui) mod find_reply;
+pub(in crate::ui) mod fix_spotify_embeds;
+pub(in crate::ui) mod follow_voice_user;
+pub(in crate::ui) mod font_loader;
+pub(in crate::ui) mod friend_codes;
+pub(in crate::ui) mod ghosted;
+pub(in crate::ui) mod gif_collections;
+pub(in crate::ui) mod github_repos;
+pub(in crate::ui) mod guild_picker_dumper;
+pub(in crate::ui) mod hide_chat_buttons;
+pub(in crate::ui) mod hide_media;
+pub(in crate::ui) mod hide_messages;
+pub(in crate::ui) mod hide_servers;
+pub(in crate::ui) mod hop_on;
+pub(in crate::ui) mod husk;
+pub(in crate::ui) mod i_remember_you;
+pub(in crate::ui) mod idle_auto_restart;
+mod ignore_calls;
+pub(in crate::ui) mod implicit_relationships;
+pub(in crate::ui) mod in_role;
+pub(in crate::ui) mod ingtoninator;
+pub(crate) use ingtoninator::ingtoninator_send;
+pub(in crate::ui) mod invisible_chat;
+mod irc_colors;
+pub(in crate::ui) mod keyboard_navigation;
+pub(in crate::ui) mod keyboard_sounds;
+pub(in crate::ui) mod last_active;
+pub(in crate::ui) mod loading_quotes;
+pub(in crate::ui) mod login_with_qr;
+pub(in crate::ui) mod markdown_tables;
+pub(in crate::ui) mod media_playback_speed;
+pub(in crate::ui) mod mention_avatars;
+pub(in crate::ui) mod message_burst;
+pub(in crate::ui) mod message_fetch_timer;
+pub(in crate::ui) mod message_latency;
+pub(in crate::ui) mod message_link_embeds;
+pub(in crate::ui) mod message_link_tooltip;
+pub(in crate::ui) mod message_notifier;
+pub(in crate::ui) mod message_translate;
+pub(in crate::ui) mod mic_loopback_tester;
+pub(in crate::ui) mod more_stickers;
+pub(in crate::ui) mod moyai;
+pub(in crate::ui) mod music_controls;
+pub(crate) use music_controls::tidal_active as music_controls_tidal_active;
+pub(in crate::ui) mod music_rich_presence;
+pub(in crate::ui) mod mutual_group_dms;
+pub(in crate::ui) mod new_plugins_manager;
+pub(in crate::ui) mod no_mosaic;
+pub(in crate::ui) mod no_profile_themes;
+pub(in crate::ui) mod no_role_headers;
+pub(in crate::ui) mod no_rpc;
+pub(crate) use no_rpc::disabled as no_rpc_disabled;
+pub(in crate::ui) mod override_forum_defaults;
+pub(in crate::ui) mod party_mode;
+pub(in crate::ui) mod petpet;
+pub(in crate::ui) mod picture_in_picture;
+mod ping_notifications;
+pub(in crate::ui) mod plain_folder_icon;
+mod polish_wording;
+pub(crate) use polish_wording::polish_wording_send;
+pub(in crate::ui) mod profile_sets;
+pub(in crate::ui) mod questify;
+pub(in crate::ui) mod quick_theme_switcher;
+pub(in crate::ui) mod random_voice;
+pub(in crate::ui) mod reaction_timestamps;
+mod recent_dm_switcher;
+pub(in crate::ui) mod remix_revived;
+pub(in crate::ui) mod repeat_messages;
+pub(in crate::ui) mod replace_google_search;
+pub(in crate::ui) mod review_db;
+pub(in crate::ui) mod rich_magnet_links;
+pub(in crate::ui) mod rich_presence;
+pub(in crate::ui) mod rpc_editor;
+pub(in crate::ui) mod save_favorite_gifs;
+pub(in crate::ui) mod scheduled_messages;
+pub(in crate::ui) mod sekai_stickers;
+pub(in crate::ui) mod shiki_codeblocks;
+mod show_badges_in_chat;
+pub(in crate::ui) mod show_hidden_channels;
+pub(in crate::ui) mod show_me_your_name;
+pub(in crate::ui) mod show_message_embeds;
+pub(in crate::ui) mod show_timeout_duration;
+pub(in crate::ui) mod sidebar_chat;
+pub(in crate::ui) mod signature;
+pub(crate) use signature::signature_send;
+pub(in crate::ui) mod silence_users;
+pub(in crate::ui) mod snowfall;
+pub(in crate::ui) mod song_link;
+pub(in crate::ui) mod song_spotlight;
+pub(in crate::ui) mod startup_timings;
+mod status_presets;
+pub(in crate::ui) use status_presets::status_presets_on;
+pub(in crate::ui) mod sticker_blocker;
+pub(in crate::ui) mod sticker_paste;
+pub(in crate::ui) mod streamer_mode_on;
+pub(in crate::ui) mod talk_in_reverse;
+pub(crate) use talk_in_reverse::talk_in_reverse_send;
+pub(in crate::ui) mod tidal_embeds;
+pub(in crate::ui) mod timezones;
+pub(in crate::ui) mod toast_notifications;
+pub(in crate::ui) mod toggle_video_bind;
+pub(in crate::ui) mod translate;
+pub(in crate::ui) mod unit_converter;
+pub(in crate::ui) mod universal_mention;
+pub(in crate::ui) mod unsuppress_embeds;
+pub(in crate::ui) mod url_highlighter;
+pub(in crate::ui) mod vc_narrator;
+mod vc_panel_settings;
+pub(in crate::ui) mod view_raw;
+pub(crate) use equi_tweaks::{
+    disable_holiday_notifications as equi_tweaks_disable_holiday,
+    json_gateway as equi_tweaks_json_gateway,
+    maybe_auto_correct_after_insert,
+};
+pub(crate) use font_loader::active_code_font;
+pub(in crate::ui) mod voice_channel_log;
+pub(in crate::ui) mod voice_chat_utilities;
+pub(in crate::ui) mod voice_messages_in_background;
+pub(in crate::ui) mod wait_for_slot;
+pub(in crate::ui) mod whitelisted_emojis;
+pub(in crate::ui) mod whos_watching;
+pub(in crate::ui) mod wiggly_text;
+pub(in crate::ui) mod xs_overlay;
 pub(in crate::ui) use better_gif_alt_text::better_gif_alt_text;
 mod better_plus_reacts;
 pub(in crate::ui) use better_forwards::{
@@ -16,43 +187,87 @@ pub(in crate::ui) use better_forwards::{
 };
 pub(in crate::ui) use better_plus_reacts::{better_plus_reacts_rule, better_plus_reacts_trigger};
 mod better_role_context;
+mod better_search;
 pub(in crate::ui) use better_role_context::role_icon_format_setting;
+pub(in crate::ui) use better_search::{
+    better_search_filter, better_search_key, better_search_keys,
+};
 mod better_role_dot;
 mod bigger_stream_preview;
+mod block_keywords;
 mod bypass_status;
+pub(in crate::ui) use block_keywords::block_keywords_blocks;
 mod call_timer;
+pub(in crate::ui) mod channel_badges;
+pub(in crate::ui) mod channel_tabs;
+mod character_counter;
 mod clip_upload;
 pub(in crate::ui) mod clips_enhancements;
+pub(in crate::ui) mod collapsible_ui;
+mod custom_idle;
+pub(in crate::ui) use custom_idle::custom_idle_limit;
 mod custom_rpc;
+mod decor;
+pub(in crate::ui) use decor::{decor_decoration, decor_tag};
 mod download_all;
+mod equibop_stream_fixes;
+pub(in crate::ui) mod friend_tags;
+pub(in crate::ui) mod friendship_ranks;
+pub(in crate::ui) use equibop_stream_fixes::{equibop_can_stream, equibop_screen_settings};
 mod experiments;
 pub(in crate::ui) use experiments::experiments_on;
 mod expression_manager;
+mod fake_nitro;
 pub(crate) use expression_manager::sticker_url as expression_sticker_url;
+pub(in crate::ui) use fake_nitro::fake_nitro_stream_quality;
 mod fix_youtube_embeds;
 pub(in crate::ui) use fix_youtube_embeds::{
-    VideoDescription, toggle_video_description, video_description,
+    VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
 };
-mod fockytv;
+pub(super) mod fockytv;
 mod full_search_context;
 pub(in crate::ui) use full_search_context::{full_search_context, full_search_context_items};
 mod full_vc_pfp;
 mod game_activity_toggle;
+mod gif_maker;
+pub(in crate::ui) use gif_maker::gif_maker_picker;
 mod gif_provider_switcher;
 pub(in crate::ui) use gif_provider_switcher::{
     gif_provider, gif_provider_badge, gif_provider_placeholder,
 };
 mod global_badges;
 mod greet_sticker_picker;
+pub(in crate::ui) mod home_typing;
 mod ignore_activities;
+mod image_filename;
+pub(in crate::ui) mod jump_to;
+pub(in crate::ui) use image_filename::image_filename_tip;
+mod image_link;
+pub(in crate::ui) use image_link::image_link_keeps_url;
 mod image_zoom;
+mod instant_screenshare;
+pub(in crate::ui) use instant_screenshare::instant_screenshare_keybind_on;
+mod jump_to_top;
+mod keep_current_channel;
+mod keyword_notify;
+pub(in crate::ui) use keyword_notify::TAB_LABEL as KEYWORD_TAB_LABEL;
+mod limitless_screenshare;
+pub(in crate::ui) use limitless_screenshare::{
+    limitless_fpss, limitless_resolutions, limitless_settings, limitless_stored_fps,
+    limitless_stored_resolution, limitless_tile_slider, limitless_unlocked,
+};
 mod member_count;
 mod message_clicks;
+pub(in crate::ui) mod message_colors;
 mod message_logger;
 pub(in crate::ui) use message_logger::{
     message_logger_attachment_gray, message_logger_deleted, message_logger_highlight,
     message_logger_history, message_logger_menu, message_logger_on, message_logger_scope,
     scoped_token,
+};
+mod message_logger_enhanced;
+pub(in crate::ui) use message_logger_enhanced::{
+    IMAGE_PREFIX as MLE_IMAGE_PREFIX, message_logger_enhanced_on, message_logger_enhanced_view_open,
 };
 mod message_peek;
 mod message_pronouns;
@@ -63,11 +278,23 @@ pub(in crate::ui) use more_quick_reactions::{
 };
 mod more_commands;
 pub(crate) use more_commands::outgoing as more_commands_outgoing;
+mod more_user_tags;
+pub(in crate::ui) use more_user_tags::{
+    hides_bot_tag as more_user_tags_hides_bot_tag,
+    replaces_app_with_bot as more_user_tags_replaces_app,
+};
 mod mute_channel_mentions;
 mod new_guild_settings;
 #[cfg(target_os = "linux")]
 pub(crate) mod omarchy_theme;
+mod no_blocked_messages;
+pub(in crate::ui) use no_blocked_messages::on as no_blocked_messages_on;
+mod no_reply_mention;
+mod notification_title;
+mod notification_volume;
+pub(crate) use notification_volume::notification_volume_factor;
 mod open_in_app;
+pub(in crate::ui) mod pause_invites_forever;
 mod permissions_viewer;
 pub(in crate::ui) use permissions_viewer::{permissions_viewer, permissions_viewer_popout_open};
 mod pin_dms;
@@ -75,34 +302,62 @@ mod platform_indicators;
 mod plugin_commands;
 mod plugin_notifications;
 mod preview_message;
+mod quick_reply;
 mod quoter;
 mod read_all;
 mod relationship_notifier;
+mod reply_ping_control;
+mod reply_timestamp;
 pub(in crate::ui) use relationship_notifier::relationship_removed_by_you;
+pub(in crate::ui) use reply_timestamp::reply_timestamp;
 mod role_color_everywhere;
+mod screen_recorder;
 mod search_fix;
+pub(in crate::ui) mod secret_ringtone;
 mod sed_enhanced;
+mod send_timestamps;
 mod server_info;
 pub(in crate::ui) use search_fix::search_fix;
 pub(in crate::ui) use server_info::server_info_on;
 mod server_list_indicators;
+mod server_search;
+mod service_auth;
+mod show_all_message_buttons;
 mod show_connections;
+pub(in crate::ui) mod show_roles_in_chat;
+pub(in crate::ui) mod show_song_name;
+pub(in crate::ui) use show_all_message_buttons::{
+    expanded as show_all_expanded, show_all_message_buttons, unconfirmed as show_all_unconfirmed,
+};
 mod show_hidden_things;
 pub(in crate::ui) use show_hidden_things::{
     show_hidden_invites_paused, show_hidden_mod_view, show_hidden_timeouts,
 };
 mod silent_message_toggle;
+mod silent_typing;
+pub(in crate::ui) mod sort_friends;
+pub(in crate::ui) mod status_while_active;
+pub(in crate::ui) use silent_typing::{silent_typing_hides_chat_bar, silent_typing_hides_dm_list};
+mod split_large_messages;
 mod spotify_crack;
 pub(in crate::ui) use spotify_crack::spotify_no_auto_pause;
 pub(crate) use spotify_crack::spotify_premium_forced;
 mod steam_status_sync;
+mod streaks;
 mod streaming_codec_disabler;
 pub(in crate::ui) use streaming_codec_disabler::sync_streaming_codecs;
 mod super_reaction_tweaks;
+mod text_replace;
+pub(crate) mod title;
+pub(in crate::ui) mod tone_indicators;
+pub(in crate::ui) mod unread_count_badge;
+pub(crate) use text_replace::text_replace_send;
 mod translate_plus;
 pub(in crate::ui) use translate_plus::translate_plus;
 mod typing_indicator;
 mod typing_tweaks;
+mod user_voice_show;
+pub(in crate::ui) use user_voice_show::Place as VoicePlace;
 mod userpfp;
 pub(in crate::ui) use userpfp::{userpfp_avatar, userpfp_live_avatar, userpfp_server_avatar};
 mod usrbg;
@@ -112,7 +367,16 @@ pub(in crate::ui) use unlocked_avatar_zoom::crop_max_zoom;
 mod valid_reply;
 mod valid_user;
 mod view_icons;
+mod voice_message_transcriber;
+pub(in crate::ui) use voice_message_transcriber::{transcriber_button, transcriber_embed};
+mod voice_chat_double_click;
+pub(in crate::ui) use voice_chat_double_click::{
+    voice_chat_double_click, voice_chat_double_click_active_now, voice_chat_double_click_mention,
+};
+pub(in crate::ui) mod voice_buttons;
+pub(in crate::ui) mod voice_join_messages;
 mod voice_messages;
+pub(in crate::ui) mod voice_rejoin;
 mod voice_stats;
 mod who_reacted;
 mod zip_preview;
@@ -238,6 +502,167 @@ pub(super) fn with_user_url_row(
         ));
     }
     items
+}
+
+/// SendTimestamps (Vencord `src/plugins/sendTimestamps`): `replaceMessageContents` while it is on
+/// (`plugins::outgoing_send`).
+pub(crate) fn send_timestamps_on() -> bool {
+    !crate::plugins::bypassed() && crate::plugins::with(send_timestamps_on_in)
+}
+
+fn send_timestamps_on_in(state: &State) -> bool {
+    state.is_on("SendTimestamps")
+        && state.value("SendTimestamps", "replaceMessageContents") == Value::Bool(true)
+}
+
+/// WriteUpperCase (Equicord `src/equicordplugins/writeUpperCase`): its `blockedWords`, while it is on
+/// (`plugins::outgoing_send`).
+pub(crate) fn write_upper_case_words() -> Option<String> {
+    if crate::plugins::bypassed() {
+        return None;
+    }
+    crate::plugins::with(|state| {
+        state.is_on("WriteUpperCase").then(|| {
+            state
+                .value("WriteUpperCase", "blockedWords")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    })
+}
+
+/// BetterPollDetails (Equicord `src/equicordplugins/betterPollDetails`): an open poll shows its counts before you vote
+/// (`ui/poll.rs`).
+pub(super) fn better_poll_details() -> bool {
+    crate::plugin_on!("BetterPollDetails")
+}
+
+/// InviteDefaults (Equicord `src/equicordplugins/inviteDefaults`): the Create Invite modal starts with these
+/// `maxAge`, `maxUses` and `temporary` (seconds, uses, temporary membership) in place of 30 days, no limit and off.
+fn invite_defaults_in(state: &State) -> Option<(u64, u64, bool)> {
+    if !state.is_on("InviteDefaults") {
+        return None;
+    }
+    Some((
+        state
+            .value("InviteDefaults", "inviteDuration")
+            .as_u64()
+            .unwrap_or(0),
+        state
+            .value("InviteDefaults", "maxUses")
+            .as_u64()
+            .unwrap_or(0),
+        state.value("InviteDefaults", "temporaryMembership") == Value::Bool(true),
+    ))
+}
+
+pub(super) fn invite_defaults() -> Option<(u64, u64, bool)> {
+    if crate::plugins::bypassed() {
+        return None;
+    }
+    crate::plugins::with(invite_defaults_in)
+}
+
+/// NoServerEmojis (Vencord `src/plugins/noServerEmojis`): `shouldSkip` for a server emoji (`type === 1`) of `guild`
+/// in the emoji autocomplete: `shownEmojis` "onlyUnicode" skips every one, "currentServer" the other servers' ones,
+/// "all" none.
+fn no_server_emojis_skip_in(state: &State, guild: Id, current: Option<Id>) -> bool {
+    if !state.is_on("NoServerEmojis") {
+        return false;
+    }
+    match state.value("NoServerEmojis", "shownEmojis").as_str() {
+        Some("all") => false,
+        Some("currentServer") => Some(guild) != current,
+        _ => true,
+    }
+}
+
+pub(super) fn no_server_emojis_skip(guild: Id, current: Option<Id>) -> bool {
+    !crate::plugins::bypassed()
+        && crate::plugins::with(|state| no_server_emojis_skip_in(state, guild, current))
+}
+
+/// CopyEmojiMarkdown (Vencord `src/plugins/copyEmojiMarkdown`): "Copy Emoji Markdown" (the copy glyph before it) at
+/// the end of the expression picker's menu for a server emoji. The original's menu returns for an emoji without an id,
+/// so `copyUnicode` (the character or `:name:` for a default emoji) never comes into play there.
+pub(super) fn with_copy_emoji_markdown_row(
+    mut items: Vec<super::context_menu::Entry>,
+    item: &super::picker::Item,
+) -> Vec<super::context_menu::Entry> {
+    if emoji_markdown(item).is_some() {
+        items.push(super::context_menu::Entry::Row(
+            super::context_menu::Row::new(
+                super::context_menu::Act::PluginCopyEmojiMarkdown,
+                "Copy Emoji Markdown".to_owned(),
+            )
+            .icon("menu_copy_text"),
+        ));
+    }
+    items
+}
+
+/// `getEmojiMarkdown` while the plugin is on, for a server emoji (see [`with_copy_emoji_markdown_row`]).
+pub(super) fn emoji_markdown(item: &super::picker::Item) -> Option<String> {
+    if crate::plugins::bypassed() {
+        return None;
+    }
+    let copy_unicode = crate::plugins::with(|state| {
+        state
+            .is_on("CopyEmojiMarkdown")
+            .then(|| state.value("CopyEmojiMarkdown", "copyUnicode") == Value::Bool(true))
+    })?;
+    emoji_markdown_of(item, copy_unicode)
+}
+
+/// `<a:name:id>` or `<:name:id>`, the name without a `~N` suffix; nothing for a default emoji, which the menu does not
+/// offer (`copy_unicode` would choose between its character and `:name:`).
+fn emoji_markdown_of(item: &super::picker::Item, copy_unicode: bool) -> Option<String> {
+    let _ = copy_unicode;
+    match item {
+        super::picker::Item::Custom { id, name, animated } => {
+            let name = match name.rsplit_once('~') {
+                Some((base, number))
+                    if !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()) =>
+                {
+                    base
+                }
+                _ => name.as_str(),
+            };
+            Some(format!(
+                "<{}:{name}:{id}>",
+                if *animated { "a" } else { "" }
+            ))
+        }
+        super::picker::Item::Unicode(_) => None,
+    }
+}
+
+/// CopyUserMention (Equicord `src/equicordplugins/copyUserMention`): "Copy User Mention" pushed onto a user's context
+/// menu, with the at-sign glyph before the label and as the row's icon.
+pub(super) fn with_user_mention_row(
+    mut items: Vec<super::context_menu::Entry>,
+    user: Option<Id>,
+) -> Vec<super::context_menu::Entry> {
+    if user.is_some() && !crate::plugins::bypassed() && crate::plugin_on!("CopyUserMention") {
+        let mut row = super::context_menu::Row::new(
+            super::context_menu::Act::PluginCopyUserMention,
+            "Copy User Mention".to_owned(),
+        )
+        .icon("plugin_mention");
+        row.trailing = Some("plugin_mention");
+        items.push(super::context_menu::Entry::Row(row));
+    }
+    items
+}
+
+/// `copyToClipboard(`<@${user.id}>`)`.
+pub(super) fn user_mention(user: Id) -> String {
+    format!("<@{user}>")
+}
+
+pub(super) fn copy_user_mention(user: Id, cx: &mut gpui::App) {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(user_mention(user)));
 }
 
 /// The URL as the original copies it: in angle brackets, so a pasted link shows no embed.
@@ -394,7 +819,7 @@ fn regex_tar(name: &str) -> Option<usize> {
 }
 
 /// The name an upload is sent with now (see [`anonymised_name_in`]).
-pub(super) fn anonymised_name(name: &str, choice: Option<bool>) -> Option<String> {
+pub(in crate::ui) fn anonymised_name(name: &str, choice: Option<bool>) -> Option<String> {
     if crate::plugins::bypassed() {
         return None;
     }
@@ -404,6 +829,52 @@ pub(super) fn anonymised_name(name: &str, choice: Option<bool>) -> Option<String
             rand::random_range(0..count.max(1))
         })
     })
+}
+
+pub(in crate::ui) fn fix_file_extension_in(state: &State, name: &str) -> String {
+    if crate::plugins::bypassed()
+        || !state.is_on("FixFileExtensions")
+        || state.is_on("AnonymiseFileNames")
+    {
+        return name.to_owned();
+    }
+    crate::plugins::fix_file_extensions::fix_filename(name)
+}
+
+pub(in crate::ui) fn fix_file_extension(name: &str) -> String {
+    crate::plugins::with(|state| fix_file_extension_in(state, name))
+}
+
+pub(in crate::ui) fn disable_cameras_blocks_video_in(state: &State) -> bool {
+    !crate::plugins::bypassed() && state.is_on("DisableCameras")
+}
+
+pub(in crate::ui) fn disable_cameras_on() -> bool {
+    crate::plugins::with(disable_cameras_blocks_video_in)
+}
+
+pub(in crate::ui) fn cleaner_channel_groups_on_in(state: &State) -> bool {
+    !crate::plugins::bypassed() && state.is_on("CleanerChannelGroups")
+}
+
+pub(in crate::ui) fn cleaner_channel_groups_on() -> bool {
+    crate::plugins::with(cleaner_channel_groups_on_in)
+}
+
+pub(in crate::ui) fn fix_codeblock_gap_on_in(state: &State) -> bool {
+    !crate::plugins::bypassed() && state.is_on("FixCodeblockGap")
+}
+
+pub(in crate::ui) fn fix_codeblock_gap_on() -> bool {
+    crate::plugins::with(fix_codeblock_gap_on_in)
+}
+
+pub(in crate::ui) fn frequent_quick_switcher_on_in(state: &State) -> bool {
+    !crate::plugins::bypassed() && state.is_on("FrequentQuickSwitcher")
+}
+
+pub(in crate::ui) fn frequent_quick_switcher_on() -> bool {
+    crate::plugins::with(frequent_quick_switcher_on_in)
 }
 
 /// Whether an upload card shows the anonymise switch, and what it says while untouched (`anonymiseByDefault`).
@@ -758,15 +1229,87 @@ pub(in crate::ui) fn has_own_section(id: &str) -> bool {
         id,
         "MessageTags"
             | "ClipsEnhancements"
+            | "ClientTheme"
+            | "ExitSounds"
+            | "FakeProfileThemes"
+            | "IRememberYou"
+            | "SaveFavoriteGIFs"
+            | "WhitelistedEmojis"
             | "USRBG"
             | "UserPFP"
             | "GlobalBadges"
             | "SearchFix"
             | "CustomRPC"
+            | "LimitlessScreenshare"
+            | "Decor"
+            | "Streaks"
+            | "VoiceMessageTranscriber"
+            | "KeywordNotify"
+            | "MessageLoggerEnhanced"
+            | "TextReplace"
+            | "InstantScreenshare"
+            | "CustomSounds"
+            | "NewPluginsManager"
+            | "ProfileSets"
+            | "BetterBackreading"
+            | "Questify"
+            | "QuickThemeSwitcher"
+            | "StartupTimings"
+            | "CursorBuddy"
+            | "SongLink"
+            | "Timezones"
+            | "ToastNotifications"
+            | "Translate"
+            | "ChannelTabs"
+            | "FontLoader"
+            | "GifCollections"
+            | "KeyboardNavigation"
+            | "MessageLinkEmbeds"
+            | "ReviewDB"
+            | "RichPresence"
+            | "VcNarrator"
+            | "MoreStickers"
+            | "MusicControls"
+            | "LoginWithQR"
+            | "SongSpotlight"
+            | "BetterImageEditor"
+            | "FileUpload"
     )
 }
 
+/// Optional validation error shown inside a `Kind::List` row card.
+pub(in crate::ui) fn list_row_error(
+    id: &str,
+    key: &str,
+    row: &serde_json::Value,
+) -> Option<String> {
+    match (id, key) {
+        ("TextReplace", "regexRules") => text_replace::regex_rule_error(row),
+        _ => None,
+    }
+}
+
 impl super::Root {
+    /// A loaded page of a channel's messages before the stores see it (`LOAD_MESSAGES_SUCCESS`): KeywordNotify marks
+    /// its matches, MessageLoggerEnhanced puts its logged deleted messages back. `start`: the page reaches the
+    /// channel's newest message; `end`: its first.
+    /// `None` while none of them acts on it; the server's page itself stays as it came (the start cache keeps it).
+    pub(in crate::ui) fn plugins_loaded_page(
+        &self,
+        channel: Id,
+        start: bool,
+        end: bool,
+        page: &Value,
+    ) -> Option<Value> {
+        if crate::plugins::bypassed()
+            || !(self.keyword_notify_tab() || message_logger_enhanced_on())
+        {
+            return None;
+        }
+        let page = self.keyword_notify_page(channel, page.clone());
+        Some(self.message_logger_enhanced_page(channel, start, end, page))
+    }
+
     /// A plugin's own section on its card: MessageTags' Registered Tags (`SettingsTagList`), ClipsEnhancements'
     /// `clipsLink` button to Clips settings.
     pub(in crate::ui) fn plugin_own_section(
@@ -780,9 +1323,58 @@ impl super::Root {
         match id {
             "MessageTags" => Some(self.message_tags_settings(cx)),
             "USRBG" => Some(self.usrbg_settings(cx)),
+            "ClientTheme" => Some(self.client_theme_settings(cx)),
+            "ExitSounds" => Some(self.exit_sounds_settings(cx)),
+            "FakeProfileThemes" => Some(self.fake_profile_themes_settings(cx)),
+            "IRememberYou" => Some(self.i_remember_you_settings(cx)),
+            "SaveFavoriteGIFs" => Some(self.save_favorite_gifs_settings(cx)),
+            "WhitelistedEmojis" => Some(self.whitelisted_emojis_settings(cx)),
             "UserPFP" => Some(self.userpfp_settings(cx)),
             "GlobalBadges" => Some(self.global_badges_settings(cx)),
             "CustomRPC" => Some(self.custom_rpc_settings(cx)),
+            "LimitlessScreenshare" => Some(self.limitless_screenshare_settings(cx)),
+            "Decor" => Some(self.decor_settings(cx)),
+            "Streaks" => Some(self.streaks_settings(cx)),
+            "VoiceMessageTranscriber" => Some(self.transcriber_settings(cx)),
+            "KeywordNotify" => Some(self.keyword_notify_settings(cx)),
+            "MessageLoggerEnhanced" => Some(self.message_logger_enhanced_settings(cx)),
+            "TextReplace" => Some(self.text_replace_settings(cx)),
+            "InstantScreenshare" => Some(self.instant_screenshare_settings(cx)),
+            "CustomTimestamps" => Some(self.custom_timestamps_settings(cx)),
+            "CommandPalette" => Some(self.command_palette_settings(cx)),
+            "DraftNavigator" => Some(self.draft_navigator_settings(cx)),
+            "HideServers" => Some(self.hide_servers_settings(cx)),
+            "RecentDMSwitcher" => Some(self.recent_dm_switcher_settings(cx)),
+            "ScheduledMessages" => Some(self.scheduled_messages_settings(cx)),
+            "ShowBadgesInChat" => Some(self.show_badges_in_chat_settings(cx)),
+            "ShowMeYourName" => Some(self.show_me_your_name_settings(cx)),
+            "StatusPresets" => Some(self.status_presets_settings(cx)),
+            "CustomSounds" => Some(self.custom_sounds_settings(cx)),
+            "NewPluginsManager" => Some(self.new_plugins_settings(cx)),
+            "ProfileSets" => Some(self.profile_sets_settings(cx)),
+            "BetterBackreading" => Some(self.better_backreading_settings(cx)),
+            "Questify" => Some(self.questify_settings(cx)),
+            "QuickThemeSwitcher" => Some(self.quick_theme_switcher_settings(cx)),
+            "StartupTimings" => Some(self.startup_timings_settings(cx)),
+            "CursorBuddy" => Some(self.cursor_buddy_settings(cx)),
+            "SongLink" => Some(self.song_link_settings(cx)),
+            "Timezones" => Some(self.timezones_settings(cx)),
+            "ToastNotifications" => Some(self.toast_notifications_settings(cx)),
+            "Translate" => Some(self.translate_settings(cx)),
+            "ChannelTabs" => Some(self.channel_tabs_settings(cx)),
+            "FontLoader" => Some(self.font_loader_settings(cx)),
+            "GifCollections" => Some(self.gif_collections_settings(cx)),
+            "KeyboardNavigation" => Some(self.keyboard_navigation_settings(cx)),
+            "MessageLinkEmbeds" => Some(self.message_link_embeds_settings(cx)),
+            "ReviewDB" => Some(self.review_db_settings(cx)),
+            "RichPresence" => Some(self.rich_presence_settings(cx)),
+            "VcNarrator" => Some(self.vc_narrator_settings(cx)),
+            "MoreStickers" => Some(self.more_stickers_settings(cx)),
+            "MusicControls" => Some(self.music_controls_settings(cx)),
+            "LoginWithQR" => Some(self.login_with_qr_settings(cx)),
+            "SongSpotlight" => Some(self.song_spotlight_settings(cx)),
+            "BetterImageEditor" => Some(self.better_image_editor_settings(cx)),
+            "FileUpload" => Some(self.file_upload_settings(cx)),
             "SearchFix" => Some(
                 gpui::div()
                     .text_size(gpui::px(14.))
@@ -813,12 +1405,244 @@ impl super::Root {
     }
 }
 
+#[cfg(feature = "capture")]
+pub(in crate::ui) fn batch_d_editors() -> Vec<gpui::Entity<crate::editor::Editor>> {
+    let mut out = command_palette::editors();
+    out.extend(draft_navigator::editors());
+    out.extend(font_loader::editors());
+    out.extend(gif_collections::editors());
+    out.extend(keyboard_navigation::editors());
+    out.extend(scheduled_messages::editors());
+    out.extend(show_me_your_name::card_editors());
+    out.extend(review_db::editors());
+    out.extend(favorite_anything::editors());
+    out.extend(more_stickers::editors());
+    out.extend(sidebar_chat::editors());
+    out.extend(login_with_qr::editors());
+    out.extend(sekai_stickers::editors());
+    out.extend(song_spotlight::editors());
+    out.extend(better_image_editor::editors());
+    out.extend(file_upload::editors());
+    out.extend(remix_revived::editors());
+    out
+}
+
+pub(super) fn action_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    disabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{
+        FontWeight, InteractiveElement, ParentElement, Styled, div, prelude::FluentBuilder as _, px,
+    };
+    let (bg, hover_bg, fg, border) = if primary {
+        (
+            "--control-primary-background-default",
+            "--control-primary-background-hover",
+            "--white",
+            "--control-primary-background-default",
+        )
+    } else {
+        (
+            "--control-secondary-background-default",
+            "--control-secondary-background-hover",
+            "--control-secondary-text-default",
+            "--control-secondary-border-default",
+        )
+    };
+    div()
+        .id(id.into())
+        .h(px(30.))
+        .px(px(12.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(super::color(border))
+        .bg(super::color(bg))
+        .when(disabled, |s| s.opacity(0.5))
+        .when(!disabled, |s| {
+            s.cursor_pointer()
+                .hover(move |st| st.bg(super::color(hover_bg)))
+        })
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .font_weight(FontWeight(600.))
+        .text_color(super::color(fg))
+        .child(label.into())
+}
+
+pub(super) mod plugin_modal {
+    use gpui::{
+        AnyElement, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+        SharedString, Stateful, StatefulInteractiveElement, Styled, deferred, div,
+        prelude::FluentBuilder as _, px, rgba,
+    };
+
+    pub(in crate::ui) fn shell(id: &'static str, width: f32) -> Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .occlude()
+            .w(px(width))
+            .max_w_full()
+            .rounded(px(12.))
+            .bg(super::super::color("--background-surface-high"))
+            .border_1()
+            .border_color(super::super::color("--border-subtle"))
+            .shadow(vec![super::super::shadow_high()])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+    }
+
+    pub(in crate::ui) fn header(
+        title: impl Into<SharedString>,
+        subtitle: Option<String>,
+        on_close: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> gpui::Div {
+        div()
+            .p(px(20.))
+            .pb(px(14.))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(super::super::color("--text-strong"))
+                            .child(title.into()),
+                    )
+                    .when_some(subtitle, |col, sub| {
+                        col.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(super::super::color("--text-muted"))
+                                .child(sub),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("plugin-modal-close")
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(super::super::color("--background-mod-subtle")))
+                    .child(super::super::icon("modal_close", 16., "--icon-subtle"))
+                    .on_click(on_close),
+            )
+    }
+
+    pub(in crate::ui) fn footer(buttons: Vec<AnyElement>) -> gpui::Div {
+        div()
+            .px(px(20.))
+            .py(px(14.))
+            .bg(super::super::color("--background-base-lower"))
+            .rounded_b(px(12.))
+            .border_t_1()
+            .border_color(super::super::color("--border-subtle"))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .children(buttons)
+    }
+
+    pub(in crate::ui) fn primary_button(
+        id: &'static str,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .h(px(34.))
+            .px(px(16.))
+            .rounded(px(6.))
+            .bg(super::super::color("--control-primary-background-default"))
+            .hover(|s| s.bg(super::super::color("--control-primary-background-hover")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.))
+            .font_weight(FontWeight(600.))
+            .text_color(super::super::color("--white"))
+            .child(label.into())
+            .on_click(on_click)
+            .into_any_element()
+    }
+
+    pub(in crate::ui) fn secondary_button(
+        id: &'static str,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .h(px(34.))
+            .px(px(14.))
+            .rounded(px(6.))
+            .bg(super::super::color(
+                "--control-secondary-background-default",
+            ))
+            .border_1()
+            .border_color(super::super::color("--control-secondary-border-default"))
+            .hover(|s| s.bg(super::super::color("--control-secondary-background-hover")))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.))
+            .font_weight(FontWeight(500.))
+            .text_color(super::super::color("--control-secondary-text-default"))
+            .child(label.into())
+            .on_click(on_click)
+            .into_any_element()
+    }
+
+    pub(in crate::ui) fn backdrop(
+        id: &'static str,
+        card: impl IntoElement,
+        on_close: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> AnyElement {
+        deferred(
+            div()
+                .id(id)
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0000_0099))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, on_close)
+                .child(card),
+        )
+        .with_priority(6)
+        .into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn with_on(id: &str) -> State {
+    pub(in crate::ui) fn with_on(id: &str) -> State {
         let mut state = State::default();
         state.set_enabled(id, true);
         state
@@ -876,6 +1700,43 @@ mod tests {
             ];
             // MessageClickActions reads no setting and so follows no key or press.
             assert!(message_clicks::Settings::read(&state).is_none());
+            assert!(no_reply_mention::Settings::read(&state).is_none());
+            assert!(no_blocked_messages::Settings::read(&state).is_none());
+            assert!(character_counter::effects(&state).is_none());
+            assert!(block_keywords::read(&state).is_none());
+            assert!(auto_dnd_while_playing::status_to_set(&state).is_none());
+            assert!(!send_timestamps_on_in(&state));
+            assert!(custom_idle::Settings::read(&state).is_none());
+            assert!(silent_typing::Settings::read(&state).is_none());
+            assert!(!better_invites::on_in(&state));
+            assert!(blur_nsfw::read_in(&state).is_none());
+            assert!(client_side_block::read_in(&state).is_none());
+            assert!(!command_palette::read_close_after_execute(&state));
+            assert!(content_warning::read_in(&state).is_none());
+            assert!(!custom_timestamps::on_in(&state));
+            assert!(declutter::read_in(&state).is_none());
+            assert!(!draft_navigator::on_in(&state));
+            assert!(hide_servers::read_show_indicator(&state).is_none());
+            assert!(ignore_calls::read_in(&state).is_none());
+            assert!(irc_colors::read_in(&state).is_none());
+            assert!(ping_notifications::read_in(&state).is_none());
+            assert!(recent_dm_switcher::read_in(&state).is_none());
+            assert!(scheduled_messages::read_in(&state).is_none());
+            assert!(show_badges_in_chat::read_in(&state).is_none());
+            assert!(show_me_your_name::read_in(&state).is_none());
+            assert!(!status_presets::on_in(&state));
+            assert!(vc_panel_settings::read_in(&state).is_none());
+            assert!(!hide_servers::guild_hidden_in_folder(
+                !crate::plugins::bypassed() && state.is_on("HideServers"),
+                1,
+                None,
+            ));
+            assert!(reply_ping_control::Settings::read(&state).is_none());
+            assert!(!user_voice_show::shown_in(
+                &state,
+                user_voice_show::Place::MemberList
+            ));
+            assert!(show_all_message_buttons::Settings::read(&state).is_none());
             for modifiers in held {
                 assert!(reveal_all_in(&state, 7, &[5, 7], modifiers).is_empty());
             }
@@ -888,6 +1749,41 @@ mod tests {
             assert!(!trust_every_link_in(&state));
             assert_eq!(server_delete_safety_in(&state), DeleteSafety::Official);
             assert!(!hide_count_in(&state, "hideFriendRequestsCount"));
+            assert!(!no_server_emojis_skip_in(&state, 1, Some(2)));
+            assert_eq!(invite_defaults_in(&state), None);
+            assert!(!state.is_on("WriteUpperCase"));
+            assert_eq!(
+                text_replace::text_replace_send_in(&state, "brb", Some(1)),
+                None
+            );
+            assert_eq!(
+                text_replace::text_replace_incoming_in(&state, "brb", 2, Some(1)),
+                None
+            );
+            assert!(more_user_tags::read(&state).is_none());
+            assert!(!more_user_tags::hides_bot_tag_in(&state));
+            assert_eq!(more_user_tags::app_tag_text_in(&state), "APP");
+            assert_eq!(
+                equibop_stream_fixes::equibop_can_stream_in(
+                    &state,
+                    dc_media::screen::Resolution::P1440,
+                    60
+                ),
+                None
+            );
+            assert!(instant_screenshare::read(&state).is_none());
+            assert!(!instant_screenshare::keybind_on_in(&state));
+            assert_eq!(screen_recorder::plus_label_in(&state, false), None);
+            assert_eq!(notification_volume::factor_in(&state), None);
+            assert!(!keep_current_channel::on_in(&state));
+            assert!(!server_search::on_in(&state));
+            assert!(!jump_to_top::on_in(&state));
+            assert!(!image_link::keeps_in(&state));
+            assert_eq!(
+                image_filename::tip_in(&state, "https://cdn.discordapp.com/attachments/1/2/a.png"),
+                None
+            );
+            assert!(split_large_messages::read(&state).is_none());
             assert!(!hide_count_in(&state, "hideMessageRequestsCount"));
             for def in crate::plugins::DEFS {
                 assert!(!state.is_on(def.id), "{} is off", def.id);
@@ -1020,6 +1916,29 @@ mod tests {
     }
 
     #[test]
+    fn invite_defaults_start_forever_unlimited_and_not_temporary() {
+        let mut state = with_on("InviteDefaults");
+        assert_eq!(invite_defaults_in(&state), Some((0, 0, false)));
+        state.set_value("InviteDefaults", "inviteDuration", &json!(3600));
+        state.set_value("InviteDefaults", "maxUses", &json!(5));
+        state.set_value("InviteDefaults", "temporaryMembership", &json!(true));
+        assert_eq!(invite_defaults_in(&state), Some((3600, 5, true)));
+    }
+
+    #[test]
+    fn no_server_emojis_skips_by_its_choice() {
+        let mut state = with_on("NoServerEmojis");
+        assert!(no_server_emojis_skip_in(&state, 1, Some(1)));
+        state.set_value("NoServerEmojis", "shownEmojis", &json!("currentServer"));
+        assert!(!no_server_emojis_skip_in(&state, 1, Some(1)));
+        assert!(no_server_emojis_skip_in(&state, 1, Some(2)));
+        assert!(no_server_emojis_skip_in(&state, 1, None));
+        state.set_value("NoServerEmojis", "shownEmojis", &json!("all"));
+        assert!(!no_server_emojis_skip_in(&state, 1, Some(2)));
+        assert!(!no_server_emojis_skip_in(&State::default(), 1, Some(2)));
+    }
+
+    #[test]
     fn volume_booster_raises_the_slider_top_by_its_multiplier() {
         assert_eq!(user_volume_max_in(&State::default()), 200);
         let mut state = with_on("VolumeBooster");
@@ -1063,10 +1982,29 @@ mod tests {
         assert!(!trust_every_link_in(&state));
     }
 
-    /// GifPaste, DisableCallIdle and NoTypingAnimation have no settings: their sites ask `plugin_on!` alone.
+    /// GifPaste, DisableCallIdle, NoTypingAnimation and the others listed have no settings: their sites ask
+    /// `plugin_on!` alone.
     #[test]
     fn switch_only_plugins_follow_their_switch_and_the_master() {
-        for id in ["GifPaste", "DisableCallIdle", "NoTypingAnimation"] {
+        for id in [
+            "GifPaste",
+            "DisableCallIdle",
+            "NoTypingAnimation",
+            "BetterGifPicker",
+            "BypassPinPrompt",
+            "DontRoundMyTimestamps",
+            "NoF1",
+            "ReplyTimestamp",
+            "AlwaysExpandProfiles",
+            "BetterPollDetails",
+            "CopyUserMention",
+            "NoSystemBadge",
+            "PinIcon",
+            "Unindent",
+            "VoiceChatDoubleClick",
+            "NotificationTitle",
+            "BetterSearch",
+        ] {
             assert!(!State::default().is_on(id), "{id} is off by default");
             let mut state = with_on(id);
             assert!(state.is_on(id));
@@ -1129,6 +2067,22 @@ mod tests {
         // Off (the unit tests' state), the menu is untouched and there is no button.
         let items = vec![super::super::context_menu::Entry::Separator];
         assert_eq!(with_user_url_row(items.clone(), Some(42)), items);
+        assert_eq!(with_user_mention_row(items.clone(), Some(42)), items);
+        assert_eq!(user_mention(42), "<@42>");
+        let custom = |name: &str, animated| super::super::picker::Item::Custom {
+            id: 7,
+            name: name.to_owned(),
+            animated,
+        };
+        assert_eq!(
+            emoji_markdown_of(&custom("blob~1", false), true).as_deref(),
+            Some("<:blob:7>")
+        );
+        assert_eq!(
+            emoji_markdown_of(&custom("cat", true), true).as_deref(),
+            Some("<a:cat:7>")
+        );
+        assert_eq!(emoji_markdown(&custom("cat", true)), None, "off");
         assert!(!quick_mention(true));
         assert!(!better_upload_button());
         assert!(!color_sighted());
@@ -1341,5 +2295,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn batch_e_switch_helpers_are_off_by_default_and_act_when_enabled() {
+        let off = State::default();
+        assert_eq!(fix_file_extension_in(&off, "clip.avi"), "clip.avi");
+        assert!(!disable_cameras_blocks_video_in(&off));
+        assert!(!cleaner_channel_groups_on_in(&off));
+        assert!(!fix_codeblock_gap_on_in(&off));
+        assert!(!frequent_quick_switcher_on_in(&off));
+
+        let fix_ext = with_on("FixFileExtensions");
+        assert_eq!(fix_file_extension_in(&fix_ext, "clip.avi"), "clip.mp4");
+        assert_eq!(fix_file_extension_in(&fix_ext, "photo.bmp"), "photo.jpg");
+
+        let mut both = fix_ext;
+        both.set_enabled("AnonymiseFileNames", true);
+        assert_eq!(fix_file_extension_in(&both, "clip.avi"), "clip.avi");
+
+        assert!(disable_cameras_blocks_video_in(&with_on("DisableCameras")));
+        assert!(cleaner_channel_groups_on_in(&with_on(
+            "CleanerChannelGroups"
+        )));
+        assert!(fix_codeblock_gap_on_in(&with_on("FixCodeblockGap")));
+        assert!(frequent_quick_switcher_on_in(&with_on(
+            "FrequentQuickSwitcher"
+        )));
     }
 }

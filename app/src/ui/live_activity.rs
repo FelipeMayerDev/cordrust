@@ -43,7 +43,16 @@ fn component(value: &str) -> String {
 }
 
 pub(super) fn millis(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+    let raw = value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f as i64))
+        .or_else(|| value.as_str()?.parse::<i64>().ok())
+        .or_else(|| value.as_str()?.parse::<f64>().ok().map(|f| f as i64))?;
+    Some(if (1_000_000_000..10_000_000_000).contains(&raw) {
+        raw * 1000
+    } else {
+        raw
+    })
 }
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|s| !s.is_empty())
@@ -153,7 +162,7 @@ fn connection_url(application: &Value) -> Option<String> {
 }
 
 /// The application id the account link is looked up under: `parentId ?? id` (module 591022, 724302).
-fn link_id(application: &Value) -> Option<String> {
+pub(super) fn link_id(application: &Value) -> Option<String> {
     application["parent_id"]
         .as_str()
         .or_else(|| application["id"].as_str())
@@ -161,7 +170,7 @@ fn link_id(application: &Value) -> Option<String> {
 }
 
 /// The key of the `GET /oauth2/tokens?application_ids=` that says whether an application is already linked.
-fn tokens_key(id: &str) -> String {
+pub(super) fn tokens_key(id: &str) -> String {
     format!("oauth-token:{id}")
 }
 
@@ -264,7 +273,7 @@ impl ContentImageSize {
     }
 }
 
-fn metadata_route(user: Id, activity: &Value) -> Option<String> {
+pub(super) fn metadata_route(user: Id, activity: &Value) -> Option<String> {
     Some(format!(
         "/users/{user}/sessions/{}/activities/{}/metadata",
         component(field(activity, "session_id")?),
@@ -272,7 +281,7 @@ fn metadata_route(user: Id, activity: &Value) -> Option<String> {
     ))
 }
 
-fn button_url(metadata: &Value, index: usize) -> Option<String> {
+pub(super) fn button_url(metadata: &Value, index: usize) -> Option<String> {
     let url = reqwest::Url::parse(metadata["button_urls"].get(index)?.as_str()?).ok()?;
     url.host_str()?;
     Some(url.into())
@@ -321,8 +330,8 @@ impl Root {
         if let Some(profile) = &self.full_profile {
             users.push(profile.user);
         }
-        // The editor is your own full profile (module 927071 in editing mode): its Activity tab shows your cards.
-        if self.profile_editor.is_some()
+        // The editor and bottom-left account popout show your own Activity cards too.
+        if (self.profile_editor.is_some() || self.status_popout.is_some())
             && let Some(me) = self.stores.current_user.as_ref()
         {
             users.push(me.id);
@@ -455,7 +464,31 @@ impl Root {
                         .update(cx, |this, cx| {
                             let next = this.live_clock_delay();
                             this.presence_ticking = next.is_some();
-                            cx.notify();
+                            let has_overlay = this.profile.is_some()
+                                || this.full_profile.is_some()
+                                || this.profile_editor.is_some()
+                                || this.status_popout.is_some()
+                                || this.voice_popout_user().is_some();
+                            if has_overlay {
+                                cx.notify();
+                            } else {
+                                let mut kinds = Vec::new();
+                                if this.show_dm_profile && this.current_dm().is_some() {
+                                    kinds.push(super::regions::Kind::DmProfile);
+                                }
+                                if this.show_members
+                                    && this.guild.is_some()
+                                    && this.inventory_has_live_card()
+                                {
+                                    kinds.push(super::regions::Kind::Members);
+                                }
+                                if this.active_now_visible() {
+                                    kinds.push(super::regions::Kind::Friends);
+                                }
+                                if !super::regions::wake_kinds(cx, &kinds) {
+                                    cx.notify();
+                                }
+                            }
                             next
                         })
                         .ok()
@@ -633,16 +666,25 @@ impl Root {
             return Vec::new();
         };
         let bot = self.stores.users.get(&user).is_some_and(|u| u.bot);
-        let palette = self.profile_palette(user, self.guild, surface == Surface::Sidebar);
+        let guild = if surface == Surface::Popout
+            && self.status_popout.is_some()
+            && self.profile.is_none()
+            && self
+                .stores
+                .current_user
+                .as_ref()
+                .is_some_and(|me| me.id == user)
+        {
+            None
+        } else {
+            self.guild
+        };
+        let palette = self.profile_palette(user, guild, surface == Surface::Sidebar);
         let profile_theme = palette
             .theme
             .as_ref()
             .map_or_else(super::theme, |theme| theme.tokens);
-        let card_background = if self.dm_palette(user).themed {
-            color("--background-mod-normal")
-        } else {
-            color("--user-profile-overlay-background")
-        };
+        let card_background = palette.token("--user-profile-overlay-background");
         let now = chrono::Utc::now().timestamp_millis();
         let activities = presence.visible_activities();
         let stacked = pick.is_none() && !large && activities.len() > 1;
@@ -663,7 +705,9 @@ impl Root {
                     .and_then(|id| self.fetched.get(&format!("presence-app:{id}")))
                     .and_then(|a| a.as_array())
                     .and_then(|a| a.first());
-                let connect_url = application.and_then(|application| {
+                // `tk` leaves Connect Account out of the card of this account's own activity.
+                let own = self.stores.me().is_some_and(|me| me.id == user);
+                let connect_url = application.filter(|_| !own).and_then(|application| {
                     needs_account_link(
                         application,
                         link_id(application).and_then(|id| self.fetched.get(&tokens_key(&id))),
@@ -674,8 +718,13 @@ impl Root {
                 let has_large = asset_url(activity, "large_image").is_some()
                     || application.and_then(|app| field(app, "icon")).is_some();
                 let art = asset_url(activity, "large_image")
-                    .and_then(|url| self.images.get(&url))
-                    .cloned()
+                    .and_then(|url| {
+                        let cached = self.images.get(&url).cloned();
+                        if cached.is_none() {
+                            self.want_image(url.clone(), url, cx);
+                        }
+                        cached
+                    })
                     .or_else(|| {
                         app_id.and_then(|id| self.images.get(&format!("app-icon:{id}")).cloned())
                     })
@@ -697,8 +746,13 @@ impl Root {
                 // 325158 `b`: a Crunchyroll activity's small image is not drawn.
                 let small = asset_url(activity, "small_image")
                     .filter(|_| !platform_presence::is_crunchyroll(activity))
-                    .and_then(|url| self.images.get(&url))
-                    .cloned();
+                    .and_then(|url| {
+                        let cached = self.images.get(&url).cloned();
+                        if cached.is_none() {
+                            self.want_image(url.clone(), url, cx);
+                        }
+                        cached
+                    });
                 let kind = activity["type"].as_u64().unwrap_or(0);
                 let spotify = dc_state::now_playing::is_spotify(activity);
                 let missing_spotify_art = spotify && asset_url(activity, "large_image").is_none();
@@ -793,8 +847,11 @@ impl Root {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w(px(0.))
                             .child(
                                 div()
+                                    .min_w(px(0.))
+                                    .truncate()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
                                     .font_weight(FontWeight(600.))
@@ -819,16 +876,20 @@ impl Root {
                         .is_some_and(|entry| entry.first_time());
                 let mut new_player_badge = new_player.then(|| {
                     div()
+                        .min_w(px(0.))
+                        .max_w_full()
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .child(icon("activity_new_player", 12., "--text-subtle"))
                         .child(
                             div()
+                                .min_w(px(0.))
+                                .truncate()
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(color("--text-subtle"))
-                                .child("New Player"),
+                                .child(dc_intl::t("keY6mW")),
                         )
                 });
                 // `cy` of module 78871 (282197 `A` puts it first for a game): the party's size behind the group glyph.
@@ -837,12 +898,16 @@ impl Root {
                     .flatten()
                     .map(|text| {
                         div()
+                            .min_w(px(0.))
+                            .max_w_full()
                             .flex()
                             .items_center()
                             .gap(px(4.))
                             .child(icon("activity_party", 12., "--text-subtle"))
                             .child(
                                 div()
+                                    .min_w(px(0.))
+                                    .truncate()
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(color("--text-subtle"))
@@ -852,6 +917,8 @@ impl Root {
                 if duration.is_none() && (party_chip.is_some() || new_player_badge.is_some()) {
                     details = details.child(
                         div()
+                            .min_w(px(0.))
+                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -863,6 +930,8 @@ impl Root {
                 if let Some(duration) = duration {
                     details = details.child(
                         div()
+                            .min_w(px(0.))
+                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -945,6 +1014,7 @@ impl Root {
                             } else {
                                 label.as_str()?.to_owned()
                             };
+                            let activity_right_click = activity.clone();
                             let activity = activity.clone();
                             Some(
                                 div()
@@ -970,6 +1040,23 @@ impl Root {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.live_button_clicked(user, &activity, button_index, cx);
                                     }))
+                                    .on_mouse_up(
+                                        gpui::MouseButton::Right,
+                                        cx.listener({
+                                            let activity = activity_right_click.clone();
+                                            move |this, _, _, cx| {
+                                                if super::plugin_hooks::copy_status_urls::on() {
+                                                    cx.stop_propagation();
+                                                    this.live_button_right_clicked(
+                                                        user,
+                                                        &activity,
+                                                        button_index,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        }),
+                                    )
                                     .child(label),
                             )
                         });
@@ -1037,9 +1124,9 @@ impl Root {
                             cx,
                         ));
                     }
-                    // 802880 `th`: Connect Account, when the application has a connection entry point and this
-                    // account has no linked account for it (the token fetch is not made: an unlinked account is
-                    // assumed, so the button shows).
+                    // 802880 `th`: Connect Account (`sbdnpw`), a small secondary button with
+                    // `ExperimentalGameControllerLinkIcon` (module 141628) at `xs` (module 657718), when the
+                    // application has a connection entry point and the token lookup found no linked account.
                     if let Some(url) = connect_url.clone() {
                         stack = stack.child(
                             div()
@@ -1056,16 +1143,16 @@ impl Root {
                                 .gap(px(4.))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.follow_link(&url, "Connect Account", cx)
+                                    this.follow_link(&url, dc_intl::t("sbdnpw"), cx)
                                 }))
-                                .child(icon("activity_game", 24., "--text-strong"))
+                                .child(icon("game_controller_link", 16., "--text-strong"))
                                 .child(
                                     div()
                                         .text_size(px(14.))
                                         .line_height(px(18.))
                                         .font_weight(FontWeight(500.))
                                         .text_color(strong)
-                                        .child("Connect Account"),
+                                        .child(dc_intl::t("sbdnpw")),
                                 ),
                         );
                     }
@@ -1316,7 +1403,10 @@ impl Root {
                             .into_any_element(),
                     );
                 }
-                if spotify && !own && activity["flags"].as_u64().unwrap_or_default() & 48 != 0 {
+                if spotify
+                    && (!own || super::plugin_hooks::equi_tweaks::show_your_own_activity_buttons())
+                    && activity["flags"].as_u64().unwrap_or_default() & 48 != 0
+                {
                     actions = Some(self.spotify_buttons(user, activity, surface, &palette, cx));
                 }
                 if bare {
@@ -1331,6 +1421,7 @@ impl Root {
                         "live-activity-{user}-{index}-{large}"
                     )))
                     .when(index == 0, |this| this.parity("live-activity-card"))
+                    .overflow_hidden()
                     .p(px(if large { 12. } else { 8. }))
                     .rounded(px(if large { 12. } else { 8. }))
                     .bg(card_background)
@@ -1551,7 +1642,12 @@ impl Root {
                                     );
                                 })),
                         )
-                        .child(card.relative().occlude())
+                        // `.hasMultipleCards .firstCardContainer .card` (stylesheet 242187): `--shadow-low`.
+                        .child(
+                            card.relative()
+                                .occlude()
+                                .shadow(vec![super::hover_bar::popover_shadow(0.)]),
+                        )
                         .into_any_element()
                 } else {
                     card.into_any_element()

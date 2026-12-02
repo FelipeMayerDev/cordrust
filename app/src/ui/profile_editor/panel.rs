@@ -271,6 +271,7 @@ impl Root {
 
     fn profile_editor_main_panel(&mut self, user: &User, cx: &mut Context<Self>) -> AnyElement {
         let open = self.profile_editor.as_ref().expect("editor is open");
+        let open_guild = open.guild;
         let avatar_image = self.profile_editor_avatar_image(user);
         let decoration_image = user
             .avatar_decoration
@@ -615,7 +616,28 @@ impl Root {
             .items_center()
             .justify_between()
             .child(swatch(theme_colors[0]))
-            .child(swatch(theme_colors[1]));
+            .child(swatch(theme_colors[1]))
+            .when(
+                super::super::plugin_hooks::fake_profile_themes::enabled_nitro_first().is_some(),
+                |this| {
+                    this.child(
+                        div()
+                            .id("fake-profile-themes-copy-tile")
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgba(0x0000_00aa))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight(700.))
+                            .text_color(color("--white"))
+                            .child("Copy 3y3")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.fake_profile_themes_copy_from_editor(theme_colors, cx);
+                            })),
+                    )
+                },
+            );
 
         // `nG`: the banner over the profile's colour; the add badge while there is no picture.
         let banner_picture = tile("profile-editor-tile-banner-image", 100., 100.)
@@ -666,7 +688,9 @@ impl Root {
                     .child(avatar_tile)
                     .child(decoration_tile),
                 locked,
-            ));
+            ))
+            // Not in the pinned client: Decor's tile (`plugin_hooks/decor.rs`).
+            .children(self.decor_profile_section(guild_mode, cx));
         if nitro_groups {
             groups = groups
                 .child(section(
@@ -687,15 +711,17 @@ impl Root {
         } else {
             groups = groups.child(group("Banner Color").child(banner_tile));
         }
-        groups = groups.child(section(
-            servers::group_label(dc_intl::tr("Profile Effect & Frame"), locked),
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(effect_tile)
-                .child(frame_tile),
-            locked,
-        ));
+        groups = groups
+            .child(section(
+                servers::group_label(dc_intl::tr("Profile Effect & Frame"), locked),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(effect_tile)
+                    .child(frame_tile),
+                locked,
+            ))
+            .children(self.profile_sets_panel_section(open_guild, cx));
 
         let scroller = div()
             .id("profile-editor-panel-scroll")

@@ -53,11 +53,24 @@ impl gpui::Asset for RailIcon {
     }
 }
 
+thread_local! {
+    static HOME_SIDEBAR_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+}
+
+/// The scroll handle of the home sidebar's list, shared with the code that asks which DM rows are in view.
+pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
+    HOME_SIDEBAR_SCROLL.with(Clone::clone)
+}
+
 impl Root {
     pub(super) fn select_home(&mut self, channel: Option<Id>) {
+        let same_channel = channel == self.channel;
+        self.better_backreading_save_current();
         // `CHANNEL_SELECT` of module 578818: opening the system DM clears the urgent message flag.
         self.urgent_message_channel_selected(channel);
         super::last_channel::remember_home();
+        self.keep_current_channel_record_home(channel);
+        self.recent_dm_record(channel);
         let from = self.route();
         self.history.visit(
             from,
@@ -84,6 +97,10 @@ impl Root {
         self.nitro_open = false;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
+        if channel != self.channel {
+            super::motion::arrival::clear();
+            super::motion::reactions::clear();
+        }
         self.guild = None;
         self.channel = channel;
         // A message menu and the delete question act on the channel that was open when they were asked.
@@ -99,7 +116,7 @@ impl Root {
         if let Some(channel) = channel {
             // `CHANNEL_SELECT` of module 528607: "Leave group?" for a group with blocked or ignored people.
             self.warn_group_blocked(channel);
-            self.open_channel_messages(channel);
+            self.open_channel_messages_reselecting(channel, same_channel);
             // `CHANNEL_SELECT` asks the gateway for the channel's call (module 470710 `A`).
             let private = self
                 .stores
@@ -130,7 +147,10 @@ impl Root {
     }
 
     pub(super) fn home_tile(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.guild.is_none() && !self.discover.open && !self.in_favorites();
+        let selected = self.guild.is_none()
+            && !self.discover.open
+            && !self.in_favorites()
+            && !self.questify_disguises_home_button();
         let requests = self.home_badge_count();
         // Hovered, the tile takes the selected colors and a 20px pill, as the rail's guild tiles do.
         let row_key = "home";
@@ -152,6 +172,11 @@ impl Root {
                 .flex_none()
                 .text_color(motion::rail::tile_foreground(row_key, selected))
                 .into_any_element(),
+        };
+        let glyph: AnyElement = if self.home_typing_active() {
+            super::typing_avatar::three_dots(3.).into_any_element()
+        } else {
+            glyph
         };
         div()
             .relative()
@@ -189,6 +214,8 @@ impl Root {
                         // Module 396655 `nO`: when unacknowledged Nitro offers are the entire Home badge, open Nitro.
                         let offers = this.unacknowledged_nitro_offer_count();
                         let other = this.home_badge_count().saturating_sub(offers);
+                        // Not in the pinned client: BetterFolders (`plugin_hooks/better_folders.rs`).
+                        this.better_folders_home(cx);
                         if offers > 0 && other == 0 {
                             this.open_nitro(cx);
                         } else {
@@ -200,13 +227,12 @@ impl Root {
                     cx,
                 ),
             )
-            .when(requests > 0, |tile| {
-                tile.child(super::unread_badges::rail_number(
-                    requests,
-                    false,
-                    Some("home-request-badge"),
-                ))
-            })
+            .children(super::unread_badges::animated_rail_number(
+                super::motion::key("home-request-badge"),
+                requests,
+                false,
+                Some("home-request-badge"),
+            ))
             .children(self.tutorial_friends_list_tip(cx))
     }
 
@@ -266,33 +292,35 @@ impl Root {
                             .text_color(color(tint))
                             .child(label.to_owned()),
                     )
-                    .when(id == "friends" && self.friend_request_count() > 0, |row| {
-                        row.child(
-                            super::unread_badges::number(
-                                self.friend_request_count(),
-                                "--badge-notification-background",
-                                Some("friends-request-badge"),
-                            )
-                            .mr(px(16.)),
+                    .children(if id == "friends" {
+                        super::unread_badges::animated_number(
+                            super::motion::key("friends-request-badge"),
+                            self.friend_request_count(),
+                            "--badge-notification-background",
+                            Some("friends-request-badge"),
                         )
+                        .map(|badge| badge.mr(px(16.)))
+                    } else {
+                        None
                     })
                     // `IL`: the badge counts message requests, not spam, and only above zero.
                     // NoPendingCount hides the badge, not the row (`getRealMessageRequestCount` keeps it listed).
-                    .when(
-                        id == "message-requests"
-                            && self.stores.message_requests_count() > 0
-                            && !super::plugin_hooks::hide_message_request_count(),
-                        |row| {
-                            row.child(
-                                super::unread_badges::number(
-                                    self.stores.message_requests_count() as u64,
-                                    "--badge-notification-background",
-                                    Some("message-requests-badge"),
-                                )
-                                .mr(px(16.)),
-                            )
-                        },
-                    ),
+                    .children(if id == "message-requests" {
+                        let count = if super::plugin_hooks::hide_message_request_count() {
+                            0
+                        } else {
+                            self.stores.message_requests_count() as u64
+                        };
+                        super::unread_badges::animated_number(
+                            super::motion::key("message-requests-badge"),
+                            count,
+                            "--badge-notification-background",
+                            Some("message-requests-badge"),
+                        )
+                        .map(|badge| badge.mr(px(16.)))
+                    } else {
+                        None
+                    }),
             )
     }
 
@@ -341,10 +369,12 @@ impl Root {
         );
         // Text takes its hover colour at layout time, which gpui's `hover` cannot reach, so the row tracks it.
         let tint = look.row;
-        let typing = self
-            .stores
-            .typing_users(id, std::time::Instant::now())
-            .contains(&recipient.id);
+        // Not in the pinned client: SilentTyping's `hideDmListTypingIndicators` (`plugin_hooks/silent_typing.rs`).
+        let typing = !super::plugin_hooks::silent_typing_hides_dm_list()
+            && self
+                .stores
+                .typing_users(id, std::time::Instant::now())
+                .contains(&recipient.id);
         let group = SharedString::from(format!("dm-row-{id}"));
         // `Pinned` (flag 2048 of the "@me" channel override, `xl` of module 816662).
         let pinned = self.stores.guild_settings.channel(0, id).flags & 2048 != 0;
@@ -357,9 +387,19 @@ impl Root {
                 ));
         let text_width = std::rc::Rc::new(std::cell::Cell::new(0f32));
         let measured_width = text_width.clone();
-        let nameplate = show_nameplate
+        let suppress_nameplate = self.banners_everywhere_suppresses_nameplate(&recipient, None);
+        let nameplate = (show_nameplate && !suppress_nameplate)
             .then(|| self.dm_nameplate(&recipient, hovered, row_selected, text_width, false))
             .flatten();
+        let row_banner = self.banners_everywhere_layer(&recipient, None, hovered, row_selected, cx);
+        // Not in the pinned client: MessagePeek's age of the last message (`plugin_hooks/message_peek.rs`). The row's
+        // right end holds the call's time or the blocked mark while those show.
+        let (peek_time, peek_inline) =
+            match self.message_peek_time(id, hovered, row_selected, timer.is_some() || marked) {
+                Some((time, true)) => (None, Some(time)),
+                Some((time, false)) => (Some(time), None),
+                None => (None, None),
+            };
         Some(
             div()
                 .id(SharedString::from(format!("dm-{id}")))
@@ -397,12 +437,11 @@ impl Root {
                 .child(
                     div()
                         .id(SharedString::from(format!("dm-inner-{id}")))
-                        // Not in the pinned client: MessagePeek's age of the last message
-                        // (`plugin_hooks/message_peek.rs`).
                         .relative()
                         .overflow_hidden()
+                        .children(row_banner)
                         .children(nameplate)
-                        .children(self.message_peek_time(id, hovered))
+                        .children(peek_time)
                         .h(px(42.))
                         .w(px(self.sidebar_row_width()))
                         .pl(px(8.))
@@ -490,6 +529,10 @@ impl Root {
                                                 .text_size(px(16.))
                                                 .line_height(px(20.))
                                                 .font_weight(look.weight())
+                                                .when_some(
+                                                    super::plugin_hooks::custom_user_colors::dm_list_color_rgb(recipient.id),
+                                                    |this, rgb| this.text_color(gpui::rgb(rgb)),
+                                                )
                                                 .child(
                                                     super::name_styles::name(
                                                         format!("dm-name-{id}"),
@@ -502,10 +545,14 @@ impl Root {
                                                             None
                                                         }
                                                         .as_ref(),
-                                                        dm_name_display(
-                                                            selected,
+                                                        self.smyn_dm_display_mode(
+                                                            dm_name_display(
+                                                                selected,
+                                                                hovered,
+                                                                context_menu_open,
+                                                            ),
                                                             hovered,
-                                                            context_menu_open,
+                                                            selected,
                                                         ),
                                                     )
                                                     .bold_opacity(DM_BOLD_FONT_OPACITY),
@@ -516,6 +563,12 @@ impl Root {
                                             self.server_tag_chip(tag)
                                                 .when(look.dimmed, |chip| chip.opacity(0.3))
                                         }))
+                                        // Not in the pinned client: PlatformIndicators (`plugin_hooks/platform_indicators.rs`).
+                                        .children(self.platform_icons(
+                                            recipient.id,
+                                            super::plugin_hooks::PlatformPlace::MemberList,
+                                            cx,
+                                        ))
                                         // `decorators`: the `SYSTEM_DM` tag (module 709066, `verified`) in
                                         // `decorator_zln_tS` (4px on).
                                         .when(system, |this| {
@@ -527,7 +580,17 @@ impl Root {
                                                 )
                                                 .ml(px(4.)),
                                             )
-                                        }),
+                                        })
+                                        // Not in the pinned client: Streaks' badge (`plugin_hooks/streaks.rs`).
+                                        .children(self.streaks_dm_badge(recipient.id, cx))
+                                        // Not in the pinned client: UserVoiceShow (`plugin_hooks/user_voice_show.rs`).
+                                        .children(self.user_voice_indicator(
+                                            recipient.id,
+                                            super::plugin_hooks::VoicePlace::MemberList,
+                                            cx,
+                                        ))
+                                        .children(self.ghosted_dm_badge(id))
+                                        .children(peek_inline),
                                 )
                                 // `activityStatusText_zln_tS` is `color: inherit`: the line takes the row's text colour.
                                 // Not in the pinned client: MessagePeek's last message in its place
@@ -561,7 +624,14 @@ impl Root {
                                             let presence = self.activity_status_line(
                                                 &recipient, None, 16., look.text, "dm", cx,
                                             );
-                                            match self.message_peek(channel, presence.is_some()) {
+                                            match self.message_peek(
+                                                channel,
+                                                Some(&recipient),
+                                                presence.is_some(),
+                                                hovered,
+                                                look.text,
+                                                cx,
+                                            ) {
                                                 super::plugin_hooks::Peek::Keep => presence,
                                                 super::plugin_hooks::Peek::Empty => None,
                                                 super::plugin_hooks::Peek::Line(line) => Some(line),
@@ -637,10 +707,15 @@ impl Root {
 
     /// `chipletContainerInner_k8jyN7`: the server tag after a name, 4px on, a 14px badge and 12/16 semibold text.
     pub(super) fn server_tag_chip(&self, tag: &dc_state::ServerTag) -> gpui::Div {
-        let badge = tag
-            .badge_url()
-            .and_then(|url| self.images.get(&url).cloned());
+        let badge = tag.badge_url().and_then(|url| {
+            let found = self.images.get(&url).cloned();
+            if found.is_none() {
+                self.images.want(url.clone(), url);
+            }
+            found
+        });
         div()
+            .flex_none()
             .ml(px(7.5))
             .h(px(16.))
             .px(px(4.))
@@ -713,6 +788,9 @@ impl Root {
             for (index, category, channels) in &layout.sections {
                 pin_sections.push(self.pin_dms_header(*index, category, cx));
                 for id in channels {
+                    if super::plugin_hooks::hide_messages::is_channel_hidden(*id) {
+                        continue;
+                    }
                     if category.collapsed && self.channel != Some(*id) {
                         continue;
                     }
@@ -727,14 +805,15 @@ impl Root {
         }
         let rows: Vec<AnyElement> = listed
             .into_iter()
-            .filter(|_| !dm_collapsed)
+            .filter(|channel| {
+                !dm_collapsed && !super::plugin_hooks::hide_messages::is_channel_hidden(channel.id)
+            })
             .filter_map(|channel| self.dm_row(channel, cx))
             .collect();
         div()
             .parity("sidebar")
             .relative()
-            .flex_none()
-            .w(px(self.sidebar_width()))
+            .w_full()
             .h_full()
             .flex()
             .flex_col()
@@ -782,313 +861,386 @@ impl Root {
             )
             .child(
                 div()
-                    .id("home-sidebar-scroll")
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .child(div().flex_none().h(px(8.)))
                     .child(
-                        self.home_link(
-                            "friends",
-                            "home_friends",
-                            dc_intl::tr("Friends"),
-                            friends_selected,
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.select_home(None);
-                            cx.notify();
-                        })),
-                    )
-                    // 596339 `Iy` sits after Friends; 309199 `SM`: it shows while the requests or the spam list is not empty.
-                    .children(self.stores.message_requests_entry_visible().then(|| {
-                        self.home_link(
-                            "message-requests",
-                            "message_requests_envelope",
-                            dc_intl::tr("Message Requests"),
-                            requests_selected,
-                        )
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.open_message_requests(cx)))
-                    }))
-                    .child({
-                        // Modules 432458 (`_gLFXov`) + 105390 (`MA` / `Ag` / `fY`) + 99462: Nitro tab offer badge.
-                        let now_secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        let is_subscribed = self.premium() != dc_state::premium::PremiumType::None;
-                        let fractional = self
-                            .fetched
-                            .get("user-offer")
-                            .is_some_and(|v| v["fractional_premium_active"] == true);
-                        let offer_badge = self.fetched.get("user-offer").and_then(|v| {
-                            dc_state::premium::UserOfferBadge::from_user_offer(
-                                v,
-                                now_secs,
-                                is_subscribed,
-                                fractional,
-                            )
-                        });
-                        let row = self
-                            .home_link("nitro", "home_nitro", dc_intl::tr("Nitro"), nitro_selected)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_nitro(cx)))
-                            .relative();
-                        match offer_badge {
-                            Some(dc_state::premium::UserOfferBadge::Unacknowledged {
-                                is_discount,
-                                discount_percent,
-                                ..
-                            }) => {
-                                let label = if is_discount {
-                                    match discount_percent {
-                                        Some(pct) => dc_intl::format(
-                                            "iiLbvu",
-                                            &[("percent", dc_intl::Arg::Num(pct as f64))],
-                                        ),
-                                        None => dc_intl::t("/DTtr6").to_owned(),
-                                    }
-                                } else {
-                                    dc_intl::t("IBYG5U").to_owned()
+                        div()
+                            .id("home-sidebar-scroll")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dm_scroll.handle)
+                            // Not in the pinned client: MessagePeek fetches the previews of the rows that scroll into
+                            // view (`plugin_hooks/message_peek.rs`).
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                if this.message_peek_scroll_needs_refresh() {
+                                    cx.notify();
                                 }
-                                .to_uppercase();
-                                // `.premiumTrialBadge_gLFXov.premiumOfferUnackedBadge_gLFXov`
-                                row.child(
-                                    div().absolute().right(px(12.)).top(px(11.)).child(
-                                        div()
-                                            .id("nitro-offer-unacked-pill")
-                                            .py(px(1.))
-                                            .px(px(6.))
-                                            .rounded(px(8.))
-                                            .bg(gpui::linear_gradient(
-                                                90.,
-                                                gpui::linear_color_stop(gpui::rgb(0xdb00a4), 0.),
-                                                gpui::linear_color_stop(gpui::rgb(0x5968f0), 1.),
-                                            ))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .font_weight(FontWeight(600.))
-                                            .text_color(color("--white"))
-                                            .child(label),
-                                    ),
-                                )
-                            }
-                            Some(dc_state::premium::UserOfferBadge::Acknowledged(cd)) => {
-                                let label = if cd.is_discount {
-                                    match cd.discount_percent {
-                                        Some(pct) => dc_intl::format(
-                                            "iiLbvu",
-                                            &[("percent", dc_intl::Arg::Num(pct as f64))],
-                                        ),
-                                        None => dc_intl::t("/DTtr6").to_owned(),
-                                    }
-                                } else {
-                                    dc_intl::t("IBYG5U").to_owned()
-                                }
-                                .to_uppercase();
-                                let tip = if cd.days > 0 {
-                                    dc_intl::format(
-                                        "qVGNkU",
-                                        &[("days", dc_intl::Arg::Num(cd.days as f64))],
-                                    )
-                                } else if cd.hours > 0 {
-                                    dc_intl::format(
-                                        "wyg9a9",
-                                        &[
-                                            ("hours", dc_intl::Arg::Num(cd.hours as f64)),
-                                            ("minutes", dc_intl::Arg::Num(cd.minutes as f64)),
-                                        ],
-                                    )
-                                } else {
-                                    dc_intl::format(
-                                        "IzmIlV",
-                                        &[("minutes", dc_intl::Arg::Num(cd.minutes.max(1) as f64))],
-                                    )
-                                };
-                                let is_light = super::theme() == dc_tokens::Theme::Light;
-                                let pill_bg = if nitro_selected {
-                                    color("--background-base-lower")
-                                } else if is_light {
-                                    color("--background-base-lowest")
-                                } else {
-                                    color("--background-mod-strong")
-                                };
-                                // `.premiumTrialBadge_gLFXov.premiumOfferWithTimerAcknowledgedBadge_gLFXov`
-                                row.child(
-                                    div().absolute().right(px(12.)).top(px(11.)).child(
-                                        self.with_tip(
-                                            "nitro-offer-countdown-tip",
-                                            super::tooltip::Tip::body(
-                                                super::tooltip::Body::Text(tip.into()),
-                                                super::tooltip::Side::Right,
-                                            ),
-                                            div()
-                                                .id("nitro-offer-countdown-pill")
-                                                .py(px(1.))
-                                                .px(px(6.))
-                                                .rounded(px(8.))
-                                                .bg(pill_bg)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .text_size(px(12.))
-                                                .line_height(px(16.))
-                                                .font_weight(FontWeight(600.))
-                                                .text_color(color("--text-strong"))
-                                                .child(icon(
-                                                    "oauth_entry_clock",
-                                                    12.,
-                                                    "--text-strong",
-                                                ))
-                                                .child(label),
-                                            cx,
-                                        ),
-                                    ),
-                                )
-                            }
-                            None => row,
-                        }
-                    })
-                    .child(
-                        self.home_link("shop", "home_shop", dc_intl::tr("Shop"), shop_selected)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
-                            .relative()
-                            // The NEW pill is gone once the page is open (the Shop capture has none).
-                            .when(!shop_selected && !quests_selected, |row| {
-                                row.child(
-                                    div()
-                                        .parity("shop-new-badge")
-                                        .absolute()
-                                        // The inset row's 16px end padding, plus its 8px outer gap.
-                                        .right(px(24.))
-                                        .top(px(12.))
-                                        .h(px(16.))
-                                        .px(px(8.))
-                                        .rounded(px(8.))
-                                        .bg(color("--badge-expressive-background"))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(12.))
-                                        .line_height(px(16.))
-                                        .font_weight(FontWeight(600.))
-                                        .text_color(color("--badge-expressive-text"))
-                                        .child(dc_intl::tr("NEW")),
-                                )
-                            }),
-                    )
-                    // `ID` of module 596339 after the Shop (`shouldShowFamilyCenterRow`); its close button opens module 371158.
-                    // GAP: the row opens the Family Center panel of User Settings, not the `/family-center` page (`lU` of
-                    // module 890623), which is not built.
-                    .children(self.family_center_row_shown().then(|| {
-                        self.home_link("family-center", "roles_group", dc_intl::t("Rkdixs"), false)
-                            .group("family-center-row")
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.open_family_center_panel(cx)),
-                            )
+                            }))
+                            .child(div().flex_none().h(px(8.)))
                             .child(
-                                div().absolute().right(px(8.)).top(px(11.)).child(
-                                    self.family_center_close_button("family-center-row", cx),
+                                self.home_link(
+                                    "friends",
+                                    "home_friends",
+                                    dc_intl::tr("Friends"),
+                                    friends_selected,
+                                )
+                                .cursor_pointer()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.select_home(None);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            // 596339 `Iy` sits after Friends; 309199 `SM`: it shows while the requests or the spam list is not empty.
+                            .children(self.stores.message_requests_entry_visible().then(|| {
+                                self.home_link(
+                                    "message-requests",
+                                    "message_requests_envelope",
+                                    dc_intl::tr("Message Requests"),
+                                    requests_selected,
+                                )
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_message_requests(cx)),
+                                )
+                            }))
+                            .child({
+                                // Modules 432458 (`_gLFXov`) + 105390 (`MA` / `Ag` / `fY`) + 99462: Nitro tab offer badge.
+                                let now_secs = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                let is_subscribed =
+                                    self.premium() != dc_state::premium::PremiumType::None;
+                                let fractional = self
+                                    .fetched
+                                    .get("user-offer")
+                                    .is_some_and(|v| v["fractional_premium_active"] == true);
+                                let offer_badge = self.fetched.get("user-offer").and_then(|v| {
+                                    dc_state::premium::UserOfferBadge::from_user_offer(
+                                        v,
+                                        now_secs,
+                                        is_subscribed,
+                                        fractional,
+                                    )
+                                });
+                                let row = self
+                                    .home_link(
+                                        "nitro",
+                                        "home_nitro",
+                                        dc_intl::tr("Nitro"),
+                                        nitro_selected,
+                                    )
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_nitro(cx)))
+                                    .relative();
+                                match offer_badge {
+                                    Some(dc_state::premium::UserOfferBadge::Unacknowledged {
+                                        is_discount,
+                                        discount_percent,
+                                        ..
+                                    }) => {
+                                        let label = if is_discount {
+                                            match discount_percent {
+                                                Some(pct) => dc_intl::format(
+                                                    "iiLbvu",
+                                                    &[("percent", dc_intl::Arg::Num(pct as f64))],
+                                                ),
+                                                None => dc_intl::t("/DTtr6").to_owned(),
+                                            }
+                                        } else {
+                                            dc_intl::t("IBYG5U").to_owned()
+                                        }
+                                        .to_uppercase();
+                                        // `.premiumTrialBadge_gLFXov.premiumOfferUnackedBadge_gLFXov`
+                                        row.child(
+                                            div().absolute().right(px(12.)).top(px(11.)).child(
+                                                div()
+                                                    .id("nitro-offer-unacked-pill")
+                                                    .py(px(1.))
+                                                    .px(px(6.))
+                                                    .rounded(px(8.))
+                                                    .bg(gpui::linear_gradient(
+                                                        90.,
+                                                        gpui::linear_color_stop(
+                                                            gpui::rgb(0xdb00a4),
+                                                            0.,
+                                                        ),
+                                                        gpui::linear_color_stop(
+                                                            gpui::rgb(0x5968f0),
+                                                            1.,
+                                                        ),
+                                                    ))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(12.))
+                                                    .line_height(px(16.))
+                                                    .font_weight(FontWeight(600.))
+                                                    .text_color(color("--white"))
+                                                    .child(label),
+                                            ),
+                                        )
+                                    }
+                                    Some(dc_state::premium::UserOfferBadge::Acknowledged(cd)) => {
+                                        let label = if cd.is_discount {
+                                            match cd.discount_percent {
+                                                Some(pct) => dc_intl::format(
+                                                    "iiLbvu",
+                                                    &[("percent", dc_intl::Arg::Num(pct as f64))],
+                                                ),
+                                                None => dc_intl::t("/DTtr6").to_owned(),
+                                            }
+                                        } else {
+                                            dc_intl::t("IBYG5U").to_owned()
+                                        }
+                                        .to_uppercase();
+                                        let tip = if cd.days > 0 {
+                                            dc_intl::format(
+                                                "qVGNkU",
+                                                &[("days", dc_intl::Arg::Num(cd.days as f64))],
+                                            )
+                                        } else if cd.hours > 0 {
+                                            dc_intl::format(
+                                                "wyg9a9",
+                                                &[
+                                                    ("hours", dc_intl::Arg::Num(cd.hours as f64)),
+                                                    (
+                                                        "minutes",
+                                                        dc_intl::Arg::Num(cd.minutes as f64),
+                                                    ),
+                                                ],
+                                            )
+                                        } else {
+                                            dc_intl::format(
+                                                "IzmIlV",
+                                                &[(
+                                                    "minutes",
+                                                    dc_intl::Arg::Num(cd.minutes.max(1) as f64),
+                                                )],
+                                            )
+                                        };
+                                        let is_light = super::theme() == dc_tokens::Theme::Light;
+                                        let pill_bg = if nitro_selected {
+                                            color("--background-base-lower")
+                                        } else if is_light {
+                                            color("--background-base-lowest")
+                                        } else {
+                                            color("--background-mod-strong")
+                                        };
+                                        // `.premiumTrialBadge_gLFXov.premiumOfferWithTimerAcknowledgedBadge_gLFXov`
+                                        row.child(
+                                            div().absolute().right(px(12.)).top(px(11.)).child(
+                                                self.with_tip(
+                                                    "nitro-offer-countdown-tip",
+                                                    super::tooltip::Tip::body(
+                                                        super::tooltip::Body::Text(tip.into()),
+                                                        super::tooltip::Side::Right,
+                                                    ),
+                                                    div()
+                                                        .id("nitro-offer-countdown-pill")
+                                                        .py(px(1.))
+                                                        .px(px(6.))
+                                                        .rounded(px(8.))
+                                                        .bg(pill_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .text_size(px(12.))
+                                                        .line_height(px(16.))
+                                                        .font_weight(FontWeight(600.))
+                                                        .text_color(color("--text-strong"))
+                                                        .child(icon(
+                                                            "oauth_entry_clock",
+                                                            12.,
+                                                            "--text-strong",
+                                                        ))
+                                                        .child(label),
+                                                    cx,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                    None => row,
+                                }
+                            })
+                            .children(
+                                (!super::plugin_hooks::declutter::hides_home_link("shop")).then(
+                                    || {
+                                        self.home_link(
+                                            "shop",
+                                            "home_shop",
+                                            dc_intl::tr("Shop"),
+                                            shop_selected,
+                                        )
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
+                                        .relative()
+                                        // The NEW pill is gone once the page is open (the Shop capture has none).
+                                        .when(
+                                            !shop_selected && !quests_selected,
+                                            |row| {
+                                                row.child(
+                                                    div()
+                                                        .parity("shop-new-badge")
+                                                        .absolute()
+                                                        // The inset row's 16px end padding, plus its 8px outer gap.
+                                                        .right(px(24.))
+                                                        .top(px(12.))
+                                                        .h(px(16.))
+                                                        .px(px(8.))
+                                                        .rounded(px(8.))
+                                                        .bg(color("--badge-expressive-background"))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_size(px(12.))
+                                                        .line_height(px(16.))
+                                                        .font_weight(FontWeight(600.))
+                                                        .text_color(color(
+                                                            "--badge-expressive-text",
+                                                        ))
+                                                        .child(dc_intl::tr("NEW")),
+                                                )
+                                            },
+                                        )
+                                    },
                                 ),
                             )
-                            .relative()
-                    }))
-                    .child(
-                        self.home_link(
-                            "quests",
-                            "home_quests",
-                            dc_intl::tr("Quests"),
-                            quests_selected,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_quests(cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .mt(px(12.))
-                            .ml(px(9.))
-                            .w(px(self.sidebar_row_width() - 1.))
-                            .h(px(1.))
-                            .bg(color("--background-mod-subtle")),
-                    )
-                    .children(pin_sections)
-                    .child(
-                        div()
-                            .id("dm-header")
-                            .group("dm-header")
-                            .flex_none()
-                            .mt(px(12.))
-                            .h(px(24.))
-                            .pl(px(17.))
-                            // The actions end where the capture's do (the plus at x 343..359 of the 375 wide sidebar).
-                            .pr(px(12.))
-                            .flex()
-                            .items_start()
-                            .pt(px(1.))
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight(500.))
-                            .text_color(color("--channels-default"))
-                            // `.privateChannelsHeaderContainer_Bce46W:hover` (814796).
-                            .hover(|style| style.text_color(color("--interactive-text-hover")))
-                            // Not in the pinned client: PinDMs' `canCollapseDmSection` makes the title fold the list
-                            // (`makeSpanProps`, `plugin_hooks/pin_dms.rs`).
-                            .child(if dm_foldable {
-                                div()
-                                    .id("dm-header-fold")
+                            // `ID` of module 596339 after the Shop (`shouldShowFamilyCenterRow`); its close button opens module 371158.
+                            // GAP: the row opens the Family Center panel of User Settings, not the `/family-center` page (`lU` of
+                            // module 890623), which is not built.
+                            .children(
+                                (self.family_center_row_shown()
+                                    && !super::plugin_hooks::declutter::hides_home_link(
+                                        "family-center",
+                                    ))
+                                .then(|| {
+                                    self.home_link(
+                                        "family-center",
+                                        "roles_group",
+                                        dc_intl::t("Rkdixs"),
+                                        false,
+                                    )
+                                    .group("family-center-row")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pin_dms_fold_dm_section(cx)
+                                        this.open_family_center_panel(cx)
                                     }))
-                                    .child(dc_intl::tr("Direct Messages"))
-                                    .into_any_element()
-                            } else {
-                                dc_intl::tr("Direct Messages").into_any_element()
-                            })
-                            .child(div().flex_1())
-                            // `headerActions_Bce46W` (4px apart) in the `enlarge-target-size` capture
-                            // (active-now-watch/switch-fixture): More (module 830507 `j`) and Create DM, each a 24px box with
-                            // its 16px icon 4px in, 2px above the header's own box.
+                                    .child(div().absolute().right(px(8.)).top(px(11.)).child(
+                                        self.family_center_close_button("family-center-row", cx),
+                                    ))
+                                    .relative()
+                                }),
+                            )
+                            .children(
+                                (!super::plugin_hooks::declutter::hides_home_link("quests")
+                                    && !super::plugin_hooks::questify::hides_home_quests_tab())
+                                .then(|| {
+                                    self.home_link(
+                                        "quests",
+                                        "home_quests",
+                                        dc_intl::tr("Quests"),
+                                        quests_selected,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_quests(cx)))
+                                }),
+                            )
                             .child(
                                 div()
-                                    .mt(px(-3.))
+                                    .flex_none()
+                                    .mt(px(12.))
+                                    .ml(px(9.))
+                                    .w(px(self.sidebar_row_width() - 1.))
+                                    .h(px(1.))
+                                    .bg(color("--background-mod-subtle")),
+                            )
+                            .children(pin_sections)
+                            .child(
+                                div()
+                                    .id("dm-header")
+                                    .group("dm-header")
+                                    .flex_none()
+                                    .mt(px(12.))
+                                    .h(px(24.))
+                                    .pl(px(17.))
+                                    // The actions end where the capture's do (the plus at x 343..359 of the 375 wide sidebar).
+                                    .pr(px(12.))
                                     .flex()
-                                    .gap(px(4.))
-                                    .child(self.dm_header_more(cx))
+                                    .items_start()
+                                    .pt(px(1.))
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight(500.))
+                                    .text_color(color("--channels-default"))
+                                    // `.privateChannelsHeaderContainer_Bce46W:hover` (814796).
+                                    .hover(|style| {
+                                        style.text_color(color("--interactive-text-hover"))
+                                    })
+                                    // Not in the pinned client: PinDMs' `canCollapseDmSection` makes the title fold the list
+                                    // (`makeSpanProps`, `plugin_hooks/pin_dms.rs`).
+                                    .child(if dm_foldable {
+                                        div()
+                                            .id("dm-header-fold")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pin_dms_fold_dm_section(cx)
+                                            }))
+                                            .child(dc_intl::tr("Direct Messages"))
+                                            .into_any_element()
+                                    } else {
+                                        dc_intl::tr("Direct Messages").into_any_element()
+                                    })
+                                    .child(div().flex_1())
+                                    // `headerActions_Bce46W` (4px apart) in the `enlarge-target-size` capture
+                                    // (active-now-watch/switch-fixture): More (module 830507 `j`) and Create DM, each a 24px box with
+                                    // its 16px icon 4px in, 2px above the header's own box.
                                     .child(
-                                        self.with_tip(
-                                            "dm-plus",
-                                            // Module 830507 gives it the "Create Message" tooltip (`bA875g`), above.
-                                            Tip::text(dc_intl::t("bA875g"), Side::Top),
-                                            // "Create DM": the same New Message picker as the Friends page's New Group DM.
-                                            div()
-                                                .id("dm-plus")
-                                                .size(px(24.))
-                                                .p(px(4.))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.tip = None;
-                                                    this.open_group_dm_picker(window, cx)
-                                                }))
-                                                .child(icon("dm_plus", 16., "--text-muted")),
-                                            cx,
-                                        ),
+                                        div()
+                                            .mt(px(-3.))
+                                            .flex()
+                                            .gap(px(4.))
+                                            .child(self.dm_header_more(cx))
+                                            .child(
+                                                self.with_tip(
+                                                    "dm-plus",
+                                                    // Module 830507 gives it the "Create Message" tooltip (`bA875g`), above.
+                                                    Tip::text(dc_intl::t("bA875g"), Side::Top),
+                                                    // "Create DM": the same New Message picker as the Friends page's New Group DM.
+                                                    div()
+                                                        .id("dm-plus")
+                                                        .size(px(24.))
+                                                        .p(px(4.))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.tip = None;
+                                                                this.open_group_dm_picker(
+                                                                    window, cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            "dm_plus",
+                                                            16.,
+                                                            "--text-muted",
+                                                        )),
+                                                    cx,
+                                                ),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .children(rows)
+                            .when(no_private_channels, |list| {
+                                list.child(no_private_channels_art())
+                            })
+                            // `scroller_Bce46W`: padding-bottom so the last DM row clears the floating `user_panel`.
+                            .child(div().flex_none().h(px(24.))),
                     )
-                    .children(rows)
-                    .when(no_private_channels, |list| {
-                        list.child(no_private_channels_art())
-                    })
-                    // `scroller_Bce46W`: padding-bottom so the last DM row clears the floating `user_panel`.
-                    .child(div().flex_none().h(px(24.))),
+                    .child(self.dm_scroll.bar()),
             )
             .child(
                 div()
@@ -1364,7 +1516,7 @@ mod tests {
 
     #[test]
     fn an_unread_dm_row_is_highlighted_unless_muted_and_at_rest() {
-        // Unread at rest: the pill and the strong name (the owner's report: the row only moved up).
+        // Unread at rest: the pill and the strong name (a reported fault: the row only moved up).
         let look = row_look(false, false, true, false);
         assert!(look.pill && look.highlighted && !look.dimmed);
         assert_eq!((look.row, look.text), ("--text-muted", "--text-strong"));

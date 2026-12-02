@@ -20,6 +20,104 @@ const MENU_WIDTH: f32 = 222.;
 /// `calc(100vh - var(--custom-menu-viewport-padding)*2)`.
 const MENU_VIEWPORT_PADDING: f32 = 48.;
 
+/// `.flexible_M3qk4j` (476662 css): `min-width: var(--custom-menu-flexible-min-width)`, which the Menu of module 165862
+/// sets to 144px while the `2025-11-mana-context-menu` experiment is on (188px otherwise; every captured menu computes
+/// 144), and `max-width: 320px`.
+pub(super) const FLEXIBLE_MIN_WIDTH: f32 = 144.;
+pub(super) const FLEXIBLE_MAX_WIDTH: f32 = 320.;
+
+/// The border-box width of a `flexible_M3qk4j` menu whose widest row is `widest_row` wide: the row plus the scroller's
+/// 8px sides and the 1px border, kept between the menu's min and max width. Rows narrower than that take the menu's
+/// width; a label that does not fit is cut with an ellipsis (`label_M3qk4j`).
+pub(super) fn flexible_width(widest_row: f32) -> f32 {
+    flexible_width_clamp(flexible_width_unclamped(widest_row))
+}
+
+/// The menu's width before its min and max: the widest row, the scroller's 8px sides and the 1px border.
+pub(super) fn flexible_width_unclamped(widest_row: f32) -> f32 {
+    widest_row + 2. * 8. + 2. * 1.
+}
+
+/// `min-width: 144px; max-width: 320px` on a width.
+pub(super) fn flexible_width_clamp(width: f32) -> f32 {
+    width.clamp(FLEXIBLE_MIN_WIDTH, FLEXIBLE_MAX_WIDTH)
+}
+
+/// The label a message menu row shows. Not in the pinned client: a plugin's row keeps its English label, as the
+/// original does.
+fn message_row_label(label: &'static str, run: Action) -> &'static str {
+    if matches!(
+        run,
+        Action::PluginCloneSticker
+            | Action::PluginCopyStickerLink
+            | Action::PluginOpenStickerLink
+            | Action::PluginTranslate
+            | Action::PluginDecryptInvisible
+            | Action::PluginQuote
+            | Action::PluginMakeGif
+            | Action::PluginToggleDeletedHighlight
+            | Action::PluginToggleDiffView
+            | Action::PluginClearMessageHistory
+            | Action::PluginMessageLogger
+            | Action::PluginDecodeBase64
+            | Action::PluginExportMessage
+            | Action::PluginHideMessage
+            | Action::PluginRepeatMessage
+            | Action::PluginUnsuppressEmbeds
+            | Action::PluginViewRaw
+            | Action::PluginCopyRaw
+            | Action::PluginReplaceGoogleSearch
+            | Action::PluginFindReply
+            | Action::PluginUnitConverter
+            | Action::PluginBlockSticker
+            | Action::PluginJumpToUserFirst
+            | Action::PluginJumpToUserLast
+            | Action::PluginLastActive
+            | Action::PluginInRole
+            | Action::PluginShowMessageEmbed
+            | Action::PluginAddAttachments
+            | Action::PluginRemixImage
+            | Action::PluginFileUpload
+    ) {
+        label
+    } else {
+        dc_intl::tr(label)
+    }
+}
+
+/// Rows that draw something after the label (the external link icon, a plugin's icon, the check box, Copy's keys):
+/// counted as one 20px accessory 8px after the label.
+fn message_row_trailing(run: Action) -> bool {
+    matches!(
+        run,
+        Action::OpenUrl
+            | Action::VideoStats
+            | Action::CopySelection
+            | Action::PluginTranslate
+            | Action::PluginDecryptInvisible
+            | Action::PluginQuote
+            | Action::PluginMakeGif
+    )
+}
+
+/// A message menu row's natural width (frame message-more: 8px padding, the 20px icon and 8px, the label, 8px and the
+/// 20px caret, 8px padding).
+fn message_row_width(label: f32, icon: bool, trailing: bool) -> f32 {
+    8. + if icon { 20. + 8. } else { 0. } + label + if trailing { 8. + 20. } else { 0. } + 8.
+}
+
+/// The message menu's width: the captured 222 (the quick reactions and the rows of the pinned client), wider only
+/// when a row needs more, up to `flexible_M3qk4j`'s 320.
+fn message_menu_width(rows: impl Iterator<Item = f32>) -> f32 {
+    flexible_width(rows.fold(0., f32::max)).max(MENU_WIDTH)
+}
+
+/// A menu label's width (14px, weight 500) as shaped, rounded up to the whole pixel: the layout snaps boxes to
+/// whole pixels, and a label box a fraction narrower than its text would cut it with an ellipsis.
+pub(super) fn menu_label_width(window: &Window, text: &str) -> f32 {
+    super::threads::measure_text(window, text, 14., 500.).ceil()
+}
+
 /// The hover bar menu's top and max-height for a More button at `button_top` (ReferencePositionLayer, module 623646).
 /// The layer measures the menu before its first layout sets `--reference-position-layer-max-height`, so a tall menu
 /// is measured at the CSS fallback cap. `nudgeTopAlignment` then lifts that measured height to keep 12px off the
@@ -60,29 +158,7 @@ const NOT_QUICK: [&str; 5] = [
 /// it is 4px wide and starts 2px below the top; the thumb's length, border included, is the viewport's share of the
 /// content (read from the pixels of `design/golden/windows/message-menu/link-own-dm` and `member-menu/user-guild`).
 pub(super) fn menu_scrollbar(handle: gpui::ScrollHandle) -> impl IntoElement {
-    gpui::canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let max = handle.max_offset().y;
-            if max <= px(0.) {
-                return;
-            }
-            let viewport = bounds.size.height;
-            let thumb = (viewport * (viewport / (viewport + max))).max(px(40.));
-            let top = bounds.top() + (viewport - thumb) * (-handle.offset().y / max);
-            let area = gpui::Bounds::new(
-                gpui::point(bounds.right() - px(6.), top + px(2.)),
-                gpui::size(px(4.), thumb - px(4.)),
-            );
-            window
-                .paint_quad(gpui::fill(area, color("--scrollbar-thin-thumb")).corner_radii(px(2.)));
-        },
-    )
-    .absolute()
-    .top_0()
-    .right_0()
-    .w(px(8.))
-    .h_full()
+    super::scrollbar::thin_vertical(handle)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,8 +202,12 @@ pub(super) enum Action {
     SearchImage,
     /// Not in the pinned client: Translate+'s "Translate" (`plugin_hooks/translate_plus.rs`).
     PluginTranslate,
+    /// Not in the pinned client: InvisibleChat's "Decrypt Message" (`plugin_hooks/invisible_chat.rs`).
+    PluginDecryptInvisible,
     /// Not in the pinned client: Quoter's "Quote" (`plugin_hooks/quoter.rs`).
     PluginQuote,
+    /// Not in the pinned client: GifMaker's "Make GIF" (`plugin_hooks/gif_maker.rs`).
+    PluginMakeGif,
     /// Not in the pinned client: ExpressionManager's sticker rows (`plugin_hooks/expression_manager.rs`).
     PluginCloneSticker,
     PluginCopyStickerLink,
@@ -136,6 +216,45 @@ pub(super) enum Action {
     PluginToggleDeletedHighlight,
     PluginToggleDiffView,
     PluginClearMessageHistory,
+    /// Not in the pinned client: MessageLoggerEnhanced's "Message Logger" submenu
+    /// (`plugin_hooks/message_logger_enhanced.rs`).
+    PluginMessageLogger,
+    /// Not in the pinned client: DecodeBase64 (`plugin_hooks/decode_base64.rs`).
+    PluginDecodeBase64,
+    /// Not in the pinned client: ExportMessages (`plugin_hooks/export_messages.rs`).
+    PluginExportMessage,
+    /// Not in the pinned client: HideMessages (`plugin_hooks/hide_messages.rs`).
+    PluginHideMessage,
+    /// Not in the pinned client: RepeatMessages (`plugin_hooks/repeat_messages.rs`).
+    PluginRepeatMessage,
+    /// Not in the pinned client: UnsuppressEmbeds (`plugin_hooks/unsuppress_embeds.rs`).
+    PluginUnsuppressEmbeds,
+    /// Not in the pinned client: ViewRaw (`plugin_hooks/view_raw.rs`).
+    PluginViewRaw,
+    PluginCopyRaw,
+    /// Not in the pinned client: ReplaceGoogleSearch (`plugin_hooks/replace_google_search.rs`).
+    PluginReplaceGoogleSearch,
+    /// Not in the pinned client: FindReply (`plugin_hooks/find_reply.rs`).
+    PluginFindReply,
+    /// Not in the pinned client: UnitConverter (`plugin_hooks/unit_converter.rs`).
+    PluginUnitConverter,
+    /// Not in the pinned client: StickerBlocker (`plugin_hooks/sticker_blocker.rs`).
+    PluginBlockSticker,
+    /// Not in the pinned client: JumpTo (`plugin_hooks/jump_to.rs`).
+    PluginJumpToUserFirst,
+    PluginJumpToUserLast,
+    /// Not in the pinned client: LastActive's "User's Last Message" (`plugin_hooks/last_active.rs`).
+    PluginLastActive,
+    /// Not in the pinned client: InRole's "View Members in Role" (`plugin_hooks/in_role.rs`).
+    PluginInRole,
+    /// Not in the pinned client: ShowMessageEmbeds (`plugin_hooks/show_message_embeds.rs`).
+    PluginShowMessageEmbed,
+    /// Not in the pinned client: AddAttachments (`plugin_hooks/add_attachments.rs`).
+    PluginAddAttachments,
+    /// Not in the pinned client: RemixRevived (`plugin_hooks/remix_revived.rs`).
+    PluginRemixImage,
+    /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
+    PluginFileUpload,
     /// "Save File" of a voice message (module 761304 `save-voice-message-audio`): its audio file is downloaded.
     SaveVoiceFile,
     /// "Favorite Emoji" / "Unfavorite Emoji" of the emoji under the pointer (module 253925).
@@ -194,12 +313,53 @@ pub(super) struct SavedState {
     pub search_image: bool,
     /// Not in the pinned client: Translate+ offers "Translate" for a message with text.
     pub translate: bool,
+    /// Not in the pinned client: InvisibleChat offers "Decrypt Message" for zero-width payloads.
+    pub decrypt_invisible: bool,
     /// Not in the pinned client: ExpressionManager's rows for the sticker under the pointer, and whether its links
     /// come too (`stickerCopyAndOpen`).
     pub clone_sticker: Option<bool>,
     /// Not in the pinned client: MessageLogger's state of a message with history: deleted, and the diff toggle
     /// (whether it is off) while diffs are shown.
     pub logged: Option<(bool, Option<bool>)>,
+    /// Not in the pinned client: MessageLoggerEnhanced's "Message Logger" submenu ends the menu.
+    pub message_logger: bool,
+    /// Not in the pinned client: DecodeBase64 (`plugin_hooks/decode_base64.rs`).
+    pub decode_base64: bool,
+    /// Not in the pinned client: ExportMessages (`plugin_hooks/export_messages.rs`).
+    pub export_message: bool,
+    /// Not in the pinned client: HideMessages (`plugin_hooks/hide_messages.rs`).
+    pub hide_message: bool,
+    /// Not in the pinned client: RepeatMessages (`plugin_hooks/repeat_messages.rs`).
+    pub repeat_message: bool,
+    /// Not in the pinned client: UnsuppressEmbeds (`plugin_hooks/unsuppress_embeds.rs`).
+    pub unsuppress_embeds: Option<&'static str>,
+    /// Not in the pinned client: ViewRaw (`plugin_hooks/view_raw.rs`).
+    pub view_raw: bool,
+    /// Not in the pinned client: ReplaceGoogleSearch (`plugin_hooks/replace_google_search.rs`).
+    pub replace_search_submenu: bool,
+    /// Not in the pinned client: FindReply (`plugin_hooks/find_reply.rs`).
+    pub find_reply: bool,
+    /// Not in the pinned client: UnitConverter (`plugin_hooks/unit_converter.rs`).
+    pub unit_converter: bool,
+    /// Not in the pinned client: StickerBlocker (`plugin_hooks/sticker_blocker.rs`).
+    pub block_sticker: Option<bool>,
+    /// Not in the pinned client: JumpTo (`plugin_hooks/jump_to.rs`).
+    pub jump_to: bool,
+    /// Not in the pinned client: LastActive (`plugin_hooks/last_active.rs`).
+    pub last_active: bool,
+    /// Not in the pinned client: InRole (`plugin_hooks/in_role.rs`).
+    pub in_role: Option<Id>,
+    /// Not in the pinned client: ShowMessageEmbeds (`plugin_hooks/show_message_embeds.rs`).
+    pub show_message_embed: Option<(
+        &'static str,
+        super::plugin_hooks::show_message_embeds::MenuAction,
+    )>,
+    /// Not in the pinned client: AddAttachments (`plugin_hooks/add_attachments.rs`).
+    pub add_attachments: bool,
+    /// Not in the pinned client: RemixRevived (`plugin_hooks/remix_revived.rs`).
+    pub remix_image: bool,
+    /// Not in the pinned client: FileUpload (`plugin_hooks/file_upload.rs`).
+    pub file_upload_media: bool,
     /// A voice message with its audio file: Save File joins the picture rows' group.
     pub voice_file: bool,
     /// The pointer was on a video: "Stats for Nerds" ends the picture rows' group.
@@ -367,6 +527,10 @@ pub(super) enum SubmenuKind {
     RemoveReactions,
     /// Not in the pinned client: ReverseImageSearch's engines (`plugin_hooks.rs`).
     SearchImage,
+    /// Not in the pinned client: MessageLoggerEnhanced's rows (`plugin_hooks/message_logger_enhanced.rs`).
+    MessageLogger,
+    /// Not in the pinned client: ReplaceGoogleSearch's engines (`plugin_hooks/replace_google_search.rs`).
+    ReplaceGoogleSearch,
 }
 
 /// The submenu hanging off a menu row.
@@ -483,12 +647,21 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             false,
         ));
         items.push(Item::Separator);
-        items.push(Item::Entry(
-            "Search with Google",
-            "search",
-            Action::SearchGoogle,
-            false,
-        ));
+        if saved.replace_search_submenu {
+            items.push(Item::Entry(
+                "Search Text",
+                "search",
+                Action::PluginReplaceGoogleSearch,
+                true,
+            ));
+        } else {
+            items.push(Item::Entry(
+                "Search with Google",
+                "search",
+                Action::SearchGoogle,
+                false,
+            ));
+        }
     }
     let mut reactions = Vec::new();
     if !saved.no_react {
@@ -515,6 +688,14 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             "Edit Message",
             "menu_edit_message",
             Action::Edit,
+            false,
+        ));
+    }
+    if saved.add_attachments {
+        compose.push(Item::Entry(
+            "Add Attachments",
+            "attach",
+            Action::PluginAddAttachments,
             false,
         ));
     }
@@ -555,6 +736,78 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             "Translate",
             "plugin_translate",
             Action::PluginTranslate,
+            false,
+        ));
+    }
+    if saved.decrypt_invisible {
+        actions.push(Item::Entry(
+            "Decrypt Message",
+            "channel_private_lock",
+            Action::PluginDecryptInvisible,
+            false,
+        ));
+    }
+    if saved.decode_base64 {
+        actions.push(Item::Entry(
+            "Decode Base64",
+            "file_language",
+            Action::PluginDecodeBase64,
+            false,
+        ));
+    }
+    if saved.export_message {
+        actions.push(Item::Entry(
+            "Export Message",
+            "clips_download",
+            Action::PluginExportMessage,
+            false,
+        ));
+    }
+    if saved.repeat_message {
+        actions.push(Item::Entry(
+            "Repeat",
+            "system_refresh",
+            Action::PluginRepeatMessage,
+            false,
+        ));
+    }
+    if let Some(label) = saved.unsuppress_embeds {
+        actions.push(Item::Entry(
+            label,
+            "clips_eye",
+            Action::PluginUnsuppressEmbeds,
+            false,
+        ));
+    }
+    if saved.hide_message {
+        actions.push(Item::Entry(
+            "Hide Message",
+            "eye_slash",
+            Action::PluginHideMessage,
+            false,
+        ));
+    }
+    if saved.find_reply {
+        actions.push(Item::Entry(
+            "Find Reply",
+            "menu_reply",
+            Action::PluginFindReply,
+            false,
+        ));
+    }
+    if let Some((label, _)) = saved.show_message_embed {
+        actions.push(Item::Entry(
+            label,
+            "clips_eye",
+            Action::PluginShowMessageEmbed,
+            false,
+        ));
+    }
+    if saved.unit_converter {
+        actions.push(Item::Entry(
+            "Convert Units",
+            "system_refresh",
+            Action::PluginUnitConverter,
             false,
         ));
     }
@@ -703,6 +956,21 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
         )),
         None => {}
     }
+    match saved.block_sticker {
+        Some(true) => pictures.push(Item::Entry(
+            "Unblock Sticker",
+            "clips_eye",
+            Action::PluginBlockSticker,
+            false,
+        )),
+        Some(false) => pictures.push(Item::Entry(
+            "Block Sticker",
+            "circle_warning",
+            Action::PluginBlockSticker,
+            false,
+        )),
+        None => {}
+    }
     // Not in the pinned client: ExpressionManager's sticker links, after a separator in the same group.
     if saved.clone_sticker == Some(true) {
         pictures.push(Item::Separator);
@@ -737,6 +1005,22 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             "Save Image",
             "clips_image",
             Action::SaveImage,
+            false,
+        ));
+    }
+    if saved.remix_image {
+        pictures.push(Item::Entry(
+            "Remix",
+            "clips_pencil",
+            Action::PluginRemixImage,
+            false,
+        ));
+    }
+    if saved.file_upload_media {
+        pictures.push(Item::Entry(
+            "Re-Upload File",
+            "plugin_cloud_upload",
+            Action::PluginFileUpload,
             false,
         ));
     }
@@ -824,6 +1108,56 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             )],
         );
     }
+    if saved.view_raw {
+        push_menu_group(
+            &mut items,
+            vec![
+                Item::Entry("Copy Raw", "menu_copy_text", Action::PluginCopyRaw, false),
+                Item::Entry("View Raw", "clips_copy", Action::PluginViewRaw, false),
+            ],
+        );
+    }
+    if saved.jump_to {
+        push_menu_group(
+            &mut items,
+            vec![
+                Item::Entry(
+                    "Jump To First Message",
+                    "inbox_jump",
+                    Action::PluginJumpToUserFirst,
+                    false,
+                ),
+                Item::Entry(
+                    "Jump To Last Message",
+                    "inbox_jump",
+                    Action::PluginJumpToUserLast,
+                    false,
+                ),
+            ],
+        );
+    }
+    if saved.last_active {
+        push_menu_group(
+            &mut items,
+            vec![Item::Entry(
+                "User's Last Message",
+                "plugin_history",
+                Action::PluginLastActive,
+                false,
+            )],
+        );
+    }
+    if saved.in_role.is_some() {
+        push_menu_group(
+            &mut items,
+            vec![Item::Entry(
+                "View Members in Role",
+                "plugin_role_members",
+                Action::PluginInRole,
+                false,
+            )],
+        );
+    }
     // Not in the pinned client: MessageLogger (`plugin_hooks/message_logger.rs`). A deleted message loses the rows it
     // cannot use (`buttonsToRemove`), and a message with history ends with the plugin's rows.
     if let Some((deleted, diff_off)) = saved.logged {
@@ -887,6 +1221,18 @@ pub(super) fn message_items_saved(own: bool, saved: SavedState) -> Vec<Item> {
             Action::PluginClearMessageHistory,
         ));
         push_menu_group(&mut items, logger);
+    }
+    // Not in the pinned client: MessageLoggerEnhanced's submenu, last (`plugin_hooks/message_logger_enhanced.rs`).
+    if saved.message_logger {
+        push_menu_group(
+            &mut items,
+            vec![Item::Entry(
+                "Message Logger",
+                "plugin_history",
+                Action::PluginMessageLogger,
+                true,
+            )],
+        );
     }
     items
 }
@@ -992,8 +1338,13 @@ impl Root {
             .and_then(|channel| self.saved_state(channel, message));
         let found = self.menu_message(message);
         let empty = found.is_some_and(|known| known.content.is_empty());
-        let translate =
-            found.is_some_and(|known| super::plugin_hooks::translate_plus(&known.content));
+        let translate = found.is_some_and(|known| {
+            super::plugin_hooks::translate_plus(&known.content)
+                || super::plugin_hooks::translate::offers_translate(&known.content)
+        });
+        let decrypt_invisible = found.is_some_and(|known| {
+            super::plugin_hooks::invisible_chat::offers_decrypt(&known.content)
+        });
         let logged = found.and_then(super::plugin_hooks::message_logger_menu);
         let clone_sticker = match &self.menu_extra.hit {
             Some(Hit::Sticker { id }) => self.expression_manager_message_sticker(*id),
@@ -1013,14 +1364,70 @@ impl Root {
             dc_state::ChannelKind::Category => 4,
             dc_state::ChannelKind::Other(other) => other,
         });
+        let manage_messages = channel.is_some_and(|channel| {
+            self.can_in_channel(channel, dc_state::permissions::MANAGE_MESSAGES)
+        });
+        let own_message = found.is_some_and(|known| {
+            self.stores
+                .current_user
+                .as_ref()
+                .is_some_and(|me| me.id == known.author.id)
+        });
         SavedState {
             bookmarked: state.is_some(),
             reminder: state.is_some_and(|due| due.is_some()),
             speaking: self.speaking_message == Some(message),
             empty,
             translate,
+            decrypt_invisible,
             clone_sticker,
             logged,
+            message_logger: super::plugin_hooks::message_logger_enhanced_on(),
+            decode_base64: !empty && super::plugin_hooks::decode_base64::on(),
+            export_message: found.is_some()
+                && super::plugin_hooks::export_messages::export_messages_on(),
+            hide_message: found.is_some() && super::plugin_hooks::hide_messages::hide_messages_on(),
+            repeat_message: found
+                .is_some_and(|known| !known.content.is_empty() || !known.attachments.is_empty())
+                && super::plugin_hooks::repeat_messages::on(),
+            unsuppress_embeds: found.and_then(|known| {
+                super::plugin_hooks::unsuppress_embeds::menu_label(
+                    known,
+                    own_message,
+                    manage_messages,
+                )
+            }),
+            view_raw: found.is_some() && super::plugin_hooks::view_raw::message_context_menu_on(),
+            replace_search_submenu: matches!(
+                super::plugin_hooks::replace_google_search::menu_mode(),
+                Some(crate::plugins::replace_google_search::SearchMenuMode::Submenu(_))
+            ),
+            find_reply: found.is_some_and(|known| self.find_reply_button_visible(known)),
+            unit_converter: !empty && super::plugin_hooks::unit_converter::is_enabled(),
+            block_sticker: match &self.menu_extra.hit {
+                Some(Hit::Sticker { id }) if super::plugin_hooks::sticker_blocker::is_enabled() => {
+                    Some(super::plugin_hooks::sticker_blocker::is_sticker_blocked(
+                        *id,
+                    ))
+                }
+                _ => None,
+            },
+            show_message_embed: found
+                .and_then(super::plugin_hooks::show_message_embeds::menu_action),
+            add_attachments: found.is_some_and(|known| self.can_add_attachments_to(known)),
+            jump_to: found.is_some()
+                && self.guild.is_some()
+                && super::plugin_hooks::jump_to::is_enabled(),
+            last_active: found.is_some() && super::plugin_hooks::last_active::is_enabled(),
+            in_role: if self.guild.is_some() && super::plugin_hooks::in_role::is_enabled() {
+                found.and_then(|known| {
+                    super::plugin_hooks::in_role::role_mentions_in(&known.content)
+                        .into_iter()
+                        .next()
+                })
+            } else {
+                None
+            },
             pinned,
             reacted,
             manage_reactions: reacted
@@ -1057,6 +1464,16 @@ impl Root {
             }),
             search_image: matches!(&self.menu_extra.hit, Some(Hit::Media { .. }))
                 && super::plugin_hooks::reverse_image_search(),
+            remix_image: matches!(&self.menu_extra.hit, Some(Hit::Media { url, .. }) if can_save_image(url))
+                && super::plugin_hooks::remix_revived::on(),
+            file_upload_media: super::plugin_hooks::file_upload::on()
+                && match &self.menu_extra.hit {
+                    Some(Hit::Media { .. } | Hit::Video { .. } | Hit::Sticker { .. }) => true,
+                    Some(Hit::Link { url, .. }) => {
+                        url.starts_with("http://") || url.starts_with("https://")
+                    }
+                    _ => false,
+                },
             voice_file: found
                 .is_some_and(|known| known.is_voice_message() && !known.attachments.is_empty()),
             video: matches!(&self.menu_extra.hit, Some(Hit::Video { .. })),
@@ -1181,10 +1598,22 @@ impl Root {
         match action {
             Action::Edit => self.begin_edit(message, &found.content, window, cx),
             Action::Reply => self.begin_reply(found, window, cx),
-            // Not in the pinned client: Translate+ (`plugin_hooks/translate_plus.rs`).
-            Action::PluginTranslate => self.translate_plus_start(message, found.content.clone()),
+            // Not in the pinned client: Translate+ / Translate (`plugin_hooks/translate_plus.rs`, `translate.rs`).
+            Action::PluginTranslate => {
+                if super::plugin_hooks::translate_plus(&found.content) {
+                    self.translate_plus_start(message, found.content.clone());
+                }
+                if super::plugin_hooks::translate::offers_translate(&found.content) {
+                    self.translate_start_message(message, found.content.clone());
+                }
+            }
+            Action::PluginDecryptInvisible => {
+                self.invisible_chat_decrypt_or_prompt(message, found.content.clone(), cx)
+            }
             // Not in the pinned client: Quoter (`plugin_hooks/quoter.rs`).
             Action::PluginQuote => self.quoter_open(&found, cx),
+            // Not in the pinned client: GifMaker (`plugin_hooks/gif_maker.rs`).
+            Action::PluginMakeGif => self.gif_maker_open_message(&found, cx),
             // Not in the pinned client: ExpressionManager (`plugin_hooks/expression_manager.rs`).
             Action::PluginCloneSticker => self.expression_manager_act(
                 super::context_menu::Act::PluginCloneSticker,
@@ -1216,6 +1645,99 @@ impl Root {
             Action::PluginClearMessageHistory => {
                 self.message_logger_clear(found.channel_id, message);
                 cx.notify();
+            }
+            // Its rows are in its submenu.
+            Action::PluginMessageLogger => {}
+            Action::PluginDecodeBase64 => self.open_decode_base64(&found, cx),
+            Action::PluginExportMessage => self.export_message(&found, cx),
+            Action::PluginHideMessage => {
+                super::plugin_hooks::hide_messages::hide_message(message);
+                self.rebuild_rows();
+                cx.notify();
+            }
+            Action::PluginRepeatMessage => {
+                self.repeat_message(&found, super::hover_bar::shift_held(), cx);
+            }
+            Action::PluginUnsuppressEmbeds => self.toggle_suppress_embeds(&found, cx),
+            Action::PluginViewRaw => self.open_view_raw_message(&found, self.guild, cx),
+            Action::PluginCopyRaw => self.copy_raw_message(&found, self.guild, cx),
+            Action::PluginAddAttachments => {
+                self.add_attachments_pick_for(found.channel_id, message, cx);
+            }
+            Action::PluginRemixImage => {
+                if let Some(Hit::Media { url, .. }) = self.menu_extra.hit.clone() {
+                    self.open_remix_from_url(url, cx);
+                }
+            }
+            Action::PluginFileUpload => {
+                let target_url = match self.menu_extra.hit.clone() {
+                    Some(Hit::Media { url, .. } | Hit::Video { url, .. } | Hit::Link { url, .. }) => {
+                        Some(url)
+                    }
+                    Some(Hit::Sticker { id }) => {
+                        let format = self
+                            .stores
+                            .stickers
+                            .sticker(id)
+                            .map(|known| known.format_type)
+                            .or_else(|| {
+                                found
+                                    .sticker_items
+                                    .iter()
+                                    .find(|s| s.0 == id)
+                                    .map(|s| s.2)
+                            })
+                            .unwrap_or(1);
+                        Some(super::plugin_hooks::expression_sticker_url(
+                            id, format, 512,
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(url) = target_url {
+                    self.file_upload_start_url(url, cx);
+                }
+            }
+            Action::PluginReplaceGoogleSearch => {}
+            Action::PluginFindReply => self.find_reply_jump(&found, cx),
+            Action::PluginUnitConverter => {
+                super::plugin_hooks::unit_converter::convert_message(&found);
+            }
+            Action::PluginBlockSticker => {
+                if let Some(Hit::Sticker { id }) = &self.menu_extra.hit {
+                    super::plugin_hooks::sticker_blocker::toggle_sticker_block(*id);
+                }
+            }
+            Action::PluginJumpToUserFirst | Action::PluginJumpToUserLast => {
+                if let Some(guild) = self.guild {
+                    self.jump_to_author_edge(
+                        guild,
+                        found.channel_id,
+                        found.author.id,
+                        action == Action::PluginJumpToUserFirst,
+                        cx,
+                    );
+                }
+            }
+            Action::PluginLastActive => {
+                self.jump_to_last_active(found.channel_id, Some(found.author.id), cx);
+            }
+            Action::PluginInRole => {
+                if let (Some(guild), Some(role_id)) = (
+                    self.guild,
+                    super::plugin_hooks::in_role::role_mentions_in(&found.content)
+                        .into_iter()
+                        .next(),
+                ) {
+                    self.open_in_role_modal(guild, role_id, cx);
+                }
+            }
+            Action::PluginShowMessageEmbed => {
+                if let Some((_, act)) =
+                    super::plugin_hooks::show_message_embeds::menu_action(&found)
+                {
+                    self.show_or_remove_message_embed(found.channel_id, found.id, act, cx);
+                }
             }
             Action::CopyText => {
                 let text = if found.content.is_empty() {
@@ -1411,6 +1933,41 @@ impl Root {
         rows
     }
 
+    fn replace_google_search_rows(&self, cx: &mut Context<Self>) -> Vec<(AnyElement, f32)> {
+        let Some(crate::plugins::replace_google_search::SearchMenuMode::Submenu(engines)) =
+            super::plugin_hooks::replace_google_search::menu_mode()
+        else {
+            return Vec::new();
+        };
+        let query = self.menu_extra.selection.clone();
+        engines
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, url_prefix))| {
+                let query = query.clone();
+                (
+                    self.submenu_item(
+                        SharedString::from(format!("replace-google-search-{index}")),
+                        None,
+                        name,
+                        36.,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.submenu = None;
+                        this.menu = None;
+                        cx.open_url(&crate::plugins::replace_google_search::search_url(
+                            &url_prefix,
+                            &query,
+                        ));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                    36.,
+                )
+            })
+            .collect()
+    }
+
     fn remove_reaction_rows(
         &self,
         channel: Id,
@@ -1590,6 +2147,7 @@ impl Root {
             let (name, emoji_id) = parse_reaction_route(&op.emoji);
             self.stores
                 .apply_own_reaction(channel, message, name, emoji_id, op.add);
+            self.who_reacted_own_change(message, &op.emoji, false, op.add);
             cx.notify();
         }
     }
@@ -1641,6 +2199,8 @@ impl Root {
                 Action::Apps => Some(SubmenuKind::Apps),
                 Action::RemoveReactions => Some(SubmenuKind::RemoveReactions),
                 Action::SearchImage => Some(SubmenuKind::SearchImage),
+                Action::PluginMessageLogger => Some(SubmenuKind::MessageLogger),
+                Action::PluginReplaceGoogleSearch => Some(SubmenuKind::ReplaceGoogleSearch),
                 _ => None,
             };
             if kind == Some(SubmenuKind::Apps) {
@@ -1687,6 +2247,8 @@ impl Root {
                             | Action::Apps
                             | Action::RemoveReactions
                             | Action::SearchImage
+                            | Action::PluginMessageLogger
+                            | Action::PluginReplaceGoogleSearch
                     ) {
                         // These rows open their submenus, on a click as on a hover.
                         let kind = if run == Action::Apps {
@@ -1696,6 +2258,10 @@ impl Root {
                             SubmenuKind::RemoveReactions
                         } else if run == Action::SearchImage {
                             SubmenuKind::SearchImage
+                        } else if run == Action::PluginMessageLogger {
+                            SubmenuKind::MessageLogger
+                        } else if run == Action::PluginReplaceGoogleSearch {
+                            SubmenuKind::ReplaceGoogleSearch
                         } else {
                             SubmenuKind::Reminder
                         };
@@ -1735,23 +2301,18 @@ impl Root {
                 // `label_M3qk4j`: one line, cut with an ellipsis.
                 .truncate()
                 // Not in the pinned client: a plugin's row keeps its English label, as the original does.
-                .child(
-                    if matches!(
-                        run,
-                        Action::PluginCloneSticker
-                            | Action::PluginCopyStickerLink
-                            | Action::PluginOpenStickerLink
-                            | Action::PluginTranslate
-                            | Action::PluginQuote
-                            | Action::PluginToggleDeletedHighlight
-                            | Action::PluginToggleDiffView
-                            | Action::PluginClearMessageHistory
-                    ) {
-                        label
+                .child({
+                    if run == Action::SearchGoogle
+                        && let Some(crate::plugins::replace_google_search::SearchMenuMode::Direct {
+                            label: custom_label,
+                            ..
+                        }) = super::plugin_hooks::replace_google_search::menu_mode()
+                    {
+                        SharedString::from(custom_label)
                     } else {
-                        dc_intl::tr(label)
-                    },
-                ),
+                        SharedString::from(message_row_label(label, run))
+                    }
+                }),
         )
         // The keyboard shortcut of Copy (module 373963 `keyCombo`).
         .when(run == Action::CopySelection, |this| {
@@ -1772,14 +2333,22 @@ impl Root {
         })
         // Not in the pinned client: Translate+ gives its row the icon after the label as well (`icon` and
         // `leadingAccessory`).
-        // Quoter's row does the same (`plugin_hooks/quoter.rs`).
+        // Quoter's and GifMaker's rows do the same (`plugin_hooks/quoter.rs`, `plugin_hooks/gif_maker.rs`).
         .when(
-            matches!(run, Action::PluginTranslate | Action::PluginQuote),
+            matches!(
+                run,
+                Action::PluginTranslate
+                    | Action::PluginDecryptInvisible
+                    | Action::PluginQuote
+                    | Action::PluginMakeGif
+            ),
             |this| {
                 this.child(
                     svg()
                         .path(if run == Action::PluginQuote {
                             "icons/plugin_quote.svg"
+                        } else if run == Action::PluginMakeGif {
+                            "icons/gif.svg"
                         } else {
                             "icons/plugin_translate.svg"
                         })
@@ -1878,7 +2447,22 @@ impl Root {
         {
             rows.extend(self.quick_row(open.message, cx));
         }
-        for (index, item) in self.open_menu_items(open, saved).into_iter().enumerate() {
+        let items = self.open_menu_items(open, saved);
+        // `flexible_M3qk4j`: the captured menus are 222 wide; a plugin's longer label widens the menu up to 320.
+        let menu_width = message_menu_width(items.iter().filter_map(|item| match *item {
+            Item::Entry(label, icon, run, caret) => Some(message_row_width(
+                menu_label_width(window, message_row_label(label, run)),
+                !icon.is_empty(),
+                caret || message_row_trailing(run),
+            )),
+            Item::Danger(label, icon, run) => Some(message_row_width(
+                menu_label_width(window, message_row_label(label, run)),
+                !icon.is_empty(),
+                run == Action::RemoveReactions,
+            )),
+            Item::Separator => None,
+        }));
+        for (index, item) in items.into_iter().enumerate() {
             rows.push(match item {
                 Item::Separator => div()
                     .my(px(8.))
@@ -1900,7 +2484,7 @@ impl Root {
                 let natural = self.menu_height(open.own, open.message);
                 let (top, max_height) = more_menu_place(f32::from(at.y), viewport_height, natural);
                 (
-                    gpui::point(at.x - px(MORE_GAP + MENU_WIDTH), px(top)),
+                    gpui::point(at.x - px(MORE_GAP + menu_width), px(top)),
                     MORE_EDGE,
                     max_height,
                 )
@@ -1924,7 +2508,7 @@ impl Root {
                         .occlude()
                         // Not in the pinned client: MoreQuickReactions' grid widens the menu (`min-width:
                         // fit-content`, `plugin_hooks/more_quick_reactions.rs`).
-                        .w(px(super::plugin_hooks::more_quick_menu_width(MENU_WIDTH)))
+                        .w(px(super::plugin_hooks::more_quick_menu_width(menu_width)))
                         .max_h(px(max_height))
                         .rounded(px(8.))
                         .bg(color("--background-surface-higher"))
@@ -1984,7 +2568,7 @@ impl Root {
                         .child(menu_scrollbar(self.menu_scroll.clone())),
                 ),
         )
-        .with_priority(3);
+        .with_priority(100);
         Some(
             div()
                 .child(self.menu_backdrop(cx))
@@ -2016,6 +2600,10 @@ impl Root {
             }
             SubmenuKind::RemoveReactions => self.remove_reaction_rows(channel, submenu.message, cx),
             SubmenuKind::SearchImage => self.search_image_rows(cx),
+            SubmenuKind::MessageLogger => {
+                self.message_logger_enhanced_message_rows(channel, submenu.message, cx)
+            }
+            SubmenuKind::ReplaceGoogleSearch => self.replace_google_search_rows(cx),
         };
         Some(self.submenu_frame(rows, submenu.row, window))
     }
@@ -2069,7 +2657,7 @@ impl Root {
                 .flex_col()
                 .children(rows.into_iter().map(|(element, _)| element)),
         )
-        .with_priority(4)
+        .with_priority(101)
         .into_any_element()
     }
 
@@ -2351,9 +2939,11 @@ impl Root {
         {
             return Some(foreign);
         }
-        self.channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .and_then(|list| list.iter().find(|known| known.id == message))
+        self.thread_message(message).or_else(|| {
+            self.channel
+                .and_then(|channel| self.stores.messages.get(&channel))
+                .and_then(|list| list.iter().find(|known| known.id == message))
+        })
     }
 
     /// The channel of the message a menu is for.
@@ -2365,7 +2955,7 @@ impl Root {
             .filter(|known| known.id == message)
         {
             Some(foreign) => Some(foreign.channel_id),
-            None => self.channel,
+            None => self.message_channel(message),
         }
     }
 
@@ -2375,6 +2965,8 @@ impl Root {
             return search_result_items(open.own, saved);
         }
         let mut items = message_items_saved(open.own, saved);
+        // Not in the pinned client: GifMaker's Make GIF (`plugin_hooks/gif_maker.rs`).
+        self.gif_maker_items(&mut items, open.message);
         // Not in the pinned client: Quoter's Quote (`plugin_hooks/quoter.rs`).
         Self::quoter_items(&mut items, saved.empty);
         // Not in the pinned client: FullSearchContext's Copy Author ID (`plugin_hooks/full_search_context.rs`).
@@ -2823,6 +3415,35 @@ mod priority_tests {
         assert_eq!(
             super::parse_reaction_route("\u{1f44d}"),
             ("\u{1f44d}", None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    #[test]
+    fn flexible_menus_grow_with_their_widest_row_between_144_and_320() {
+        // Frame composer-plus: a 183.44 row makes the 201.44 menu; frame file-more: short rows keep 144.
+        assert!((flexible_width(183.44) - 201.44).abs() < 1e-3);
+        assert_eq!(flexible_width(60.), FLEXIBLE_MIN_WIDTH);
+        assert_eq!(flexible_width(900.), FLEXIBLE_MAX_WIDTH);
+    }
+
+    #[test]
+    fn the_message_menu_keeps_222_until_a_row_needs_more() {
+        // Frame message-more: Add Reaction's row is 204 (132 of label between the icon and the caret).
+        assert!((message_row_width(132., true, true) - 204.).abs() < 1e-3);
+        assert_eq!(message_menu_width([204.].into_iter()), MENU_WIDTH);
+        // A plugin's longer label widens the menu, never past 320.
+        assert!(
+            (message_menu_width([message_row_width(190., true, false)].into_iter()) - 252.).abs()
+                < 1e-3
+        );
+        assert_eq!(
+            message_menu_width([message_row_width(600., true, true)].into_iter()),
+            FLEXIBLE_MAX_WIDTH
         );
     }
 }

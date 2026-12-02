@@ -4,10 +4,53 @@
 //! `crate::plugins`.
 
 use super::{ButtonKind, button, color, divider, mask_icon, render};
-use crate::plugins::{self, Def, Kind, Report};
-use crate::ui::Root;
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px};
-use std::collections::HashSet;
+use crate::plugins::{self, Def, Kind, ListField, ListFieldKind, Report};
+use crate::ui::{Root, motion, scrollbar};
+use gpui::{
+    AnyElement, Context, FontWeight, ListAlignment, ListOffset, ListState, SharedString, div, list,
+    prelude::*, px,
+};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+type ListFieldEntry = (gpui::Entity<crate::editor::Editor>, gpui::Subscription);
+type ListFieldKey = (&'static str, &'static str, usize, &'static str);
+type ListFieldMap = HashMap<ListFieldKey, ListFieldEntry>;
+
+/// Typical height of a collapsed plugin card plus its 8 px vertical gap, used to compute the virtualized scrollbar
+/// range across all 281 cards without laying out off-screen cards.
+const CARD_HEIGHT_HINT: f32 = 128.;
+
+/// Threshold at or under which filtered search results are measured exactly so short lists hide their scrollbar.
+const MEASURE_ALL_LIMIT: usize = 12;
+
+/// Estimated heights for each item in the virtualized Plugins list: item 0 is the top margin + optional master-off
+/// banner + search box, items `1..=shown.len()` are plugin cards (last card includes the 65 px bottom padding).
+fn plugin_item_heights(
+    shown: &[&'static Def],
+    expanded: &HashSet<&'static str>,
+    master_on: bool,
+) -> Vec<f32> {
+    let header_h = 64. + if master_on { 0. } else { 78. } + 40. + 24.;
+    let mut heights = Vec::with_capacity(1 + shown.len().max(1));
+    heights.push(header_h);
+    if shown.is_empty() {
+        heights.push(90.);
+        return heights;
+    }
+    for (idx, def) in shown.iter().enumerate() {
+        let mut h = CARD_HEIGHT_HINT;
+        if expanded.contains(def.id) {
+            h += 24. + def.settings.len().max(1) as f32 * 76.;
+        }
+        if idx + 1 == shown.len() {
+            h += 57.;
+        }
+        heights.push(h);
+    }
+    heights
+}
 
 /// The pages' own state, kept while settings is open.
 #[derive(Default)]
@@ -15,21 +58,29 @@ pub(in crate::ui) struct State {
     /// The Plugins page's search box.
     search: Option<gpui::Entity<crate::editor::Editor>>,
     search_sub: Option<gpui::Subscription>,
+    /// Virtualized list state for the Plugins page so only visible cards are built, laid out, and painted.
+    list: Option<ListState>,
+    /// Cached filtered plugin list for `cached_query`.
+    cached_query: String,
+    cached_shown: Vec<&'static Def>,
+    cached_master: Option<bool>,
+    cached_rev: u64,
     /// Plugins whose settings are unfolded.
     expanded: HashSet<&'static str>,
     /// The text settings' boxes, by plugin and key, made when their plugin unfolds.
-    fields: std::collections::HashMap<
-        (&'static str, &'static str),
-        gpui::Entity<crate::editor::Editor>,
-    >,
+    fields: HashMap<(&'static str, &'static str), gpui::Entity<crate::editor::Editor>>,
     field_subs: Vec<gpui::Subscription>,
+    /// Text boxes inside `Kind::List` row editors, by `(plugin_id, setting_key, row_index, field_key)`.
+    list_fields: RefCell<ListFieldMap>,
+    /// Last stored array seen for each `Kind::List` setting, so external updates rebuild cached boxes.
+    list_snapshots: RefCell<HashMap<(&'static str, &'static str), serde_json::Value>>,
     /// What the last import did, or why it failed.
     pub(in crate::ui) outcome: Option<Result<Report, String>>,
     /// Where the last export was written.
     exported: Option<String>,
 }
 
-/// The largest backup read (the owner's Equicord backup is about 100 KB).
+/// The largest backup read (a full Equicord backup measured about 100 KB).
 const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The settings button with a press: the button inside a box that takes the click.
@@ -268,69 +319,208 @@ impl Root {
         ]
     }
 
-    /// The Plugins page: the search box and a card per plugin.
-    pub(super) fn plugins_page(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let state = plugins::snapshot();
-        let query = self.plugin_query(cx);
-        let mut body = Vec::new();
-        if !state.master {
-            body.push(
-                div()
-                    .mb(px(16.))
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .bg(color("--background-mod-normal"))
-                    .child(subtle(
-                        "Plugins are turned off on the Gravecord page. Switches here are kept and apply once plugins are on.",
-                    ))
-                    .into_any_element(),
-            );
+    /// Resets the Plugins list back to the top when opening or re-clicking the Plugins page.
+    pub(super) fn plugins_scroll_to_top(&self) {
+        if let Some(list) = &self.settings_extra.mods.list {
+            list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
         }
-        if let Some(editor) = self.settings_extra.mods.search.clone() {
-            let focused = gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window);
-            body.push(
-                div()
-                    .mb(px(16.))
-                    .h(px(40.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(color(if focused {
-                        "--input-border-active"
-                    } else {
-                        "--input-border-default"
-                    }))
-                    .bg(color("--input-background-default"))
-                    .child(mask_icon("settings_search", 16., "--icon-default"))
-                    .child(div().flex_1().min_w(px(0.)).child(editor))
-                    .into_any_element(),
-            );
-        }
-        let shown: Vec<&'static Def> = plugins::DEFS
+    }
+
+    fn plugins_remeasure_card(&self, id: &str) {
+        let Some(list) = &self.settings_extra.mods.list else {
+            return;
+        };
+        if let Some(pos) = self
+            .settings_extra
+            .mods
+            .cached_shown
             .iter()
-            .filter(|def| matches(def, &query))
-            .collect();
-        if shown.is_empty() {
-            body.push(subtle("No plugin matches.").into_any_element());
+            .position(|def| def.id == id)
+        {
+            list.remeasure_items((pos + 1)..(pos + 2));
         }
-        for def in shown {
-            body.push(self.plugin_card(def, &state, cx));
+    }
+
+    /// Virtualized Plugins page (`gpui::list`) with a draggable `auto_tqapBM` scrollbar so only visible cards are
+    /// built, laid out, shaped, and painted during scroll.
+    pub(super) fn plugins_list_view(&mut self, nudge: f32, cx: &mut Context<Self>) -> AnyElement {
+        let state = Rc::new(plugins::snapshot());
+        let rev = plugins::revision();
+        let query = self.plugin_query(cx);
+        let mods = &mut self.settings_extra.mods;
+        if mods.list.is_none() || mods.cached_query != query {
+            mods.cached_shown = plugins::DEFS
+                .iter()
+                .filter(|def| matches(def, &query))
+                .collect();
+            mods.cached_query = query;
+            mods.cached_master = Some(state.master);
+            mods.cached_rev = rev;
+            let count = 1 + mods.cached_shown.len().max(1);
+            let mut list = ListState::new(count, ListAlignment::Top, px(400.));
+            if mods.cached_shown.len() <= MEASURE_ALL_LIMIT {
+                list = list.measure_all();
+            } else {
+                list = list.with_uniform_item_height(px(CARD_HEIGHT_HINT));
+            }
+            mods.list = Some(list);
+        } else {
+            if mods.cached_master != Some(state.master) {
+                mods.cached_master = Some(state.master);
+                if let Some(existing) = &mods.list {
+                    existing.remeasure_items(0..1);
+                }
+            }
+            if mods.cached_rev != rev {
+                mods.cached_rev = rev;
+                if let Some(existing) = &mods.list {
+                    for &id in &mods.expanded {
+                        if let Some(pos) = mods.cached_shown.iter().position(|def| def.id == id) {
+                            existing.remeasure_items((pos + 1)..(pos + 2));
+                        }
+                    }
+                }
+            }
         }
-        vec![
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .children(body)
-                .into_any_element(),
-        ]
+        let list_state = mods.list.clone().expect("plugins list initialized");
+        let list_for_bar = list_state.clone();
+        let shown_len = mods.cached_shown.len();
+        let (known_total, scroll_to_px) = if shown_len > MEASURE_ALL_LIMIT {
+            let heights = plugin_item_heights(&mods.cached_shown, &mods.expanded, state.master);
+            let top = list_state.logical_scroll_top();
+            let before: f32 = heights[..top.item_ix.min(heights.len())].iter().sum();
+            let total: f32 = heights.iter().sum();
+            let offset = before + f32::from(top.offset_in_item);
+            let jump_list = list_state.clone();
+            let jump: Rc<dyn Fn(f32)> = Rc::new(move |target: f32| {
+                let mut acc = 0.0f32;
+                for (ix, &h) in heights.iter().enumerate() {
+                    if acc + h > target || ix + 1 == heights.len() {
+                        jump_list.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px((target - acc).max(0.)),
+                        });
+                        return;
+                    }
+                    acc += h;
+                }
+            });
+            (Some((total, offset)), Some(jump))
+        } else {
+            (None, None)
+        };
+        let list_el = list(
+            list_state,
+            cx.processor(move |this, index, window, cx| {
+                motion::enter_view(window.current_view());
+                let centered = |child: AnyElement| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px(px(16.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(300.))
+                                .max_w(px(728.))
+                                .ml(px(nudge))
+                                .px(px(16.))
+                                .overflow_x_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(child),
+                        )
+                        .into_any_element()
+                };
+                let item = if index == 0 {
+                    let mut header = Vec::new();
+                    if !state.master {
+                        header.push(
+                            div()
+                                .mb(px(16.))
+                                .p(px(12.))
+                                .rounded(px(8.))
+                                .bg(color("--background-mod-normal"))
+                                .child(subtle(
+                                    "Plugins are turned off on the Gravecord page. Switches here are kept and apply once plugins are on.",
+                                ))
+                                .into_any_element(),
+                        );
+                    }
+                    if let Some(editor) = this.settings_extra.mods.search.clone() {
+                        let focused =
+                            gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window);
+                        header.push(
+                            div()
+                                .mb(px(16.))
+                                .h(px(40.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(color(if focused {
+                                    "--input-border-active"
+                                } else {
+                                    "--input-border-default"
+                                }))
+                                .bg(color("--input-background-default"))
+                                .child(mask_icon("settings_search", 16., "--icon-default"))
+                                .child(div().flex_1().min_w(px(0.)).child(editor))
+                                .into_any_element(),
+                        );
+                    }
+                    centered(
+                        div()
+                            .pt(px(64.))
+                            .pb(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .children(header)
+                            .into_any_element(),
+                    )
+                } else if shown_len == 0 {
+                    centered(
+                        div()
+                            .pb(px(65.))
+                            .child(subtle("No plugin matches."))
+                            .into_any_element(),
+                    )
+                } else if let Some(&def) = this.settings_extra.mods.cached_shown.get(index - 1) {
+                    let is_last = index == shown_len;
+                    centered(
+                        div()
+                            .pb(px(if is_last { 65. } else { 8. }))
+                            .child(this.plugin_card(def, &state, cx))
+                            .into_any_element(),
+                    )
+                } else {
+                    div().into_any_element()
+                };
+                motion::leave_view();
+                item
+            }),
+        )
+        .size_full();
+        div()
+            .id("settings-content")
+            .relative()
+            .size_full()
+            .child(list_el)
+            .child(scrollbar::list_vertical(
+                list_for_bar,
+                scrollbar::AUTO,
+                false,
+                known_total,
+                scroll_to_px,
+            ))
+            .into_any_element()
     }
 
     fn plugin_card(
@@ -367,6 +557,7 @@ impl Root {
                         expanded.insert(id);
                         this.plugin_fields_ready(def, cx);
                     }
+                    this.plugins_remeasure_card(id);
                     cx.notify();
                 }))
                 .child(mask_icon(
@@ -405,6 +596,21 @@ impl Root {
                                     .line_height(px(16.))
                                     .text_color(color("--text-muted"))
                                     .child(def.origin.name()),
+                            )
+                            .when(
+                                super::super::plugin_hooks::new_plugins_manager::is_plugin_new(id),
+                                |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .px(px(6.))
+                                            .rounded(px(4.))
+                                            .bg(color("--status-positive"))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight(700.))
+                                            .text_color(color("--white"))
+                                            .child("NEW"),
+                                    )
+                                },
                             ),
                     )
                     .child(subtle(def.description))
@@ -418,6 +624,14 @@ impl Root {
                             } else {
                                 format!("Based on {}'s {}", def.origin.name(), def.source)
                             }),
+                    )
+                    // Vencord's plugin modal names the original's authors; here they follow its source.
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(color("--text-muted"))
+                            .child(format!("By {}", def.authors.join(", "))),
                     ),
             )
             .children(fold)
@@ -585,6 +799,7 @@ impl Root {
                     .child(label(setting.label))
                     .child(subtle(setting.description))
                     .children(field.map(|editor| {
+                        let focus = gpui::Focusable::focus_handle(editor.read(cx), cx);
                         div()
                             .min_h(px(40.))
                             .px(px(12.))
@@ -593,10 +808,30 @@ impl Root {
                             .border_1()
                             .border_color(color("--input-border-default"))
                             .bg(color("--input-background-default"))
+                            .cursor_text()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                                window.focus(&focus, cx);
+                            })
                             .child(editor)
                     }))
                     .into_any_element()
             }
+            Kind::List {
+                fields,
+                trailing_empty,
+                object_key,
+                ..
+            } => self.list_setting_editor(
+                id,
+                key,
+                setting.label,
+                setting.description,
+                fields,
+                *trailing_empty,
+                *object_key,
+                &value,
+                cx,
+            ),
         };
         match idle {
             Some(idle) => div()
@@ -641,6 +876,346 @@ impl Root {
             self.settings_extra.mods.field_subs.push(sub);
             self.settings_extra.mods.fields.insert(slot, editor);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_setting_editor(
+        &self,
+        id: &'static str,
+        key: &'static str,
+        title: &'static str,
+        description: &'static str,
+        fields: &'static [ListField],
+        trailing_empty: bool,
+        object_key: Option<&'static str>,
+        value: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        {
+            let mut snapshots = self.settings_extra.mods.list_snapshots.borrow_mut();
+            if snapshots.get(&(id, key)) != Some(value) {
+                self.settings_extra
+                    .mods
+                    .list_fields
+                    .borrow_mut()
+                    .retain(|(p, k, _, _), _| !(*p == id && *k == key));
+                snapshots.insert((id, key), value.clone());
+            }
+        }
+        let (rows, stored_len) = list_rows_for_editor(fields, value, trailing_empty);
+        let stored_rows = value.as_array().cloned().unwrap_or_default();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(label(title))
+            .when(!description.is_empty(), |this| {
+                this.child(subtle(description.to_owned()))
+            });
+        for (row_index, entry) in rows.iter().enumerate() {
+            let is_trailing_empty =
+                trailing_empty && row_index >= stored_len && list_row_empty(fields, entry);
+            let row_title = list_row_title(fields, object_key, entry, row_index, is_trailing_empty);
+            let mut card = div()
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color("--border-subtle"))
+                .bg(color("--background-base-low"))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight(600.))
+                                .text_color(color("--text-strong"))
+                                .child(row_title),
+                        )
+                        .when(trailing_empty, |this| {
+                            let stored_for_delete = stored_rows.clone();
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "plugin-list-delete-{id}-{key}-{row_index}"
+                                    )))
+                                    .flex_none()
+                                    .size(px(28.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                                    .child(super::super::icon(
+                                        "menu_delete_message",
+                                        18.,
+                                        "--interactive-icon-default",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(next) =
+                                            list_row_removed(&stored_for_delete, row_index)
+                                        {
+                                            this.settings_extra
+                                                .mods
+                                                .list_snapshots
+                                                .borrow_mut()
+                                                .insert((id, key), next.clone());
+                                            plugins::update(|state| {
+                                                state.set_value(id, key, &next);
+                                            });
+                                        }
+                                        this.settings_extra
+                                            .mods
+                                            .list_fields
+                                            .borrow_mut()
+                                            .retain(|(p, k, _, _), _| !(*p == id && *k == key));
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                );
+            for field in fields {
+                if Some(field.key) == object_key {
+                    continue;
+                }
+                let current_val = entry
+                    .get(field.key)
+                    .cloned()
+                    .unwrap_or_else(|| field.kind.default_value());
+                match field.kind {
+                    ListFieldKind::Text {
+                        placeholder,
+                        max_len,
+                        ..
+                    } => {
+                        let initial = current_val.as_str().unwrap_or_default();
+                        let editor = self.list_field_editor(
+                            id,
+                            key,
+                            fields,
+                            row_index,
+                            field.key,
+                            initial,
+                            placeholder,
+                            max_len,
+                            cx,
+                        );
+                        let focus = gpui::Focusable::focus_handle(editor.read(cx), cx);
+                        card = card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .when(!field.label.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-default"))
+                                            .child(field.label),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_h(px(36.))
+                                        .px(px(10.))
+                                        .py(px(8.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(color("--input-border-default"))
+                                        .bg(color("--input-background-default"))
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            move |_, window, cx| {
+                                                window.focus(&focus, cx);
+                                            },
+                                        )
+                                        .child(editor),
+                                ),
+                        );
+                    }
+                    ListFieldKind::Select { options, .. } => {
+                        let stored_for_select = stored_rows.clone();
+                        card = card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .when(!field.label.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight(600.))
+                                            .text_color(color("--text-default"))
+                                            .child(field.label),
+                                    )
+                                })
+                                .child(div().flex().flex_col().gap(px(4.)).children(
+                                    options.iter().enumerate().map(|(opt_idx, (opt_name, lit))| {
+                                        let selected = lit.matches(&current_val);
+                                        let lit = *lit;
+                                        let stored_click = stored_for_select.clone();
+                                        let field_key = field.key;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "plugin-list-opt-{id}-{key}-{row_index}-{field_key}-{opt_idx}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .p(px(6.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .when(selected, |this| {
+                                                this.bg(color("--background-mod-normal"))
+                                            })
+                                            .hover(|style| style.bg(color("--background-mod-muted")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next = list_row_updated(
+                                                    fields,
+                                                    &stored_click,
+                                                    row_index,
+                                                    field_key,
+                                                    lit.to_value(),
+                                                );
+                                                this.settings_extra
+                                                    .mods
+                                                    .list_snapshots
+                                                    .borrow_mut()
+                                                    .insert((id, key), next.clone());
+                                                plugins::update(|state| {
+                                                    state.set_value(id, key, &next);
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(render::radio_dot(selected))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .line_height(px(18.))
+                                                    .text_color(color("--text-default"))
+                                                    .child(*opt_name),
+                                            )
+                                    }),
+                                )),
+                        );
+                    }
+                    ListFieldKind::Switch { .. } => {
+                        let on = current_val.as_bool().unwrap_or(false);
+                        let stored_for_switch = stored_rows.clone();
+                        let field_key = field.key;
+                        card = card.child(row(
+                            field.label,
+                            field.description,
+                            render::plain_switch(
+                                SharedString::from(format!(
+                                    "plugin-list-switch-{id}-{key}-{row_index}-{field_key}"
+                                )),
+                                on,
+                                move |this, next_on| {
+                                    let next = list_row_updated(
+                                        fields,
+                                        &stored_for_switch,
+                                        row_index,
+                                        field_key,
+                                        serde_json::Value::Bool(next_on),
+                                    );
+                                    this.settings_extra
+                                        .mods
+                                        .list_snapshots
+                                        .borrow_mut()
+                                        .insert((id, key), next.clone());
+                                    plugins::update(|state| {
+                                        state.set_value(id, key, &next);
+                                    });
+                                },
+                                cx,
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(err) = super::super::plugin_hooks::list_row_error(id, key, entry) {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(color("--text-feedback-critical"))
+                        .child(err),
+                );
+            }
+            list = list.child(card);
+        }
+        list.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_field_editor(
+        &self,
+        id: &'static str,
+        key: &'static str,
+        fields: &'static [ListField],
+        row_index: usize,
+        field_key: &'static str,
+        initial: &str,
+        placeholder: &'static str,
+        max_len: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<crate::editor::Editor> {
+        let slot = (id, key, row_index, field_key);
+        if let Some((editor, _)) = self.settings_extra.mods.list_fields.borrow().get(&slot) {
+            return editor.clone();
+        }
+        let editor = cx.new(|cx| {
+            let mut editor = crate::editor::Editor::new(super::search::field_style(), cx);
+            editor.set_single_line(true);
+            if !placeholder.is_empty() {
+                editor.set_placeholder_message(placeholder);
+            }
+            editor.set_text(initial);
+            editor
+        });
+        let sub = cx.subscribe(
+            &editor,
+            move |this, editor, _: &crate::editor::EditorEvent, cx| {
+                let text: String = editor.read(cx).text().chars().take(max_len).collect();
+                let current = plugins::snapshot().value(id, key);
+                let stored = current.as_array().cloned().unwrap_or_default();
+                let next = list_row_updated(
+                    fields,
+                    &stored,
+                    row_index,
+                    field_key,
+                    serde_json::Value::from(text),
+                );
+                this.settings_extra
+                    .mods
+                    .list_snapshots
+                    .borrow_mut()
+                    .insert((id, key), next.clone());
+                plugins::update(|state| {
+                    state.set_value(id, key, &next);
+                });
+                cx.notify();
+            },
+        );
+        self.settings_extra
+            .mods
+            .list_fields
+            .borrow_mut()
+            .insert(slot, (editor.clone(), sub));
+        editor
     }
 
     /// Backup & Restore: import a backup, export ours.
@@ -733,9 +1308,7 @@ impl Root {
     }
 
     fn save_backup(&mut self, cx: &mut Context<Self>) {
-        let directory = std::env::var_os("USERPROFILE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
+        let directory = crate::storage::home_dir().unwrap_or_default();
         let name = format!(
             "gravecord-plugins-{}.json",
             chrono::Local::now().format("%Y-%m-%d")
@@ -767,6 +1340,17 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// `openPluginModal`: the Plugins page with the plugin's card unfolded.
+    pub(in crate::ui) fn open_plugin_settings(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(def) = plugins::def(id) else {
+            return;
+        };
+        self.open_settings_page("plugins", cx);
+        self.settings_extra.mods.expanded.insert(def.id);
+        self.plugin_fields_ready(def, cx);
+        self.plugins_remeasure_card(def.id);
     }
 
     /// The harness's `plugin` step: `state`, `master on|off`, `on <id>`, `off <id>`, `set <id> <key> <json>`,
@@ -876,6 +1460,27 @@ impl Root {
                 cx.notify();
                 format!("demo-favorite: {:?}", self.favorite_emoji_keys())
             }
+            // `token <id> fake|clear`: a stand-in sign-in to a plugin's own service, in memory only
+            // (`plugin_hooks/service_auth.rs`); nothing is sent.
+            ["token", id, value @ ("fake" | "clear")] => self.script_service_token(id, *value == "fake", cx),
+            // `image-file <key> <path>`: a picture from a local file under `key`, as if the network had brought it
+            // (a capture-only stand-in for a plugin service's CDN, which the replay has not recorded).
+            ["image-file", key, path @ ..] => match std::fs::read(path.join(" ")) {
+                Ok(bytes) => {
+                    let key = (*key).to_owned();
+                    self.requested.insert(key.clone());
+                    self.update(crate::net::Update::Image { key, bytes }, cx);
+                    "image-file: delivered".to_owned()
+                }
+                Err(error) => format!("image-file: {error}"),
+            },
+            ["decor", "state"] => self.decor_state_line(),
+            ["streaks", "state"] => self.streaks_state_line(),
+            ["transcriber", rest @ ..] => self.transcriber_script(rest),
+            ["decor", "open"] => {
+                self.decor_script_open(cx);
+                self.decor_state_line()
+            }
             // `effects`: what the plugins did since the last `effects` (`plugins::note`), `{}` when nothing.
             ["effects"] => {
                 let mut effects = plugins::effects();
@@ -889,6 +1494,7 @@ impl Root {
                 Some(def) => {
                     self.settings_extra.mods.expanded.insert(def.id);
                     self.plugin_fields_ready(def, cx);
+                    self.plugins_remeasure_card(def.id);
                     format!("{} unfolded", def.id)
                 }
                 None => format!("no plugin {id}"),
@@ -916,9 +1522,143 @@ fn shown(def: &Def, setting: &plugins::Setting, state: &plugins::State) -> bool 
         .is_none_or(|(id, _, switch)| state.value(id, switch) == serde_json::Value::Bool(true))
 }
 
+fn list_row_empty(fields: &[ListField], row: &serde_json::Value) -> bool {
+    fields.iter().all(|field| match row.get(field.key) {
+        None | Some(serde_json::Value::Null) => true,
+        Some(value) => *value == field.kind.default_value(),
+    })
+}
+
+fn list_rows_for_editor(
+    fields: &[ListField],
+    value: &serde_json::Value,
+    trailing_empty: bool,
+) -> (Vec<serde_json::Value>, usize) {
+    let mut rows = value.as_array().cloned().unwrap_or_default();
+    let stored_len = rows.len();
+    if trailing_empty && rows.last().is_none_or(|row| !list_row_empty(fields, row)) {
+        rows.push(serde_json::Value::Object(plugins::default_list_row(
+            fields,
+            &[],
+        )));
+    }
+    (rows, stored_len)
+}
+
+fn list_row_updated(
+    fields: &[ListField],
+    stored: &[serde_json::Value],
+    row_index: usize,
+    field_key: &str,
+    next: serde_json::Value,
+) -> serde_json::Value {
+    let mut rows = stored.to_vec();
+    while rows.len() <= row_index {
+        rows.push(serde_json::Value::Object(plugins::default_list_row(
+            fields,
+            &[],
+        )));
+    }
+    let mut obj = rows[row_index]
+        .as_object()
+        .cloned()
+        .unwrap_or_else(|| plugins::default_list_row(fields, &[]));
+    obj.insert(field_key.to_owned(), next);
+    rows[row_index] = serde_json::Value::Object(obj);
+    serde_json::Value::Array(rows)
+}
+
+fn list_row_removed(stored: &[serde_json::Value], row_index: usize) -> Option<serde_json::Value> {
+    if row_index >= stored.len() {
+        return None;
+    }
+    let mut rows = stored.to_vec();
+    rows.remove(row_index);
+    Some(serde_json::Value::Array(rows))
+}
+
+fn list_row_title(
+    fields: &[ListField],
+    object_key: Option<&'static str>,
+    entry: &serde_json::Value,
+    row_index: usize,
+    is_trailing_empty: bool,
+) -> String {
+    if let Some(key_name) = object_key
+        && let Some(key_val) = entry.get(key_name)
+    {
+        if let Some(field) = fields.iter().find(|field| field.key == key_name)
+            && let ListFieldKind::Select { options, .. } = field.kind
+            && let Some((label, _)) = options.iter().find(|(_, lit)| lit.matches(key_val))
+        {
+            return (*label).to_owned();
+        }
+        if let Some(text) = key_val.as_str()
+            && !text.is_empty()
+        {
+            return text.to_owned();
+        }
+    }
+    if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str)
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    if is_trailing_empty {
+        return "New row".to_owned();
+    }
+    format!("Row {}", row_index + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::Lit;
+
+    #[test]
+    fn list_editor_helpers_keep_an_empty_row_last_and_update_cleanly() {
+        const SCOPES: &[(&str, Lit)] = &[("Mine", Lit::Str("mine")), ("All", Lit::Str("all"))];
+        const FIELDS: &[ListField] = &[
+            ListField {
+                key: "find",
+                label: "Find",
+                description: "",
+                kind: ListFieldKind::Text {
+                    default: "",
+                    max_len: 50,
+                    placeholder: "Find",
+                },
+            },
+            ListField {
+                key: "scope",
+                label: "Scope",
+                description: "",
+                kind: ListFieldKind::Select {
+                    options: SCOPES,
+                    default: 0,
+                },
+            },
+        ];
+        let (rows, stored_len) = list_rows_for_editor(FIELDS, &serde_json::json!([]), true);
+        assert_eq!(stored_len, 0);
+        assert_eq!(rows.len(), 1);
+        assert!(list_row_empty(FIELDS, &rows[0]));
+
+        let updated = list_row_updated(FIELDS, &[], 0, "find", serde_json::json!("brb"));
+        assert_eq!(
+            updated,
+            serde_json::json!([{"find": "brb", "scope": "mine"}])
+        );
+        let (rows_after, stored_after) = list_rows_for_editor(FIELDS, &updated, true);
+        assert_eq!(stored_after, 1);
+        assert_eq!(rows_after.len(), 2);
+        assert!(!list_row_empty(FIELDS, &rows_after[0]));
+        assert!(list_row_empty(FIELDS, &rows_after[1]));
+
+        let removed = list_row_removed(updated.as_array().unwrap(), 0).unwrap();
+        assert_eq!(removed, serde_json::json!([]));
+        assert_eq!(list_row_removed(updated.as_array().unwrap(), 1), None);
+    }
 
     #[test]
     fn the_search_reads_names_descriptions_and_settings() {

@@ -30,7 +30,15 @@ pub(super) fn measure_text(window: &mut Window, text: &str, size: f32, weight: f
 }
 
 /// The widest line of `text`; a line break ends a line as it does in the page.
+/// Results are cached per `(text, size, weight, scale_factor, ui_zoom)` so scrolling long settings pages never
+/// re-shapes static labels and descriptions on every frame.
 fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    type MeasureKey = (String, u32, u32, u32, u32);
+    thread_local! {
+        static CACHE: RefCell<HashMap<MeasureKey, Pixels>> = RefCell::new(HashMap::new());
+    }
     if text.contains('\n') {
         return text
             .lines()
@@ -39,6 +47,25 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
     }
     if text.is_empty() {
         return px(0.);
+    }
+    let scale_bits = window.scale_factor().to_bits();
+    let zoom_bits = window.ui_zoom().to_bits();
+    let size_bits = size.to_bits();
+    let weight_bits = weight.to_bits();
+    let hit = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&(
+                text.to_owned(),
+                size_bits,
+                weight_bits,
+                scale_bits,
+                zoom_bits,
+            ))
+            .copied()
+    });
+    if let Some(width) = hit {
+        return width;
     }
     let mut run_font: Font = font(SANS);
     run_font.weight = FontWeight(weight);
@@ -51,10 +78,27 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
         underline: None,
         strikethrough: None,
     };
-    window
+    let width = window
         .text_system()
         .shape_line(SharedString::from(text.to_owned()), px(size), &[run], None)
-        .width
+        .width;
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            (
+                text.to_owned(),
+                size_bits,
+                weight_bits,
+                scale_bits,
+                zoom_bits,
+            ),
+            width,
+        );
+    });
+    width
 }
 
 /// Max-content and min-content widths of a label column: the title line and the description as one line,
@@ -658,8 +702,8 @@ const SELECT_OPTIONS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// Noise Suppression's description names what runs. The official one says "Powered by Krisp", which cannot run here
-/// (BLOCKED.md); the owner asked for DeepFilterNet to be shown as itself in the same design (11-08).
+/// Noise Suppression's description names what runs. The official one says "Powered by Krisp", which cannot run here;
+/// DeepFilterNet, which does, is named in the same design.
 const NOISE_DESCRIPTION: Runs = &[
     ("Reduces background noise from your mic. Powered by ", false),
     ("DeepFilterNet", true),
@@ -675,8 +719,7 @@ pub(super) fn suppression(index: usize) -> dc_voice::Suppression {
     }
 }
 
-/// gravecord's own switch under Echo Cancellation, not in the official client (`dc_voice`'s `dereverb.rs`,
-/// DECISIONS.md). The generated pages stay as captured; it is drawn after the row it follows.
+/// gravecord's own switch under Echo Cancellation, not in the official client (`dc_voice`'s `dereverb.rs`). The generated pages stay as captured; it is drawn after the row it follows.
 pub(in crate::ui) const ROOM_ECHO_KEY: &str = "gravecord_reduce_room_echo";
 #[cfg(test)]
 const ROOM_ECHO_AFTER: &str = "voice_echo_cancellation_setting";

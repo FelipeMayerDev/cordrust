@@ -3,8 +3,8 @@
 //!
 //! As the original, this takes Discord's share over: with the plugin on, the Go Live is captured here and published
 //! only to FockyTV's LiveKit (`dc-livekit`), and nobody on Discord without the plugin sees it. The FockyTV lives of the
-//! call (`/api/status`) show as stream tiles and play through the same decode and playout as Discord streams. GAP: the
-//! camera; the call's music, the watch party, the annotations, the GitHub and Jira panels.
+//! call (`/api/status`) show as stream tiles and play through the same decode and playout as Discord streams. Cameras
+//! use separate rooms and camera tiles. GAP: the call's music, watch party, annotations, GitHub and Jira panels.
 //!
 //! The calls go out from `net` (its `PluginFockyTv` request and its `fockytv` module); this side only reads the
 //! settings and words the notices. The server's protocol is `dc-fockytv`'s, and the session itself `dc-livekit`'s (P2P viewers `dc-whip`'s answerer).

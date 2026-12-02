@@ -134,7 +134,7 @@ fn only_a_newer_version_is_an_update_and_a_downgrade_is_refused() {
 fn this_build_has_a_version_and_the_default_feed_names_the_repository() {
     let _ = current_version();
     assert_eq!(
-        Channel::Stable.feed(env!("CARGO_PKG_REPOSITORY")),
+        Channel::Stable.feed(DEFAULT_REPOSITORY),
         DEFAULT_FEED
     );
     assert!(Policy::STRICT.feed_url(DEFAULT_FEED).is_ok());
@@ -992,6 +992,35 @@ fn only_a_setup_signed_with_the_release_key_for_the_offered_version_passes() {
     assert!(ed25519_dalek::VerifyingKey::from_bytes(&crate::release_key::PUBLIC_KEY).is_ok());
 }
 
+/// A setup signed with Authenticode after packaging (`dc_release::authenticode`): the certificate table after the
+/// manifest and the header fields signtool rewrites do not break the manifest; any other change still does.
+#[test]
+fn a_setup_signed_with_authenticode_after_packaging_still_passes() {
+    let dir = Scratch::new("authenticode");
+    let path = dir.0.join("setup.exe");
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let offered = version("0.3.1");
+    let mut body = dc_release::authenticode::test_image(8192);
+    body.extend_from_slice(b"payload");
+    let unsigned = signed_setup(&body, "0.3.1", &key);
+    let mut signed = unsigned.clone();
+    dc_release::authenticode::attach(&mut signed, &[0x30; 2048]);
+    let check = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        verify_signed(&path, &offered, &public)
+    };
+    assert!(check(&unsigned).is_ok());
+    assert!(check(&signed).is_ok(), "{:?}", check(&signed));
+    let mut changed = signed.clone();
+    changed[5000] ^= 1;
+    assert!(check(&changed).is_err());
+    // A table the security directory does not describe is not cut off: the trailer is not at the end.
+    let mut longer = signed.clone();
+    longer.push(0);
+    assert!(check(&longer).is_err());
+}
+
 #[tokio::test]
 async fn a_truncated_download_keeps_its_part_and_the_next_try_resumes_it() {
     let data: Vec<u8> = (0..120_000u32).map(|n| (n % 239) as u8).collect();
@@ -1084,4 +1113,202 @@ async fn a_setup_with_the_right_digest_but_a_bad_signature_is_deleted_and_never_
         .await
         .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), setup);
+}
+
+// ---- a staged update ----
+
+/// A verified setup for `version` already in `dir`, as a finished download leaves it.
+fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Ready {
+    let setup = signed_setup(format!("setup {version}").as_bytes(), version, key);
+    let version = self::version(version);
+    let path = dir.join(final_name(&version));
+    std::fs::write(&path, &setup).unwrap();
+    Ready {
+        manifest: Manifest {
+            version,
+            url: Url::parse("https://example.com/setup.exe").unwrap(),
+            size: setup.len() as u64,
+            sha256: digest(&setup),
+            prerelease: false,
+        },
+        path,
+    }
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Serves `setup` as the feed's release `version`.
+fn serve_release(version: &str, setup: Vec<u8>) -> Server {
+    let json = feed_json(version, "gravecord-setup.exe", &setup);
+    Server::start(HashMap::from([
+        ("/update.json", Route::Body(json.into_bytes())),
+        ("/gravecord-setup.exe", Route::Body(setup)),
+    ]))
+}
+
+async fn refresh_against(
+    server: &Server,
+    dir: &Path,
+    key: &ed25519_dalek::SigningKey,
+    staged: Option<&Ready>,
+    begun: &std::sync::atomic::AtomicUsize,
+) -> Result<Option<Ready>> {
+    let feed = server.url("/update.json");
+    let client = client_for(&feed);
+    let public = key.verifying_key().to_bytes();
+    let source = Source {
+        client: &client,
+        feed: &feed,
+        policy: Policy::loopback_for_tests(),
+        public_key: &public,
+        dir,
+    };
+    refresh(
+        &source,
+        &version("0.4.0"),
+        Channel::Stable,
+        staged,
+        &|_| {
+            begun.fetch_add(1, AtomicOrdering::SeqCst);
+        },
+        &|_, _| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_staged_older_version_is_replaced_when_the_feed_has_a_newer_one() {
+    let key = test_key();
+    let dir = Scratch::new("replace");
+    let staged = staged_in(&dir.0, "0.5.0", &key);
+    // A leftover partial file of some other version goes too.
+    std::fs::write(dir.0.join("gravecord-setup-0.4.9.exe.part"), b"half").unwrap();
+    let server = serve_release("0.6.0", signed_setup(b"setup 0.6.0", "0.6.0", &key));
+    let begun = std::sync::atomic::AtomicUsize::new(0);
+    let ready = refresh_against(&server, &dir.0, &key, Some(&staged), &begun)
+        .await
+        .unwrap()
+        .expect("the newer version replaces the staged one");
+    assert_eq!(ready.manifest.version, version("0.6.0"));
+    assert_eq!(ready.path, dir.0.join("gravecord-setup-0.6.0.exe"));
+    assert_eq!(begun.load(AtomicOrdering::SeqCst), 1);
+    // The prior staged setup stays intact on disk until the ready slot swaps.
+    assert_eq!(
+        files_in(&dir.0),
+        [
+            "gravecord-setup-0.5.0.exe",
+            "gravecord-setup-0.6.0.exe"
+        ]
+    );
+    let slot = Mutex::new(Some(staged));
+    let committed = install_staged(&slot, &dir.0, ready.clone());
+    assert_eq!(committed, "0.6.0");
+    assert_eq!(
+        slot.lock().unwrap().as_ref().unwrap().manifest.version,
+        version("0.6.0")
+    );
+    assert_eq!(files_in(&dir.0), ["gravecord-setup-0.6.0.exe"]);
+    verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256).unwrap();
+}
+
+#[test]
+fn channel_switch_during_an_in_flight_check_queues_an_immediate_recheck() {
+    let requests = CheckRequests::default();
+    assert!(requests.request_or_recheck(false, true));
+    assert!(!requests.take_recheck());
+    // While busy, a second request_or_recheck queues a recheck once instead of dropping the switch.
+    assert!(!requests.request_or_recheck(false, true));
+    assert!(requests.take_recheck());
+    assert!(!requests.take_recheck());
+    // Capture runs and disabled states never queue.
+    assert!(!requests.request_or_recheck(true, true));
+    assert!(!requests.request_or_recheck(false, false));
+    assert!(!requests.take_recheck());
+    requests.finish();
+}
+
+#[tokio::test]
+async fn an_equal_or_older_feed_version_leaves_the_staged_one_alone() {
+    let key = test_key();
+    for offered in ["0.5.0", "0.4.5"] {
+        let dir = Scratch::new(&format!("keep-{offered}"));
+        let staged = staged_in(&dir.0, "0.5.0", &key);
+        let before = std::fs::read(&staged.path).unwrap();
+        let server = serve_release(offered, signed_setup(b"other", offered, &key));
+        let begun = std::sync::atomic::AtomicUsize::new(0);
+        let found = refresh_against(&server, &dir.0, &key, Some(&staged), &begun)
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{offered}");
+        assert_eq!(begun.load(AtomicOrdering::SeqCst), 0, "{offered}");
+        assert_eq!(files_in(&dir.0), ["gravecord-setup-0.5.0.exe"], "{offered}");
+        assert_eq!(std::fs::read(&staged.path).unwrap(), before, "{offered}");
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("/gravecord-setup.exe")),
+            "{offered}: nothing is downloaded"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_newer_setup_that_fails_verification_costs_the_staged_one_nothing() {
+    let key = test_key();
+    let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let dir = Scratch::new("badnewer");
+    let staged = staged_in(&dir.0, "0.5.0", &key);
+    let server = serve_release("0.6.0", signed_setup(b"setup 0.6.0", "0.6.0", &other));
+    let begun = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        refresh_against(&server, &dir.0, &key, Some(&staged), &begun)
+            .await
+            .is_err()
+    );
+    assert_eq!(files_in(&dir.0), ["gravecord-setup-0.5.0.exe"]);
+    verify_file(&staged.path, staged.manifest.size, &staged.manifest.sha256).unwrap();
+}
+
+#[test]
+fn the_ready_state_still_allows_a_check_and_a_download_does_not() {
+    let ready = State::Ready {
+        version: "0.5.0".to_owned(),
+    };
+    let downloading = State::Downloading {
+        version: "0.5.0".to_owned(),
+    };
+    assert!(State::NotAvailable.allows_check());
+    assert!(ready.allows_check());
+    assert!(!downloading.allows_check());
+    let requests = CheckRequests::default();
+    assert!(requests.request(false, ready.allows_check()));
+    requests.finish();
+    assert!(!requests.request(false, downloading.allows_check()));
+}
+
+#[test]
+fn a_staged_version_raises_the_bar_for_what_a_check_accepts() {
+    let current = version("0.0.0-nightly.202611171830");
+    let staged = version("0.0.0-nightly.202611172045");
+    let rule =
+        |offered: &str| offer_rule(&current, Channel::Nightly, Some(&staged), &version(offered));
+    assert!(rule("0.0.0-nightly.202611180900"));
+    assert!(!rule("0.0.0-nightly.202611172045"));
+    assert!(!rule("0.0.0-nightly.202611171900"));
+    // Without a staged one the same older-than-staged build is an update over the running one.
+    assert!(offer_rule(
+        &current,
+        Channel::Nightly,
+        None,
+        &version("0.0.0-nightly.202611171900")
+    ));
 }

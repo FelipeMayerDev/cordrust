@@ -23,7 +23,7 @@ pub(in crate::ui) const INTEGER: u64 = 4;
 pub(in crate::ui) const BOOLEAN: u64 = 5;
 pub(in crate::ui) const USER: u64 = 6;
 const CHANNEL: u64 = 7;
-const ROLE: u64 = 8;
+pub(in crate::ui) const ROLE: u64 = 8;
 const MENTIONABLE: u64 = 9;
 pub(in crate::ui) const NUMBER: u64 = 10;
 pub(in crate::ui) const ATTACHMENT: u64 = 11;
@@ -1187,6 +1187,7 @@ impl Root {
                         content: extra.to_owned(),
                         files: Vec::new(),
                         reply: None,
+                        context: None,
                     });
                 }
             }
@@ -1205,6 +1206,7 @@ impl Root {
                         content: extra.to_owned(),
                         files: Vec::new(),
                         reply: None,
+                        context: None,
                     });
                 }
             }

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 # Camera and screen capture, H.264 encoding and decoding, and system-audio capture. No network and no Discord code.
-# Adapted from Serein's discord-voice and platform crates (MIT OR Apache-2.0); see DECISIONS.md. The OS calls live
+# Adapted from Serein's discord-voice and platform crates (MIT OR Apache-2.0). The OS calls live
 # in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/ and decode/, so everything else stays safe.
 
 [build-dependencies]
@@ -18,8 +18,10 @@ sim = []
 
 [dependencies]
 openh264.workspace = true
+rav1d.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zune-jpeg = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
@@ -29,6 +31,7 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",
+    "System",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -52,6 +55,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# PNG crops of the quality measurement (`src/quality.rs`).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [lints.rust]
 unsafe_code = "deny"
 
@@ -59,3 +66,5 @@ unsafe_code = "deny"
 ashpd = { version = "0.11", default-features = false, features = ["wayland", "tokio"] }
 pipewire = "0.9"
 tokio.workspace = true
+v4l = "0.14"
+zune-jpeg = "0.5"

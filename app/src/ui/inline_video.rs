@@ -6,11 +6,11 @@ use super::{
 use crate::net::Request;
 use dc_state::{Embed, Id};
 use gpui::{
-    AnyElement, Context, Corners, IntoElement, RenderImage, SharedString, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, Context, Corners, EntityId, IntoElement, RenderImage, SharedString, Window, canvas,
+    div, prelude::*, px,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::Arc,
     time::Instant,
@@ -44,10 +44,14 @@ struct Entry {
     bytes: usize,
     clock: Playback,
     frame: Option<(usize, Arc<RenderImage>)>,
+    /// The region view that last registered this clip (used to keep reused regions' clips alive).
+    view: Option<EntityId>,
 }
 
 pub(super) struct Cache {
     entries: HashMap<String, Entry>,
+    /// Encoded bytes preserved across scroll-off while within [`TOTAL_ENCODED`], keyed by clip key.
+    encoded_cache: HashMap<String, (Arc<Vec<u8>>, Instant)>,
     seen: HashMap<String, bool>,
     visible: HashMap<String, bool>,
     epoch: u64,
@@ -64,6 +68,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            encoded_cache: HashMap::new(),
             seen: HashMap::new(),
             visible: HashMap::new(),
             epoch: 0,
@@ -94,10 +99,39 @@ pub(super) fn supported_dimensions(width: u32, height: u32) -> bool {
 }
 
 impl Cache {
+    /// Capture only: each clip's state for the harness's `gifv state` line (hosts only, no full addresses).
+    #[cfg(feature = "capture")]
+    pub(super) fn report(&self) -> String {
+        let mut rows: Vec<String> = self
+            .entries
+            .values()
+            .map(|entry| {
+                let host = entry
+                    .url
+                    .split('/')
+                    .nth(2)
+                    .unwrap_or_default()
+                    .to_owned();
+                format!(
+                    "{host} fetched={} failed={} fetch_failures={} decoding={} frames={} playing={}",
+                    entry.encoded.is_some(),
+                    entry.failed,
+                    entry.fetch_failures,
+                    entry.decoding,
+                    entry.clip.as_ref().map_or(0, |clip| clip.frames.len()),
+                    entry.clock.playing,
+                )
+            })
+            .collect();
+        rows.sort();
+        rows.join("; ")
+    }
+
     fn encoded_used(&self) -> usize {
         self.entries
             .values()
             .filter_map(|entry| entry.encoded.as_ref())
+            .chain(self.encoded_cache.values().map(|(bytes, _)| bytes))
             .map(|bytes| bytes.len())
             .sum()
     }
@@ -113,6 +147,24 @@ impl Cache {
     /// Drops the downloads of clips that are not on screen until `needed` more bytes fit.
     fn evict_encoded(&mut self, keep: &str, needed: usize) {
         let mut used = self.encoded_used();
+        if used.saturating_add(needed) > TOTAL_ENCODED && !self.encoded_cache.is_empty() {
+            let mut cached: Vec<(Instant, String)> = self
+                .encoded_cache
+                .iter()
+                .filter(|(key, _)| key.as_str() != keep)
+                .map(|(key, (_, at))| (*at, key.clone()))
+                .collect();
+            cached.sort_by_key(|(at, _)| *at);
+            for (_, key) in cached {
+                if used.saturating_add(needed) <= TOTAL_ENCODED {
+                    break;
+                }
+                if let Some((bytes, _)) = self.encoded_cache.remove(&key) {
+                    used -= bytes.len();
+                    self.room = true;
+                }
+            }
+        }
         let keys: Vec<String> = self
             .entries
             .iter()
@@ -213,12 +265,18 @@ impl Cache {
     fn register_with_play(&mut self, key: &str, url: &str, size: (u32, u32), always_play: bool) {
         let reused = (!self.entries.contains_key(key))
             .then(|| {
-                self.entries
-                    .values()
-                    .find(|entry| entry.url == url)
-                    .and_then(|entry| entry.encoded.clone())
+                self.encoded_cache
+                    .remove(key)
+                    .map(|(bytes, _)| bytes)
+                    .or_else(|| {
+                        self.entries
+                            .values()
+                            .find(|entry| entry.url == url)
+                            .and_then(|entry| entry.encoded.clone())
+                    })
             })
             .flatten();
+        let view = super::motion::current_view();
         let entry = self.entries.entry(key.to_owned()).or_insert_with(|| Entry {
             url: url.to_owned(),
             size,
@@ -235,9 +293,11 @@ impl Cache {
             bytes: 0,
             clock: Playback::default(),
             frame: None,
+            view,
         });
         entry.epoch = self.epoch;
         entry.always_play = always_play;
+        entry.view = view;
         if entry.size != size && !entry.decoding {
             entry.size = size;
             entry.clip = None;
@@ -245,20 +305,54 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     fn prepare(&mut self, focused: bool, autoplay: bool) -> Preparation {
+        self.prepare_with_reused(focused, autoplay, &HashSet::new())
+    }
+
+    fn prepare_with_reused(
+        &mut self,
+        focused: bool,
+        autoplay: bool,
+        reused: &HashSet<EntityId>,
+    ) -> Preparation {
+        if !reused.is_empty() {
+            for (key, entry) in &mut self.entries {
+                if entry.view.is_some_and(|view| reused.contains(&view)) {
+                    entry.epoch = self.epoch;
+                    if let Some(&was_visible) = self.visible.get(key) {
+                        self.seen.entry(key.clone()).or_insert(was_visible);
+                    }
+                }
+            }
+        }
         self.epoch += 1;
         let mut out = Preparation::default();
         self.visible = std::mem::take(&mut self.seen);
-        self.entries.retain(|_, entry| {
+        let mut stashed = Vec::new();
+        let mut kept = HashMap::with_capacity(self.entries.len());
+        for (key, mut entry) in self.entries.drain() {
             if entry.epoch + 1 >= self.epoch {
-                true
+                kept.insert(key, entry);
             } else {
                 if let Some((_, image)) = entry.frame.take() {
                     out.retired.push(image);
                 }
-                false
+                if let Some(bytes) = entry.encoded.take() {
+                    stashed.push((key, bytes));
+                }
             }
-        });
+        }
+        self.entries = kept;
+        let now = Instant::now();
+        for (key, bytes) in stashed {
+            if bytes.len() <= TOTAL_ENCODED {
+                self.evict_encoded(&key, bytes.len());
+                if self.encoded_used().saturating_add(bytes.len()) <= TOTAL_ENCODED {
+                    self.encoded_cache.insert(key, (bytes, now));
+                }
+            }
+        }
         if std::mem::take(&mut self.room) {
             for entry in self.entries.values_mut() {
                 entry.waiting = false;
@@ -399,6 +493,12 @@ fn key(message: Id, index: usize, url: &str) -> String {
 }
 
 impl Root {
+    /// Capture only: the silent clips' states (`gifv state`).
+    #[cfg(feature = "capture")]
+    pub(crate) fn gifv_report(&self) -> String {
+        self.inline_videos.borrow().report()
+    }
+
     pub(super) fn inline_video_fetched(&mut self, key: &str, bytes: Vec<u8>) {
         self.inline_videos.borrow_mut().fetched(key, bytes);
     }
@@ -409,10 +509,12 @@ impl Root {
 
     pub(super) fn prepare_inline_videos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let autoplay = self.pref_on("animate_gifs", true) && !crate::ui::motion::reduced();
-        let work = self
-            .inline_videos
-            .borrow_mut()
-            .prepare(window.is_window_active(), autoplay);
+        let reused = super::regions::reused();
+        let work = self.inline_videos.borrow_mut().prepare_with_reused(
+            window.is_window_active(),
+            autoplay,
+            &reused,
+        );
         for image in work.retired {
             cx.drop_image(image, Some(window));
         }
@@ -916,5 +1018,25 @@ mod tests {
             key(1, 0, "https://example.com/a.mp4"),
             key(1, 0, "https://example.com/b.mp4")
         );
+    }
+
+    #[test]
+    fn scrolled_off_gifv_reuses_cached_encoded_bytes_without_refetching() {
+        let mut cache = Cache::default();
+        cache.register("off", "https://example.com/off.mp4", (2, 2));
+        cache.seen.insert("off".into(), true);
+        let work = cache.prepare(true, true);
+        assert_eq!(work.fetch.len(), 1);
+        cache.fetched("off", vec![1, 2, 3, 4]);
+        // Scroll off: entry is dropped, but encoded bytes remain stashed in encoded_cache.
+        cache.prepare(true, true);
+        assert!(!cache.entries.contains_key("off"));
+        assert!(cache.encoded_cache.contains_key("off"));
+        // Scrolling back in reuses the stashed bytes without issuing another fetch.
+        cache.register("off", "https://example.com/off.mp4", (2, 2));
+        cache.seen.insert("off".into(), true);
+        let work = cache.prepare(true, true);
+        assert!(work.fetch.is_empty());
+        assert_eq!(work.decode.len(), 1);
     }
 }

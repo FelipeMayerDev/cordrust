@@ -124,7 +124,7 @@ impl Hub {
             playing,
             ended,
             buffered,
-            slider_open: slider_drag || pill.over > 0 || pill.hide_at.is_some_and(|at| now < at),
+            slider_open: slider_drag || pill.volume_open || pill.over(),
         }
     }
 }
@@ -322,6 +322,7 @@ impl Root {
         url: &str,
         salt: usize,
         playable: bool,
+        cx: &mut gpui::Context<Self>,
     ) -> (AnyElement, bool) {
         let hub = self.voice_hub.clone();
         if !playable {
@@ -337,9 +338,11 @@ impl Root {
             }
             let pill = guard.pill(key);
             pill.want_play = false;
-            pill.over = 0;
+            pill.over_btn = false;
+            pill.over_pop = false;
+            pill.volume_open = false;
+            pill.hide_gen = pill.hide_gen.wrapping_add(1);
             pill.bar_over = false;
-            pill.hide_at = None;
         }
         let view = hub.borrow_mut().audio_view(key);
         let (volume, muted, bar_over, preview, dragging) = {
@@ -462,23 +465,20 @@ impl Root {
                 .when(playable, |this| {
                     this.cursor_pointer()
                         .hover(|style| style.text_color(color("--white")))
-                        .on_click(move |_, window, _| {
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             click_hub.borrow_mut().toggle_mute();
-                            window.refresh();
-                        })
-                        .on_hover(move |hovered, window, _| {
-                            let mut hub = hover_hub.borrow_mut();
-                            let pill = hub.pill(&hover_key);
-                            if *hovered {
-                                pill.over = 1;
-                                pill.hide_at = None;
-                            } else {
-                                pill.over = 0;
-                                // The slider hides 150 ms after the pointer leaves (`_hoverTimeout`).
-                                pill.hide_at = Some(super::motion::now() + 150.);
+                            cx.notify();
+                        }))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            let gen_to_hide = hover_hub
+                                .borrow_mut()
+                                .pill(&hover_key)
+                                .set_btn_hover(*hovered);
+                            if let Some(epoch) = gen_to_hide {
+                                this.schedule_voice_volume_hide(hover_key.clone(), epoch, cx);
                             }
-                            window.refresh();
-                        })
+                            cx.notify();
+                        }))
                 })
                 .child(control_icon(level))
         };
@@ -486,9 +486,44 @@ impl Root {
         if playable && view.slider_open {
             let position = super::audio_menu::volume_to_slider(volume * 100.) / 100.;
             let position = if muted { 0. } else { position };
-            // The slider box is 4 px above the controls row, 4 px in from the button's left edge plus its 4 px.
-            volume_box = volume_box.child(self.voice_slider(key, salt, position, 36., 8.));
+            // The slider box is 4 px above the controls row inside a zero-gap full-button-width hit bridge.
+            volume_box = volume_box.child(self.voice_slider(key, salt, position, 36., 32., cx));
         }
+
+        let speed_btn = super::plugin_hooks::media_playback_speed::settings().map(|cfg| {
+            let rate = super::plugin_hooks::media_playback_speed::speed_for(key, cfg.audio);
+            let label = super::plugin_hooks::media_playback_speed::format_rate(rate);
+            let speed_key = key.to_owned();
+            div()
+                .id(("audio-speed", salt))
+                .flex_none()
+                .mr(px(4.))
+                .px(px(5.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .bg(color("--background-mod-subtle"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(control_tint())
+                .hover(|style| {
+                    style
+                        .bg(color("--interactive-background-hover"))
+                        .text_color(color("--white"))
+                })
+                .on_click(move |_, window, _| {
+                    let next =
+                        super::plugin_hooks::media_playback_speed::cycle_for(&speed_key, cfg.audio);
+                    if voice_player::engine().status().key.as_deref() == Some(speed_key.as_str()) {
+                        voice_player::engine().set_speed(next);
+                    }
+                    window.refresh();
+                })
+                .child(label)
+        });
 
         let controls = div()
             .parity("audio-controls")
@@ -502,6 +537,7 @@ impl Root {
             .child(div().flex_none().mr(px(8.)).child(play))
             .child(time)
             .child(bar)
+            .children(speed_btn)
             .child(volume_box)
             .into_any_element();
         (controls, playable && view.slider_open)
@@ -515,9 +551,10 @@ impl Root {
         embed_index: usize,
         proxy_url: &str,
         playable: bool,
+        cx: &mut gpui::Context<Self>,
     ) -> AnyElement {
         let (key, salt) = embed_audio_key(message_id, embed_index, proxy_url);
-        let (controls, _) = self.audio_controls(&key, proxy_url, salt, playable);
+        let (controls, _) = self.audio_controls(&key, proxy_url, salt, playable, cx);
         // Not in the pinned client: BetterAudioPlayer (`plugin_hooks/better_audio_player.rs`).
         let visualiser = self.better_audio_player(&key);
         let over_hub = self.voice_hub.clone();
@@ -616,7 +653,8 @@ impl Root {
                             // The anchor under a right press gives the message menu its link rows (module 761304
                             // walks up to the `<a>`: `href` and its text).
                             .on_mouse_up(MouseButton::Right, {
-                                let (url, label) = (attachment.url.clone(), attachment.filename.clone());
+                                let (url, label) =
+                                    (attachment.url.clone(), attachment.filename.clone());
                                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
                                     this.menu_hit = Some((
                                         event.position,
@@ -640,7 +678,7 @@ impl Root {
                     ),
             );
 
-        let (controls, slider_open) = self.audio_controls(&key, &url, salt, true);
+        let (controls, slider_open) = self.audio_controls(&key, &url, salt, true, cx);
 
         // `hoverButtonGroup_n2rO26` with `nonMediaMosaicItem_n2rO26`: 8 px outside the card's top right corner.
         let hover_button = |id: &'static str, glyph: &'static str, tip: &'static str| {
@@ -742,7 +780,7 @@ impl Root {
             .child(controls)
             // Not in the pinned client: BetterAudioPlayer (`plugin_hooks/better_audio_player.rs`).
             .children(self.better_audio_player(&key))
-            .child(buttons)
+            .when(!slider_open, |this| this.child(buttons))
             .into_any_element()
     }
 
@@ -947,7 +985,12 @@ impl Root {
             // The shared sound engine and any Play still waiting for a download, whichever channel is open.
             ["engine"] => {
                 let status = voice_player::engine().status();
-                let waiting = hub.borrow().pills.values().filter(|pill| pill.want_play).count();
+                let waiting = hub
+                    .borrow()
+                    .pills
+                    .values()
+                    .filter(|pill| pill.want_play)
+                    .count();
                 format!(
                     "au: engine key {} playing {} position {:.3}; plays waiting {waiting}",
                     status.key.as_deref().unwrap_or("none"),
@@ -959,8 +1002,10 @@ impl Root {
                 hub.borrow_mut().toggle_mute();
                 format!("au: muted {}", hub.borrow().muted)
             }
-            _ => "au: usage `au play|pause <name> | seek <s> <name> | state <name> | engine | mute`"
-                .to_owned(),
+            _ => {
+                "au: usage `au play|pause <name> | seek <s> <name> | state <name> | engine | mute`"
+                    .to_owned()
+            }
         };
         cx.notify();
         report

@@ -289,6 +289,9 @@ impl Root {
     }
 
     pub(super) fn active_now_visible(&self) -> bool {
+        if super::plugin_hooks::equi_tweaks::remove_activity_section() {
+            return false;
+        }
         self.guild.is_none()
             && self.channel.is_none()
             && !self.nitro_open
@@ -325,7 +328,9 @@ impl Root {
                         .update(cx, |root, cx| {
                             let visible = root.active_now_visible();
                             root.active_now.tick_running = visible;
-                            if visible {
+                            if visible
+                                && !super::regions::wake_kinds(cx, &[super::regions::Kind::Friends])
+                            {
                                 cx.notify();
                             }
                             visible
@@ -814,7 +819,11 @@ impl Root {
                         .on_click(cx.listener(move |root, _, _, cx| {
                             cx.stop_propagation();
                             root.open_voice_view(guild_id, channel_id, cx);
-                            root.request_join_voice(guild_id, channel_id, cx);
+                            // Not in the pinned client: VoiceChatDoubleClick's `goToChannel` opens the channel
+                            // without joining it (`plugin_hooks/voice_chat_double_click.rs`).
+                            if !super::plugin_hooks::voice_chat_double_click_active_now() {
+                                root.request_join_voice(guild_id, channel_id, cx);
+                            }
                         })),
                 )
                 .child(self.active_now_members(&voice.members, false, cx));
@@ -1101,10 +1110,16 @@ impl Root {
                             .child(text(dc_intl::t!("eXan7B"), 12., 16., 400., "--text-muted")),
                     )
                     .child(
-                        text("LIVE", 12., 16., 600., "--white")
-                            .px(px(6.))
-                            .rounded(px(8.))
-                            .bg(color("--status-danger")),
+                        text(
+                            dc_intl::t("dI3q4h").to_uppercase(),
+                            12.,
+                            16.,
+                            600.,
+                            "--white",
+                        )
+                        .px(px(6.))
+                        .rounded(px(8.))
+                        .bg(color("--status-danger")),
                     ),
             )
             .child(

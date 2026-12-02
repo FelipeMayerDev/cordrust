@@ -74,22 +74,6 @@ impl Root {
         }
     }
 
-    /// Prefetches a channel's pinned messages and empty-state artwork in the background.
-    pub(super) fn warm_channel_pins(&mut self, channel: Id) {
-        if !super::start_cache::enabled() {
-            return;
-        }
-        let key = pins_key(channel);
-        if !self.fetched.contains_key(&key) && self.requested.insert(format!("warm-pins:{channel}"))
-        {
-            let _ = self.requests.send(Request::Fetch {
-                key,
-                route: format!("/channels/{channel}/messages/pins?limit=25"),
-            });
-            self.request_image("pins-empty".to_owned(), EMPTY_IMAGE.to_owned());
-        }
-    }
-
     /// Pins can be outside the loaded history window, so fetch their own avatars and media.
     pub(super) fn pins_fetched(&mut self, key: &str) {
         let messages: Vec<Message> = self
@@ -284,7 +268,8 @@ impl Root {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                if event.modifiers().shift {
+                                // Not in the pinned client: BypassPinPrompt unpins without the question.
+                                if event.modifiers().shift || crate::plugin_on!("BypassPinPrompt") {
                                     this.unpin(&unpin, cx);
                                 } else {
                                     this.confirm_unpin = Some(unpin.clone());
@@ -397,7 +382,7 @@ impl Root {
         } else {
             div()
                 .id("pins-list")
-                .max_h(px(f32::from(viewport.height) - top - 80.))
+                .max_h(px(list_max_height(f32::from(viewport.height))))
                 .overflow_y_scroll()
                 .pt(px(8.))
                 .pl(px(8.))
@@ -518,5 +503,21 @@ impl Root {
             },
             cx,
         ))
+    }
+}
+
+/// `.messagesPopoutWrap_6bgemo { max-height: 80vh !important }` less its 57px header: the tallest the list of pins grows
+/// in a window `height` tall before it scrolls.
+fn list_max_height(height: f32) -> f32 {
+    (height * 0.8 - 57.).max(100.)
+}
+
+#[cfg(test)]
+mod height_tests {
+    #[test]
+    fn the_popout_stops_at_eighty_percent_of_the_window() {
+        assert_eq!(super::list_max_height(720.), 519.);
+        assert_eq!(super::list_max_height(1080.), 807.);
+        assert_eq!(super::list_max_height(100.), 100.);
     }
 }

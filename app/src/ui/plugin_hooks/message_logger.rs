@@ -273,6 +273,35 @@ pub(in crate::ui) fn message_logger_scope(message: Id) -> Scope {
     Scope(red)
 }
 
+/// The deleted text colours for a message MessageLoggerEnhanced's log view draws.
+pub(in crate::ui) fn message_logger_red_scope() -> Scope {
+    SCOPED.set(true);
+    Scope(true)
+}
+
+/// MessageLoggerEnhanced puts a logged message back: deleted (with its attachments) and its logged edits, as if this
+/// plugin had kept them.
+pub(in crate::ui) fn message_logger_restore(
+    message: Id,
+    channel: Id,
+    deleted: bool,
+    attachments: &[Id],
+    edits: Vec<Edit>,
+) {
+    LOGGED.with(|logged| {
+        let mut logged = logged.borrow_mut();
+        if deleted {
+            logged.deleted.insert(message, channel);
+            for attachment in attachments {
+                logged.attachment_owner.insert(*attachment, message);
+            }
+        }
+        if !edits.is_empty() {
+            logged.history.entry(message).or_insert(edits);
+        }
+    });
+}
+
 /// `createWordDiff`'s parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum Part {
@@ -461,7 +490,7 @@ impl Root {
     }
 
     /// A message of the stores by its channel and id, in the list or the window's caches.
-    fn message_logger_find(&self, channel: Id, message: Id) -> Option<&Message> {
+    pub(in crate::ui) fn message_logger_find(&self, channel: Id, message: Id) -> Option<&Message> {
         let window = self.stores.windows.get(&channel);
         self.stores
             .messages
@@ -480,6 +509,8 @@ impl Root {
 
     /// Before the stores see a dispatch: what a delete keeps, what an edit replaces.
     pub(in crate::ui) fn message_logger_before(&mut self, name: &str, data: &Value) {
+        // MessageLoggerEnhanced's look first: its log, and the deletes it lets go (`message_logger_enhanced.rs`).
+        self.message_logger_enhanced_before(name, data);
         if !matches!(
             name,
             "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "MESSAGE_UPDATE"
@@ -525,6 +556,7 @@ impl Root {
                                     message.flags & EPHEMERAL != EPHEMERAL
                                         && !self.message_logger_ignored(&settings, message, false)
                                 })
+                            && !super::message_logger_enhanced::message_logger_enhanced_ignored(*id)
                     })
                     .collect();
                 LOGGED.with(|logged| logged.borrow_mut().keep = keep);
@@ -574,6 +606,7 @@ impl Root {
         if name != "MESSAGE_UPDATE" {
             if name == "MESSAGE_DELETE" || name == "MESSAGE_DELETE_BULK" {
                 LOGGED.with(|logged| logged.borrow_mut().keep.clear());
+                super::message_logger_enhanced::message_logger_enhanced_after();
             }
             return;
         }
@@ -625,6 +658,7 @@ impl Root {
         if !kept || message_logger_on() {
             return;
         }
+        let anchor = self.scroll_anchor();
         let logged = LOGGED.with(|logged| std::mem::take(&mut *logged.borrow_mut()));
         self.stores.keep_deleted = None;
         for (message, channel) in logged.deleted {
@@ -639,6 +673,7 @@ impl Root {
             }
         }
         self.rebuild_rows();
+        self.restore_scroll_anchor(anchor);
     }
 
     /// A kept deleted message leaves its channel's list and the window's caches (no second `MESSAGE_DELETE`: its
@@ -650,8 +685,9 @@ impl Root {
         }
     }
 
-    /// `clearMessageHistory`: a deleted message goes for good, another loses its edits and deleted attachments.
-    pub(in crate::ui) fn message_logger_clear(&mut self, channel: Id, message: Id) {
+    fn message_logger_clear_inner(&mut self, channel: Id, message: Id) {
+        // MessageLoggerEnhanced's `permanentlyRemoveLogByDefault` (`message_logger_enhanced.rs`).
+        self.message_logger_enhanced_clear(message, false);
         let deleted = LOGGED.with(|logged| logged.borrow_mut().deleted.remove(&message).is_some());
         if deleted {
             // The original dispatches `MESSAGE_DELETE` with `mlDeleted`; its MessageStore drops the message, and the
@@ -686,7 +722,17 @@ impl Root {
                 });
             }
         }
-        self.rebuild_rows();
+    }
+
+    /// `clearMessageHistory`: a deleted message goes for good, another loses its edits and deleted attachments.
+    pub(in crate::ui) fn message_logger_clear(&mut self, channel: Id, message: Id) {
+        let for_open = Some(channel) == self.channel;
+        let anchor = for_open.then(|| self.scroll_anchor()).flatten();
+        self.message_logger_clear_inner(channel, message);
+        if for_open {
+            self.rebuild_rows();
+            self.restore_scroll_anchor(anchor);
+        }
     }
 
     /// "Clear Message Log": every message of the channel with history.
@@ -700,8 +746,17 @@ impl Root {
             .filter(|message| message_logger_history(message))
             .map(|message| message.id)
             .collect();
+        if with_history.is_empty() {
+            return;
+        }
+        let for_open = Some(channel) == self.channel;
+        let anchor = for_open.then(|| self.scroll_anchor()).flatten();
         for message in with_history {
-            self.message_logger_clear(channel, message);
+            self.message_logger_clear_inner(channel, message);
+        }
+        if for_open {
+            self.rebuild_rows();
+            self.restore_scroll_anchor(anchor);
         }
     }
 
@@ -913,6 +968,7 @@ impl Root {
                 }
                 let root = root.clone();
                 crate::inline::inline(pieces, px(line))
+                    .direction(crate::inline::Direction::AutoLeft)
                     .on_piece_click(move |piece, _, cx| {
                         if let Some(Some((url, label))) = links.get(piece).cloned() {
                             let _ = root.update(cx, |this, cx| this.follow_link(&url, &label, cx));
@@ -1034,10 +1090,10 @@ impl Root {
             pieces.extend(self.message_logger_pieces(&text, tint, size, emoji).0);
         }
         let _ = cx;
-        Some(gpui::IntoElement::into_any_element(crate::inline::inline(
-            pieces,
-            gpui::px(line),
-        )))
+        Some(gpui::IntoElement::into_any_element(
+            crate::inline::inline(pieces, gpui::px(line))
+                .direction(crate::inline::Direction::AutoLeft),
+        ))
     }
 
     /// "Message Edit History" (size lg): Show Diff, the versions' tabs by time (the first, not logged, disabled when

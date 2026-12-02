@@ -13,12 +13,16 @@ mod windows;
 use windows::Binding;
 #[cfg(target_os = "linux")]
 use linux::Binding;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
+
+/// Only the Windows tray can open a window that starts minimized.
+pub const AVAILABLE: bool = cfg!(windows);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
     pub connected: bool,
+    pub camera: bool,
     pub speaking: bool,
     pub self_mute: bool,
     pub server_mute: bool,
@@ -33,6 +37,8 @@ pub struct State {
     pub unread: bool,
     pub icons: IconSet,
     pub close_to_tray: bool,
+    /// The icon never changes from the plain one (the NoSystemBadge plugin's `setSystemTrayIcon(){}`).
+    pub still_icon: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -41,6 +47,7 @@ impl Default for State {
             unread: false,
             icons: IconSet::default(),
             close_to_tray: true,
+            still_icon: false,
         }
     }
 }
@@ -78,6 +85,8 @@ pub enum Action {
     Acknowledgements = 4,
     Quit = 5,
     CheckUpdates = 6,
+    Camera = 7,
+    Disconnect = 8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,6 +117,9 @@ impl MenuItem {
 
 impl State {
     pub fn icon(self) -> Icon {
+        if self.still_icon {
+            return Icon::Default;
+        }
         let v = self.voice;
         if !v.connected {
             return if self.unread {
@@ -179,6 +191,12 @@ impl State {
     }
 
     pub fn allows(self, action: Action) -> bool {
+        if action == Action::Open {
+            return true;
+        }
+        if matches!(action, Action::Camera | Action::Disconnect) {
+            return self.voice.connected;
+        }
         self.menu()
             .into_iter()
             .flatten()
@@ -279,6 +297,7 @@ impl Runtime {
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = window;
     }
+    #[cfg_attr(not(windows), allow(clippy::needless_return))]
     pub fn refresh(&mut self, state: State) {
         self.state = state;
         if self.capture {
@@ -323,6 +342,9 @@ mod tests {
         assert_eq!(state.icon(), Icon::Muted);
         state.voice.server_deaf = true;
         assert_eq!(state.icon(), Icon::Deafened);
+        state.still_icon = true;
+        assert_eq!(state.icon(), Icon::Default);
+        state.still_icon = false;
         state.voice.connected = false;
         assert_eq!(state.icon(), Icon::Unread);
         state.unread = false;
@@ -354,7 +376,11 @@ mod tests {
     fn server_voice_restrictions_disable_menu_actions_and_disconnect_removes_them() {
         let mut state = State::default();
         assert!(!state.allows(Action::Mute));
+        assert!(!state.allows(Action::Camera));
+        assert!(!state.allows(Action::Disconnect));
         state.voice.connected = true;
+        assert!(state.allows(Action::Camera));
+        assert!(state.allows(Action::Disconnect));
         assert!(state.allows(Action::Mute));
         assert!(state.allows(Action::Deafen));
         state.voice.server_mute = true;

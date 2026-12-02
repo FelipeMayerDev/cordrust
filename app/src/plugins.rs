@@ -1,4 +1,4 @@
-//! Built-in plugins: Rust ports of the Vencord and Equicord plugins the owner keeps enabled. Not part of the pinned
+//! Built-in plugins: Rust ports of Vencord and Equicord plugins. Not part of the pinned
 //! client. Each one is a switchable feature with its own settings, listed under the settings sidebar's Gravecord
 //! group (`ui/settings/mods.rs`). Every plugin is off until it is turned on, except the ones whose definition says
 //! otherwise, and the master switch on the Gravecord page turns them all off at once.
@@ -6,33 +6,171 @@
 //! The behaviour follows the original plugins, read in `Vendicated/Vencord` (`src/plugins`) and `Equicord/Equicord`
 //! (`src/equicordplugins`), both GPL-3.0-or-later like gravecord. Each definition names the file it was read from.
 //! The code is a native rewrite: there are no webpack patches, so a Discord update cannot break a port the way it
-//! breaks a JS patch, and the plugins ship and update with the app (see `DECISIONS.md`, "Built-in plugins").
+//! breaks a JS patch, and the plugins ship and update with the app.
 //!
 //! The state is one JSON object in `storage.json` under `plugins`. Code that a plugin changes asks [`on`] at the
 //! place it acts, so a switch takes effect on the next frame without a restart.
 
 mod backup;
 pub(crate) mod better_audio_player;
+pub(crate) mod better_backreading;
 pub(crate) mod better_forwards;
 pub(crate) mod clear_urls;
 pub(crate) mod clip_upload;
+pub(crate) mod cursor_buddy;
 pub(crate) mod custom_rpc;
+pub(crate) mod dearrow;
+pub(crate) mod decor;
+pub(crate) mod equibop_stream_fixes;
 pub(crate) mod experiments;
 mod experiments_table;
 pub(crate) mod fockytv;
+pub(crate) mod gif_maker;
 pub(crate) mod gif_provider;
+pub(crate) mod image_filename;
+pub(crate) mod instant_screenshare;
+pub(crate) mod keep_current_channel;
+pub(crate) mod keyword_notify;
+pub(crate) mod limitless_screenshare;
+pub(crate) mod message_logger_enhanced;
+pub(crate) mod more_user_tags;
+pub(crate) mod outgoing_text;
+pub(crate) mod questify;
 #[cfg(target_os = "linux")]
 pub(crate) mod omarchy_theme;
 pub(crate) mod quoter;
 mod registry;
+pub(crate) mod screen_recorder;
 pub(crate) mod sed_enhanced;
+pub(crate) mod split_large_messages;
 mod state;
+pub(crate) mod streaks;
+pub(crate) mod text_replace;
 pub(crate) mod translate_plus;
+pub(crate) mod voice_message_transcriber;
 pub(crate) mod zip;
 pub(crate) mod zip_preview;
 
+pub(crate) mod add_attachments;
+pub(crate) mod animalese;
+pub(crate) mod at_someone;
+pub(crate) mod auto_zipper;
+pub(crate) mod banners_everywhere;
+pub(crate) mod better_ban_reasons;
+pub(crate) mod better_image_editor;
+pub(crate) mod better_sessions;
+pub(crate) mod channel_badges;
+pub(crate) mod channel_tabs;
+pub(crate) mod clean_channel_name;
+pub(crate) mod client_theme;
+pub(crate) mod collapsible_ui;
+pub(crate) mod command_palette;
+pub(crate) mod content_warning;
+pub(crate) mod custom_folder_icons;
+pub(crate) mod custom_sounds;
+pub(crate) mod custom_status_timeouts;
+pub(crate) mod custom_timestamps;
+pub(crate) mod custom_user_colors;
+pub(crate) mod decode_base64;
+pub(crate) mod discord_dev_banner;
+pub(crate) mod drag_favorite_emotes;
+pub(crate) mod dragify;
+pub(crate) mod equi_tweaks;
+pub(crate) mod export_messages;
+pub(crate) mod fake_profile_themes;
+pub(crate) mod fast_delete_channels;
+pub(crate) mod favorite_anything;
+pub(crate) mod file_upload;
+pub(crate) mod fix_file_extensions;
+pub(crate) mod fix_spotify_embeds;
+pub(crate) mod follow_voice_user;
+pub(crate) mod font_loader;
+pub(crate) mod friend_tags;
+pub(crate) mod friendship_ranks;
+pub(crate) mod ghosted;
+pub(crate) mod gif_collections;
+pub(crate) mod github_repos;
+pub(crate) mod google_that;
+pub(crate) mod hide_messages;
+pub(crate) mod hide_servers;
+pub(crate) mod hop_on;
+pub(crate) mod husk;
+pub(crate) mod i_remember_you;
+pub(crate) mod idle_auto_restart;
+pub(crate) mod ingtoninator;
+pub(crate) mod invisible_chat;
+pub(crate) mod irc_colors;
+pub(crate) mod keyboard_navigation;
+pub(crate) mod keyboard_sounds;
+pub(crate) mod loading_quotes;
+pub(crate) mod login_with_qr;
+pub(crate) mod markdown_tables;
+pub(crate) mod message_burst;
+pub(crate) mod message_colors;
+pub(crate) mod message_latency;
+pub(crate) mod message_links;
+pub(crate) mod more_stickers;
+pub(crate) mod moyai;
+pub(crate) mod music_controls;
+pub(crate) mod music_rich_presence;
+pub(crate) mod new_plugins_manager;
+pub(crate) mod party_mode;
+pub(crate) mod petpet;
+pub(crate) mod picture_in_picture;
+pub(crate) mod polish_wording;
+pub(crate) mod profile_sets;
+pub(crate) mod quick_theme_switcher;
+pub(crate) mod random_voice;
+pub(crate) mod reaction_timestamps;
+pub(crate) mod recent_dm_switcher;
+pub(crate) mod remix_revived;
+pub(crate) mod replace_google_search;
+pub(crate) mod review_db;
+pub(crate) mod rich_magnet_links;
+pub(crate) mod rich_presence;
+pub(crate) mod rpc_editor;
+pub(crate) mod save_favorite_gifs;
+pub(crate) mod scheduled_messages;
+pub(crate) mod sekai_stickers;
+pub(crate) mod sekai_stickers_data;
+pub(crate) mod shiki_codeblocks;
+pub(crate) mod show_me_your_name;
+pub(crate) mod show_message_embeds;
+pub(crate) mod show_roles_in_chat;
+pub(crate) mod show_timeout_duration;
+pub(crate) mod sidebar_chat;
+pub(crate) mod signature;
+pub(crate) mod silence_users;
+pub(crate) mod snowfall;
+pub(crate) mod song_link;
+pub(crate) mod song_spotlight;
+pub(crate) mod sort_friends;
+pub(crate) mod startup_timings;
+pub(crate) mod status_presets;
+pub(crate) mod sticker_blocker;
+pub(crate) mod talk_in_reverse;
+pub(crate) mod timezones;
+pub(crate) mod toast_notifications;
+pub(crate) mod toggle_video_bind;
+pub(crate) mod tone_indicators;
+pub(crate) mod translate_ext;
+pub(crate) mod unit_converter;
+pub(crate) mod unread_count_badge;
+pub(crate) mod url_highlighter;
+pub(crate) mod vc_narrator;
+pub(crate) mod view_raw;
+pub(crate) mod voice_channel_log;
+pub(crate) mod voice_join_messages;
+pub(crate) mod voice_rejoin;
+pub(crate) mod whitelisted_emojis;
+pub(crate) mod wiggly_text;
+pub(crate) mod xs_overlay;
+
 pub(crate) use backup::{Report, export, import};
-pub(crate) use registry::{DEFS, Def, IDLE_SETTINGS, Kind, Origin, SHOWN_WHEN, Setting, def};
+pub(crate) use registry::{
+    DEFS, Def, IDLE_SETTINGS, Kind, ListField, ListFieldKind, Origin, SHOWN_WHEN, Setting, def,
+    default_list_row,
+};
 pub(crate) use state::State;
 
 use std::cell::RefCell;
@@ -45,7 +183,7 @@ const STORAGE_KEY: &str = "plugins";
 fn cell() -> &'static RwLock<State> {
     static CELL: OnceLock<RwLock<State>> = OnceLock::new();
     CELL.get_or_init(|| {
-        // Unit tests never read the owner's storage: they start from the defaults.
+        // Unit tests never read the user's storage: they start from the defaults.
         let saved = if cfg!(test) {
             None
         } else {
@@ -66,8 +204,16 @@ fn cell() -> &'static RwLock<State> {
                 state.set_enabled(def.id, !skipped);
             }
         }
+        sync_globals(&state);
         RwLock::new(state)
     })
+}
+
+/// Plugins that change a setting of a library crate rather than a place in the app set it here, at start and after
+/// every change: DontRoundMyTimestamps (Vencord `src/plugins/dontRoundMyTimestamps`) is
+/// `moment.relativeTimeRounding(Math.floor)` while on, `Math.round` while off.
+fn sync_globals(state: &State) {
+    dc_intl::set_round_down(!bypassed() && state.is_on("DontRoundMyTimestamps"));
 }
 
 /// The reference mode of the plugins-off check (`cargo xtask plugins-off`): with `GRAVECORD_PLUGINS_BYPASS=1` a
@@ -152,6 +298,7 @@ pub(crate) fn update(change: impl FnOnce(&mut State)) {
         return;
     };
     change(&mut state);
+    sync_globals(&state);
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     note("storage:plugins");
     if !cfg!(test) {
@@ -206,8 +353,45 @@ pub(crate) fn outgoing(content: &str) -> String {
     if !bypassed() {
         content = crate::ui::more_commands_outgoing(content);
     }
+    // Unindent's pre-send and pre-edit listeners.
+    if !bypassed() && on("Unindent") {
+        content = outgoing_text::unindent_message(&content);
+    }
     content
 }
+
+/// The text sent for a new message: [`outgoing`], then the plugins that only listen before a send
+/// (`onBeforeMessageSend` alone), in their order: TextReplace, SendTimestamps, WriteUpperCase, PolishWording, Signature.
+pub(crate) fn outgoing_send(content: &str, channel: Option<dc_state::Id>) -> String {
+    let mut content = outgoing(content);
+    content = crate::ui::text_replace_send(&content, channel);
+    if crate::ui::send_timestamps_on() {
+        content = outgoing_text::send_timestamps(&content, chrono::Local::now());
+    }
+    if let Some(blocked) = crate::ui::write_upper_case_words() {
+        content = outgoing_text::write_upper_case(&content, &blocked);
+    }
+    content = crate::ui::polish_wording_send(&content);
+    content = crate::ui::ingtoninator_send(&content);
+    content = crate::ui::signature_send(&content);
+    crate::ui::talk_in_reverse_send(&content)
+}
+
+/// Percent-encode a single URL query component (`application/x-www-form-urlencoded` unreserved bytes).
+pub(crate) fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) use registry::Lit;
 
 #[cfg(test)]
 mod tests {
@@ -218,6 +402,19 @@ mod tests {
         assert!(registry_has("ClearURLs"));
         assert!(!registry_has("ClearURL"));
         assert!(!registry_has(""));
+    }
+
+    #[test]
+    fn dont_round_my_timestamps_floors_relative_times() {
+        // 7.6 years: moment rounds to 8, `Math.floor` keeps 7.
+        let ms = (7.6 * 365.2425 * 864e5) as i64;
+        assert_eq!(dc_intl::humanize_rounded("en", ms, false, false), "8 years");
+        assert_eq!(dc_intl::humanize_rounded("en", ms, false, true), "7 years");
+        // The global itself is left alone here: other tests read relative times in parallel.
+        let mut state = State::default();
+        assert!(!(!bypassed() && state.is_on("DontRoundMyTimestamps")));
+        state.set_enabled("DontRoundMyTimestamps", true);
+        assert!(!bypassed() && state.is_on("DontRoundMyTimestamps"));
     }
 
     #[test]

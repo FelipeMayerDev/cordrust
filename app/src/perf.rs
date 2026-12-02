@@ -4,14 +4,27 @@
 use gpui::RenderImage;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(windows)]
 use windows::Win32::Foundation::{FILETIME, HANDLE};
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+#[cfg(windows)]
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+};
+
+#[cfg(not(windows))]
+mod linux;
+#[cfg(not(windows))]
+pub use linux::{
+    committed, cpu_ms, heap_summary, memory, since_process_start_ms, thread_cpu_ms, thread_times,
+    threads, working_set_report,
 };
 
 /// Milliseconds since the process started when the first messages were in, and when the loading screen was gone.
@@ -194,6 +207,11 @@ pub fn big_allocations() -> Vec<String> {
         rendered
     };
     let _ = INSIDE.try_with(|inside| inside.set(true));
+    // `GRAVECORD_HEAP_DEPTH`: how many frames name a group (6), more to tell apart the callers of a shared helper.
+    let depth = std::env::var("GRAVECORD_HEAP_DEPTH")
+        .ok()
+        .and_then(|depth| depth.parse().ok())
+        .unwrap_or(6);
     let mut groups: std::collections::HashMap<String, (usize, usize)> = Default::default();
     for (size, text) in entries {
         let frames: Vec<&str> = text
@@ -213,9 +231,12 @@ pub fn big_allocations() -> Vec<String> {
                     || frame.starts_with("__rust")
                     || frame.starts_with("<hashbrown::")
                     || frame.starts_with("_RNv")
+                    || frame.starts_with("<indexmap::")
+                    || frame.starts_with("<serde_json::value::")
+                    || frame.starts_with("<[indexmap::")
                     || frame.starts_with("<T as"))
             })
-            .take(6)
+            .take(depth)
             .collect();
         let entry = groups.entry(frames.join(" < ")).or_default();
         entry.0 += size;
@@ -234,6 +255,7 @@ pub fn big_allocations() -> Vec<String> {
 
 /// The working set split by what backs it: the largest mapped modules, files and private memory, as
 /// `megabytes kind name` lines. Tells the process's own memory from what the system libraries and the driver keep.
+#[cfg(windows)]
 pub fn working_set_report() -> Vec<String> {
     use windows::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -350,6 +372,7 @@ pub fn heap() -> (usize, usize) {
 
 /// Committed bytes of the address space by kind: executable images, mapped files and sections, private memory. The
 /// first three are the committed totals; the last is the largest private regions, `size@kind`.
+#[cfg(windows)]
 pub fn committed() -> (u64, u64, u64) {
     use windows::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -463,11 +486,13 @@ pub fn legacy(name: &str) -> bool {
         .any(|item| item == name)
 }
 
+#[cfg(windows)]
 fn ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
 
 /// Milliseconds since this process was created, from the operating system's own creation time.
+#[cfg(windows)]
 pub fn since_process_start_ms() -> u64 {
     let (mut created, mut exit, mut kernel, mut user) = (
         FILETIME::default(),
@@ -499,6 +524,7 @@ pub fn mark(slot: &AtomicU64) {
 }
 
 /// CPU time of the process, kernel and user together, in milliseconds.
+#[cfg(windows)]
 pub fn cpu_ms() -> u64 {
     let (mut created, mut exit, mut kernel, mut user) = (
         FILETIME::default(),
@@ -524,6 +550,7 @@ pub fn cpu_ms() -> u64 {
 
 /// Kernel and user time of the calling thread in milliseconds (the harness runs on the UI thread, so this is the UI
 /// thread's share of `cpu_ms`).
+#[cfg(windows)]
 pub fn thread_cpu_ms() -> u64 {
     let (mut created, mut exit, mut kernel, mut user) = (
         FILETIME::default(),
@@ -548,6 +575,7 @@ pub fn thread_cpu_ms() -> u64 {
 }
 
 /// CPU milliseconds of every thread of the process by thread id, with the name it gave itself (empty when it has none).
+#[cfg(windows)]
 pub fn thread_times() -> std::collections::HashMap<u32, (u64, String)> {
     use windows::Win32::System::Threading::{
         GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
@@ -631,6 +659,7 @@ pub fn threads_report(begin: bool) -> String {
 }
 
 /// Working set, private bytes and the most private bytes the process has had.
+#[cfg(windows)]
 pub fn memory() -> (u64, u64, u64) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -649,6 +678,7 @@ pub fn memory() -> (u64, u64, u64) {
 }
 
 /// Threads in this process.
+#[cfg(windows)]
 pub fn threads() -> usize {
     let process = unsafe { GetCurrentProcessId() };
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
@@ -718,6 +748,7 @@ pub fn summary(samples: &mut [f64], limit: f64) -> String {
 }
 
 /// The heaps of the process: bytes committed and bytes handed out, all heaps together (`HeapSummary`).
+#[cfg(windows)]
 pub fn heap_summary() -> (u64, u64) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};

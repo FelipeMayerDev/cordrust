@@ -30,9 +30,6 @@ pub(super) struct TileMenu;
 const GRAPHIC: &str = "https://cdn.discordapp.com/assets/content/ef7fa86f8c519fe9764867c1ba473ee1939292fddb2c897885aab732e3bd31d2.svg";
 /// The age coachmark's graphic (`image_sYj23M` in stage-ann/stage-live-controls).
 const COACH_ART: &str = "https://cdn.discordapp.com/assets/content/971d3a140aa11a3830346a83266ea28b2f4e586e9b4f02eed4315538f6a9ebbe.svg";
-/// The age notice of the start modal and its link (`ageVerificationNotice_CWLnwx`, stage-ann/stage-start-modal).
-const AGE_NOTICE: &str = "You must confirm you're an adult to speak on Stages. Confirm age";
-const AGE_LINK: &str = "Confirm age";
 /// `maxLength` of the topic field (module 128347).
 const MAX_TOPIC: usize = 120;
 /// `privacy_level` 2: `GUILD_ONLY`, what the modal starts with.
@@ -325,12 +322,6 @@ impl Root {
         [permissions::MANAGE_CHANNELS, MUTE_MEMBERS, MOVE_MEMBERS]
             .into_iter()
             .all(|permission| self.can_in_channel(channel, permission))
-    }
-
-    /// The graphics of the Stage's popovers, asked for when pictures are (`request_images`).
-    pub(super) fn request_stage_art(&mut self) {
-        self.request_image(COACH_ART.to_owned(), COACH_ART.to_owned());
-        self.request_image(GRAPHIC.to_owned(), GRAPHIC.to_owned());
     }
 
     /// The Stage view: the waiting view over its gradient, or the live/pre-start Stage room.
@@ -1384,6 +1375,9 @@ impl Root {
         // 12px radius on #242429 under the blue header gradient (144.6 high), the graphic 144 by 81 32px down, the
         // heading 20px under it, the button 20px under that, 16px of padding.
         let art = self.images.get(COACH_ART).cloned();
+        if art.is_none() {
+            self.images.want(COACH_ART.to_owned(), COACH_ART.to_owned());
+        }
         let coach = (listening && !self.stage_coach_closed).then(|| {
             let coach_left = (stage_w / 2. - 186.).clamp(8., (stage_w - 248.).max(8.));
             div()
@@ -2006,6 +2000,9 @@ impl Root {
         let empty = open.field.read(cx).text().trim().is_empty();
         let over = length > MAX_TOPIC;
         let art = self.images.get(GRAPHIC).cloned();
+        if art.is_none() {
+            self.images.want(GRAPHIC.to_owned(), GRAPHIC.to_owned());
+        }
         let gradient = header_gradient(
             color("--expressive-gradient-purple-start"),
             color("--expressive-gradient-purple-end"),
@@ -2127,17 +2124,31 @@ impl Root {
                     .text_size(px(14.))
                     .line_height(px(18.))
                     .text_color(color("--text-strong"))
-                    .child(gpui::StyledText::new(AGE_NOTICE).with_highlights([(
-                        AGE_NOTICE.len() - AGE_LINK.len()..AGE_NOTICE.len(),
-                        gpui::HighlightStyle {
-                            underline: Some(gpui::UnderlineStyle {
-                                thickness: px(1.),
-                                color: None,
-                                wavy: false,
-                            }),
-                            ..Default::default()
-                        },
-                    )])),
+                    .child({
+                        let runs = dc_intl::format_runs("edpbxy", &[]);
+                        let mut notice = String::new();
+                        let mut highlight = None;
+                        for (part, tag) in runs {
+                            let start = notice.len();
+                            notice.push_str(&part);
+                            if tag.as_deref() == Some("hook") {
+                                highlight = Some(start..notice.len());
+                            }
+                        }
+                        gpui::StyledText::new(notice).with_highlights(highlight.map(|range| {
+                            (
+                                range,
+                                gpui::HighlightStyle {
+                                    underline: Some(gpui::UnderlineStyle {
+                                        thickness: px(1.),
+                                        color: None,
+                                        wavy: false,
+                                    }),
+                                    ..Default::default()
+                                },
+                            )
+                        }))
+                    }),
             );
         // `blockedUsersContainer_CWLnwx` (module 128347): for a Stage not live yet with blocked or ignored people in it,
         // the notice of module 918192.
@@ -2382,6 +2393,9 @@ impl Root {
     pub(super) fn stage_welcome_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let target = self.stage_welcome?;
         let art = self.images.get(GRAPHIC).cloned();
+        if art.is_none() {
+            self.images.want(GRAPHIC.to_owned(), GRAPHIC.to_owned());
+        }
         let gradient = header_gradient(
             color("--expressive-gradient-purple-start"),
             color("--expressive-gradient-purple-end"),

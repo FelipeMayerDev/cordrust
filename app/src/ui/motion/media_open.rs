@@ -1,11 +1,11 @@
 //! Not in the pinned client: the media viewer opens from the picture that was clicked and closes back into it, as in
-//! Discord's native client ("Phoenix", `DECISIONS.md`). The pinned build fades the viewer in over 200 ms with the
+//! Discord's native client ("Phoenix"). The pinned build fades the viewer in over 200 ms with the
 //! scrim on the modal spring (`lightbox.rs`).
 //!
 //! Phoenix's media viewer (`discord-desktop/src/media_viewer/view.rs`) runs one transition, the slot `mv-shared`:
 //! 300 ms with curve 5, `cubic-bezier(.4, 0, .2, 1)` (spec at RVA `0x50f4361`). The picture moves and scales from the
 //! thumbnail's rectangle in the chat to its place in the viewer, and the scrim darkens with it; closing runs it back.
-//! The owner's recording (`photo-open-1316.mp4`, 30 fps) agrees: two openings and one closing fit this curve within
+//! A screen recording of Phoenix (30 fps) agrees: two openings and one closing fit this curve within
 //! 0.03 of the way on average (the closing within 0.013). Under reduced motion it snaps, as Phoenix's driver does.
 
 use super::{Css, Ease, key, value_from};
@@ -50,13 +50,19 @@ pub fn begin(item: &str, source: Option<Bounds<Pixels>>) {
 }
 
 /// The viewer is asked to close while it shows `item`: true when it closes by running back into the thumbnail (the
-/// caller keeps it open until `frame` says it is done), false when it closes at once.
-pub fn begin_close(item: &str, reduced: bool) -> bool {
+/// caller keeps it open until `frame` says it is done), false when it closes at once. `current` is where the
+/// thumbnail is now (the chat may have moved under the viewer); the picture runs back there.
+pub fn begin_close(item: &str, reduced: bool, current: Option<Bounds<Pixels>>) -> bool {
     OPEN.with(|open| {
         let mut open = open.borrow_mut();
         match open.as_mut() {
             Some(state) if !reduced && !state.closing && state.item == item => {
                 state.closing = true;
+                if let Some(current) = current.filter(|current| {
+                    current.size.width > Pixels::ZERO && current.size.height > Pixels::ZERO
+                }) {
+                    state.source = current;
+                }
                 true
             }
             _ => {
@@ -172,7 +178,7 @@ mod tests {
         assert!(middle > 0.5 && middle < 0.9, "{middle}");
         at(300., false);
         assert_eq!(frame("a").map(|f| f.0), Some(1.));
-        assert!(begin_close("a", false));
+        assert!(begin_close("a", false, None));
         at(316., false);
         let (t, _, closing) = frame("a").expect("closing");
         assert!(closing && t == 1.);
@@ -183,16 +189,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_runs_back_to_where_the_thumbnail_is_now() {
+        reset_motion();
+        reset_for_tests();
+        at(0., false);
+        begin("a", Some(thumb()));
+        at(300., false);
+        let moved = Bounds {
+            origin: point(px(100.), px(260.)),
+            size: size(px(200.), px(100.)),
+        };
+        assert!(begin_close("a", false, Some(moved)));
+        at(316., false);
+        assert_eq!(frame("a").map(|f| f.1), Some(moved));
+        let empty = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(0.), px(0.)),
+        };
+        reset_for_tests();
+        begin("b", Some(thumb()));
+        assert!(begin_close("b", false, Some(empty)));
+        assert_eq!(frame("b").map(|f| f.1), Some(thumb()));
+    }
+
+    #[test]
     fn without_a_thumbnail_or_under_reduced_motion_nothing_runs() {
         reset_motion();
         reset_for_tests();
         at(0., false);
         begin("a", None);
         assert_eq!(frame("a"), None);
-        assert!(!begin_close("a", false));
+        assert!(!begin_close("a", false, None));
         begin("b", Some(thumb()));
         assert_eq!(frame("c"), None);
-        assert!(!begin_close("b", true));
+        assert!(!begin_close("b", true, None));
         assert_eq!(frame("b"), None);
         at(0., true);
         begin("d", Some(thumb()));

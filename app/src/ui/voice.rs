@@ -7,7 +7,7 @@ use super::tooltip::{Body, Side, Tip};
 use super::voice_panel::{Popout, Tab};
 use super::voice_user_popout::VoiceUserTarget;
 use super::voice_view::lottie_hover;
-use super::{Root, avatar_source, color};
+use super::{Root, color};
 use crate::net::Request;
 use dc_state::Id;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px};
@@ -35,6 +35,8 @@ pub(crate) struct Call {
     pub stats: super::voice_panel::CallStats,
     /// Our camera is on (`Event::VideoState`), reported as `self_video` in op 4.
     pub camera: bool,
+    pub(super) fockytv_cameras: super::plugin_hooks::fockytv::Cameras,
+    camera_sounds: super::voice_sounds::CameraSounds,
     /// Negotiated DAVE protocol version (`0` when unencrypted / Stage transport-only; `1` once DAVE is active).
     pub dave_version: u16,
     /// The flags each participant's client announced (`RTC_CONNECTION_FLAGS`).
@@ -61,6 +63,10 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    pub(super) fn camera_wanted(&self) -> bool {
+        self.fockytv_cameras.publishing() || self.controls.camera_wanted()
+    }
+
     /// `getUserIds()` is more than this client (module 83942 `c`).
     pub fn has_others(&self, me: Option<Id>) -> bool {
         self.rtc_users.iter().any(|user| Some(*user) != me)
@@ -196,10 +202,12 @@ impl Root {
         let _ = self.requests.send(Request::VoiceState {
             guild,
             channel,
-            // `isSelfMute()`, which holds while Use Voice Activity is missing (module 754712 `tf`).
-            self_mute: self.self_mute || !self.vad.has_permission,
+            // Advertise the same effective mute that the audio engine applies.
+            self_mute: self.engine_mute(),
             self_deaf: self.self_deaf,
-            self_video: self.call.as_ref().is_some_and(|call| call.camera),
+            self_video: self.call.as_ref().is_some_and(|call| {
+                call.camera && !call.fockytv_cameras.publishing()
+            }),
             flags: self.voice_flags(),
         });
     }
@@ -222,6 +230,9 @@ impl Root {
             .is_none_or(|call| call.channel != channel)
             && self.voice_channel_is_full(guild, channel)
         {
+            if self.wait_for_slot_prompt(guild, channel, cx) {
+                return;
+            }
             self.open_voice_alert(super::voice_alerts::VoiceAlert::ChannelFull, cx);
             return;
         }
@@ -251,6 +262,7 @@ impl Root {
             call.controls.disconnect();
             // Nothing of the call that is left goes on in the next one: the streams watched and sent there end.
             self.streams_stop_all(cx);
+            self.instant_screenshare_on_voice_end();
         }
         self.soundboard_stop();
         self.soundboard_echo.set_channel(Some(channel));
@@ -274,6 +286,7 @@ impl Root {
             self.show_call_channel(guild, channel, cx);
         }
         self.sync_dm_call_idle_timer(cx);
+        self.status_while_active_sync(cx);
         cx.notify();
     }
 
@@ -292,6 +305,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild,
             channel,
             controls,
@@ -449,6 +464,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild: 0,
             channel,
             controls: dc_voice::Controls::new(),
@@ -482,6 +499,8 @@ impl Root {
         self.call = Some(Call {
             stats: Default::default(),
             camera: false,
+            fockytv_cameras: Default::default(),
+            camera_sounds: Default::default(),
             guild,
             channel,
             controls: dc_voice::Controls::new(),
@@ -514,7 +533,22 @@ impl Root {
     }
 
     pub(super) fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(ch) = self
+            .call
+            .as_ref()
+            .filter(|call| call.connected)
+            .map(|call| call.channel)
+            && self.exit_sounds_send_before_leave(ch, cx)
+        {
+            self.finish_leave_after_exit_sound(cx);
+            return;
+        }
+        self.finish_leave_voice(cx);
+    }
+
+    pub(super) fn finish_leave_voice(&mut self, cx: &mut Context<Self>) {
         self.voice_left_by_hand(cx);
+        self.voice_rejoin_on_leave();
         self.end_voice(true, cx);
     }
 
@@ -575,6 +609,7 @@ impl Root {
         self.soundboard_stop();
         self.soundboard_echo.set_channel(None);
         self.streams_stop_all(cx);
+        self.instant_screenshare_on_voice_end();
         self.leave_activity_on_call_end(cx);
         // Out of voice, Voice Activity is allowed again (`wA` with no channel).
         self.vad = super::vad_permission::VadState::default();
@@ -591,6 +626,7 @@ impl Root {
             }
             self.voice_call_ended();
         }
+        self.status_while_active_sync(cx);
         // The layout chosen in a call is that call's: the next one starts with its chat, its people and the grid.
         self.dmc.no_chat = false;
         self.vv.members_hidden = false;
@@ -610,7 +646,7 @@ impl Root {
             return;
         }
         let before = (self.self_mute || self.self_deaf, self.self_deaf);
-        self.self_mute = !self.self_mute;
+        self.self_mute = !(self.self_mute || self.self_deaf);
         // Unmuting while deafened undeafens too, as the official toggle does.
         if !self.self_mute {
             self.self_deaf = false;
@@ -642,6 +678,11 @@ impl Root {
             call.controls.set_self_mute(self.engine_mute());
             call.controls.set_self_deaf(self.self_deaf);
             self.send_voice_state(call.guild, Some(call.channel));
+            if self.self_deaf != before.1 {
+                self.vc_narrator_on_self_deaf(self.self_deaf);
+            } else if self.self_mute != before.0 {
+                self.vc_narrator_on_self_mute(self.self_mute);
+            }
         }
         cx.notify();
     }
@@ -766,6 +807,7 @@ impl Root {
                 // Voice always establishes before Go Live streams start (`921747.js` / `225123.js`).
                 self.stream_pending_watch(cx);
                 self.dm_auto_watch(cx);
+                self.instant_screenshare_on_voice_connect(first_connect, cx);
             }
             dc_voice::Event::SpeakingChanged { user_id, speaking } => {
                 // `SPEAKING` of the account itself is activity to `IdleStore` (module 885576).
@@ -940,7 +982,9 @@ impl Root {
                 }
             }
             other => {
-                self.on_video_event(&other);
+                if !self.call.as_ref().is_some_and(|call| call.fockytv_cameras.publishing()) {
+                    self.on_video_event(&other);
+                }
             }
         }
         if sync_idle {
@@ -1029,7 +1073,7 @@ impl Root {
     }
 
     /// The channel as join and leave sounds see it: its kind, and whether it is the server's AFK channel.
-    fn room(&self, guild: Id, channel: Id) -> super::voice_sounds::Room {
+    pub(super) fn room(&self, guild: Id, channel: Id) -> super::voice_sounds::Room {
         let kind = self
             .stores
             .guilds
@@ -1066,6 +1110,32 @@ impl Root {
                 .filter(|user| Some(*user) != me)
                 .collect(),
         )
+    }
+
+    pub(in crate::ui) fn sync_camera_sounds(&mut self) {
+        let (Some(call), Some(me)) = (&self.call, &self.stores.current_user) else {
+            return;
+        };
+        if !call.connected {
+            return;
+        }
+        let scope = (call.guild, call.channel);
+        let silent = self.self_deaf || self.room(call.guild, call.channel).is_silent();
+        let cameras = self.stores.voice_members(call.guild, call.channel)
+            .into_iter()
+            .filter(|state| state.user_id != me.id)
+            .map(|state| (state.user_id, self.camera_badge(state)))
+            .collect();
+        if let Some(call) = &mut self.call {
+            let [off, on] = call.camera_sounds.observe(scope, cameras);
+            if !silent {
+                for (active, play) in [(false, off), (true, on)] {
+                    if play {
+                        crate::sounds::play_event(super::voice_sounds::camera_sound(active));
+                    }
+                }
+            }
+        }
     }
 
     /// Who in the channel of the call goes live (`self_stream`), us included; none outside a call.
@@ -1132,6 +1202,7 @@ impl Root {
         if user == Some(me) {
             return;
         }
+        self.vc_narrator_on_voice_update(before.as_deref(), data);
         if self.rtc_join_sounds() {
             return;
         }
@@ -1437,100 +1508,118 @@ impl Root {
             .into_any_element()
         };
         // Module 483364 chooses the game card before stream metadata; they are one panel.
-        let stream_row =
-            own_stream
-                .as_ref()
-                .filter(|_| self.panel_running_game().is_none())
-                .map(|info| {
-                    let name = info.name.clone().unwrap_or_default();
-                    let stop = self.with_tip(
-                        "voice-stream-stop-tip",
-                        Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
-                        div()
-                            .id("voice-stream-stop")
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(color("--interactive-background-hover")))
-                            .on_click(cx.listener(|this, _, _, cx| this.stream_stop(cx)))
-                            .child(super::icon(
-                                "voice_stream_stop",
-                                20.,
-                                "--interactive-text-default",
-                            )),
-                        cx,
-                    );
+        let stream_row = own_stream
+            .as_ref()
+            .filter(|_| self.panel_running_game().is_none())
+            .map(|info| {
+                let name = info.name.clone().unwrap_or_default();
+                let stop = self.with_tip(
+                    "voice-stream-stop-tip",
+                    Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
                     div()
-                        .ml(px(-1.))
-                        .h(px(57.))
-                        .px(px(12.))
-                        .py(px(12.))
+                        .id("voice-stream-stop")
+                        .size(px(32.))
+                        .rounded(px(8.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .bg(color("--background-surface-high"))
-                        .border_b_1()
-                        .border_color(color("--background-mod-subtle"))
-                        .child(
-                            div()
-                                .relative()
-                                .size(px(32.))
-                                .flex_none()
-                                // `icon_Yjv1d0`: the source's icon, or its first letter on a colour taken from the name.
-                                .child(match info.icon.clone() {
-                                    Some(image) => {
-                                        img(image).size(px(32.)).rounded(px(4.)).into_any_element()
-                                    }
-                                    None => div()
-                                        .size(px(32.))
-                                        .rounded(px(4.))
-                                        .flex()
-                                        .items_start()
-                                        .justify_center()
-                                        .bg(gpui::rgb(source_color(&name)))
-                                        .text_size(px(16.))
-                                        .line_height(px(34.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(color("--white"))
-                                        .child(source_letter(&name))
-                                        .into_any_element(),
-                                })
-                                // `svg-mask-status-screenshare`: the badge's corner is cut out of the icon.
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(16.))
-                                        .top(px(19.))
-                                        .w(px(16.))
-                                        .h(px(13.))
-                                        .rounded_tl(px(4.))
-                                        .bg(color("--background-surface-high")),
-                                )
-                                .child(div().absolute().left(px(19.)).top(px(20.)).child(
-                                    super::icon("voice_member_camera", 14., "--text-strong"),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(16.))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight(500.))
-                                .text_color(color("--text-strong"))
-                                .child(name),
-                        )
-                        .child(stop)
-                });
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
+                        .on_click(cx.listener(|this, _, _, cx| this.stream_stop(cx)))
+                        .child(super::icon(
+                            "voice_stream_stop",
+                            20.,
+                            "--interactive-text-default",
+                        )),
+                    cx,
+                );
+                let icon_box = div()
+                    .relative()
+                    .size(px(32.))
+                    .flex_none()
+                    // `icon_Yjv1d0`: the source's icon, or its first letter on a colour taken from the name.
+                    .child(match info.icon.clone() {
+                        Some(image) => img(image).size(px(32.)).rounded(px(4.)).into_any_element(),
+                        None => div()
+                            .size(px(32.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_start()
+                            .justify_center()
+                            .bg(gpui::rgb(source_color(&name)))
+                            .text_size(px(16.))
+                            .line_height(px(34.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color("--white"))
+                            .child(source_letter(&name))
+                            .into_any_element(),
+                    })
+                    // `svg-mask-status-screenshare`: the badge's corner is cut out of the icon.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(16.))
+                            .top(px(19.))
+                            .w(px(16.))
+                            .h(px(13.))
+                            .rounded_tl(px(4.))
+                            .bg(color("--background-surface-high")),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(19.))
+                            .top(px(20.))
+                            .child(super::icon("voice_member_camera", 14., "--text-strong")),
+                    );
+                let icon_cell = if let Some(tip_text) =
+                    super::plugin_hooks::whos_watching::tooltip_text(&self.stores, &info.viewer_ids)
+                {
+                    self.with_tip(
+                        "whos-watching-icon-tip",
+                        Tip::body(Body::Text(tip_text.into()), Side::Top),
+                        icon_box,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    icon_box.into_any_element()
+                };
+                div()
+                    .ml(px(-1.))
+                    .h(px(57.))
+                    .px(px(12.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .bg(color("--background-surface-high"))
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .child(icon_cell)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(16.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-strong"))
+                            .child(name),
+                    )
+                    .child(stop)
+            });
+        let whos_watching = own_stream
+            .as_ref()
+            .filter(|_| self.panel_running_game().is_none())
+            .and_then(|info| self.whos_watching_panel(&info.viewer_ids, cx));
         Some(
             div()
                 .flex()
                 .flex_col()
                 .children(stream_row)
+                .children(whos_watching)
                 .child(
                     div()
                         // `wrapper_9U6LUN`: a pixel into the panel's border on the left.
@@ -1590,9 +1679,9 @@ impl Root {
                                                         })
                                                         .underline()
                                                         .child(if camera_on {
-                                                            "Video Details"
+                                                            dc_intl::tr("Video Details")
                                                         } else {
-                                                            "Voice Details"
+                                                            dc_intl::tr("Voice Details")
                                                         }),
                                                 ),
                                         )
@@ -1653,7 +1742,8 @@ impl Root {
                                 .child(div().flex_1().child(screen))
                                 .child(div().flex_1().child(activity))
                                 .child(div().flex_1().child(soundboard))
-                        })),
+                        }))
+                        .children(self.vc_panel_settings_section(cx)),
                 )
                 .into_any_element(),
         )
@@ -1687,10 +1777,14 @@ impl Root {
                     .names
                     .get(&app)
                     .cloned()
-                    .unwrap_or_else(|| "Activity".to_owned());
+                    .unwrap_or_else(|| dc_intl::tr("Activity").to_owned());
                 let picture = self.images.get(&format!("shelf-icon:{app}")).cloned();
                 let people = instance.participants.len();
-                let label = if mine { "Leave" } else { "Join" };
+                let label = if mine {
+                    dc_intl::tr("Leave")
+                } else {
+                    dc_intl::tr("Join")
+                };
                 let tone = if mine {
                     "--control-critical-primary-background-default"
                 } else {
@@ -1776,23 +1870,20 @@ impl Root {
         } else {
             "voice-member"
         };
-        self.stores
-            .voice_members(guild, channel)
-            .into_iter()
+        let mut members = self.stores.voice_members(guild, channel);
+        // Stable within each group so starting or stopping a stream preserves join order.
+        members.sort_by_key(|state| !state.self_stream);
+        members.into_iter()
+            .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
             .map(|state| {
-                let user = self
-                    .stores
-                    .users
-                    .get(&state.user_id)
-                    .cloned()
-                    .or_else(|| {
-                        self.stores
-                            .current_user
-                            .clone()
-                            .filter(|user| user.id == state.user_id)
-                    })
-                    .unwrap_or_default();
-                let avatar = self.images.get(&avatar_source(&user).0).cloned();
+                let scope = (guild != 0).then_some(guild);
+                let member_info = scope.and_then(|id| self.stores.members.get(id, state.user_id));
+                let user = self.voice_user_identity(scope, state.user_id);
+                let (key, url) = self.guild_avatar_source_in(&user, scope);
+                let avatar = self.images.get(&key).cloned();
+                if avatar.is_none() {
+                    self.want_image(key, url, cx);
+                }
                 // Module 588224: `mute: isVoiceMuted() || isLocalMute`, `localMute`, `serverMute: mute`,
                 // `deaf: isVoiceDeafened()`, `serverDeaf: deaf`.
                 let local_mute = self
@@ -1814,6 +1905,22 @@ impl Root {
                 // (`plugin_hooks/role_color_everywhere.rs`).
                 let role_look =
                     self.role_color_everywhere(super::plugin_hooks::RolePlace::VoiceUsers, member);
+                let buttons_left = self.voice_member_buttons(
+                    guild,
+                    channel,
+                    &user,
+                    state,
+                    super::plugin_hooks::voice_buttons::ButtonPosition::Left,
+                    cx,
+                );
+                let buttons_right = self.voice_member_buttons(
+                    guild,
+                    channel,
+                    &user,
+                    state,
+                    super::plugin_hooks::voice_buttons::ButtonPosition::Right,
+                    cx,
+                );
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
                     .on_mouse_up(
@@ -1855,6 +1962,8 @@ impl Root {
                         }))
                     })
                     .cursor_pointer()
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
                     .relative()
                     .child({
                         let anchors = self.tip_anchors.clone();
@@ -1930,28 +2039,39 @@ impl Root {
                                     "--channels-default"
                                 }),
                             })
-                            // Not in the pinned client: FockyTV's `[FTV]` right after the name, purple for insider.
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .min_w(px(0.))
-                                    .child(div().min_w(px(0.)).truncate().child(
-                                        match role_look.and_then(|look| look.gradient) {
-                                            Some(colors) => super::role_gradient::name(
-                                                user.display_name().to_owned(),
-                                                colors,
-                                            )
-                                            .into_any_element(),
-                                            None => super::name_styles::name(
-                                                format!("voice-member-name-{}", user.id),
-                                                user.display_name().to_owned(),
-                                                self.name_styles(&user, Some(guild)).as_ref(),
-                                                super::name_styles::Display::Font,
-                                            )
-                                            .into_any_element(),
-                                        },
-                                    ))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child({
+                                                let voice_name = self
+                                                    .smyn_first_name(
+                                                        &user,
+                                                        scope,
+                                                        super::plugin_hooks::show_me_your_name::Place::VoiceChannels,
+                                                    )
+                                                    .or_else(|| member_info.and_then(|member| member.nick.clone()))
+                                                    .unwrap_or_else(|| user.display_name().to_owned());
+                                                match role_look.and_then(|look| look.gradient) {
+                                                    Some(colors) => {
+                                                        super::role_gradient::name(voice_name, colors)
+                                                            .into_any_element()
+                                                    }
+                                                    None => super::name_styles::name(
+                                                        format!("voice-member-name-{}", user.id),
+                                                        voice_name,
+                                                        self.name_styles(&user, scope).as_ref(),
+                                                        super::name_styles::Display::Font,
+                                                    )
+                                                    .into_any_element(),
+                                                }
+                                            }),
+                                    )
                                     .children(
                                         crate::plugins::fockytv::presence_of(&user.username).map(
                                             |insider| {
@@ -1972,6 +2092,7 @@ impl Root {
                             )
                             .children(timer_under),
                     )
+                    .children(buttons_left)
                     // `icons_YUoOxm` (`Kc`, module 293277): the microphone mark, then the headphones mark, 16px in
                     // `--channels-default`, a server's in `--icon-feedback-critical` (`iconServer_YUoOxm`).
                     .children(marks.iter().map(|&(mark, server)| {
@@ -1986,7 +2107,7 @@ impl Root {
                         )
                     }))
                     // `icons_YUoOxm`: the camera, then the red LIVE badge of someone who goes live.
-                    .when(state.self_video, |this| {
+                    .when(self.camera_badge(state), |this| {
                         this.child(super::icon(
                             "voice_member_camera",
                             16.,
@@ -2006,10 +2127,11 @@ impl Root {
                                 .line_height(px(16.))
                                 .font_weight(FontWeight(600.))
                                 .text_color(gpui::rgba(0xffffffff))
-                                .child("LIVE"),
+                                .child(dc_intl::t("dI3q4h").to_uppercase()),
                         )
                     })
                     .children(timer_icon)
+                    .children(buttons_right)
                     .into_any_element()
             })
             .collect()
