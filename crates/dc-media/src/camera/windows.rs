@@ -624,6 +624,14 @@ fn device_link(device: &IMFActivate) -> Option<String> {
 }
 
 pub(super) fn devices() -> Result<Vec<CameraDevice>> {
+    // The UI thread is a single-threaded apartment (gpui's OleInitialize), where the MTA CoInitializeEx of
+    // `Runtime::open` fails with RPC_E_CHANGED_MODE and the list came back empty. List on a thread of our own.
+    std::thread::spawn(list_devices)
+        .join()
+        .unwrap_or_else(|_| Err(UNAVAILABLE.into()))
+}
+
+fn list_devices() -> Result<Vec<CameraDevice>> {
     let _runtime = Runtime::open()?;
     let mf = camera_sources();
     let ds = directshow::devices();
