@@ -247,7 +247,7 @@ fn delimiter(c: char, hash: bool) -> bool {
 /// delimiter after the word to be there already: a mention turns into a void once the word is finished.
 fn raw_at(rest: &str) -> Option<(RawKind, usize)> {
     let first = rest.chars().next()?;
-    let body = &rest[1..];
+    let body = &rest[first.len_utf8()..];
     match first {
         '@' => {
             // `@[^@#]+(?:#0|#\d{4})`, within the line.
@@ -417,6 +417,11 @@ mod tests {
         assert!(raw("`@bob `").is_empty());
         assert_eq!(raw("<@1>@bob "), vec![(4..8, at("bob", None))]);
         assert_eq!(raw("a\n@bob "), vec![(2..6, at("bob", None))]);
+    }
+
+    #[test]
+    fn raw_mentions_skip_multibyte_text_and_keep_byte_ranges() {
+        assert_eq!(raw("´ café 🙂 @bob "), vec![(14..18, at("bob", None))]);
     }
 
     #[test]
