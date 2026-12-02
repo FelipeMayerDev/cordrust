@@ -53,6 +53,29 @@ pub async fn grant(
     if let Some(viewer) = viewer {
         body["viewer"] = viewer.into();
     }
+    request_grant(client, base, body).await
+}
+
+/// `POST {base}/api/livekit/join` as a controller: a token that receives and publishes gamepad data on a live room,
+/// and never media.
+pub async fn grant_controller(
+    client: &reqwest::Client,
+    base: &str,
+    room: &str,
+    viewer: Option<&str>,
+) -> Result<Grant, Refusal> {
+    let mut body = serde_json::json!({ "room": room, "role": "controller" });
+    if let Some(viewer) = viewer {
+        body["viewer"] = viewer.into();
+    }
+    request_grant(client, base, body).await
+}
+
+async fn request_grant(
+    client: &reqwest::Client,
+    base: &str,
+    body: serde_json::Value,
+) -> Result<Grant, Refusal> {
     let url = format!("{}/api/livekit/join", base.trim_end_matches('/'));
     let failed =
         |error: reqwest::Error| Refusal::Failed(Failure::Endpoint(error.without_url().to_string()));
