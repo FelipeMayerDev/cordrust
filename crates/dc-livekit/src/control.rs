@@ -13,10 +13,11 @@ use livekit_protocol::{
     participant_info, signal_request, signal_response,
 };
 use prost::Message;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use str0m::change::SdpPendingOffer;
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::{Event as RtcEvent, Input, Rtc};
-use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
@@ -55,7 +56,7 @@ pub enum ControlEvent {
 
 /// The owner's handle. Dropping it ends the session.
 pub struct ControlSession {
-    outgoing: mpsc::UnboundedSender<Outgoing>,
+    outgoing: mpsc::Sender<Outgoing>,
     _stop: Stop,
 }
 
@@ -69,18 +70,20 @@ impl ControlSession {
     /// Fails once the session has ended or when the payload is too large.
     pub fn send(&self, to: Vec<String>, payload: Vec<u8>) -> Result<(), Failure> {
         if payload.len() > MAX_PAYLOAD {
-            return Err(Failure::Session("the control message is too large".to_owned()));
+            return Err(Failure::Session(
+                "the control message is too large".to_owned(),
+            ));
         }
         self.outgoing
-            .send(Outgoing { to, payload })
-            .map_err(|_| Failure::Session("the control session has ended".to_owned()))
+            .try_send(Outgoing { to, payload })
+            .map_err(|error| Failure::Session(format!("the control message could not be queued: {error}")))
     }
 }
 
 /// Joins the room in the background. The events end with [`ControlEvent::Ended`].
 pub fn start(config: ControlConfig) -> (ControlSession, mpsc::UnboundedReceiver<ControlEvent>) {
     let (stop, stopped) = stop_pair();
-    let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+    let (outgoing, outgoing_rx) = mpsc::channel(16);
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let result = run(&config, outgoing_rx, &events_tx, stopped).await;
@@ -97,7 +100,7 @@ pub fn start(config: ControlConfig) -> (ControlSession, mpsc::UnboundedReceiver<
 
 async fn run(
     config: &ControlConfig,
-    outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    outgoing: mpsc::Receiver<Outgoing>,
     events: &mpsc::UnboundedSender<ControlEvent>,
     mut stopped: Stopped,
 ) -> Result<(), Failure> {
@@ -133,17 +136,23 @@ async fn join(config: &ControlConfig) -> Result<Option<(Signal, JoinResponse)>, 
         }
         Err(Refusal::Failed(failure)) => return Err(failure),
     };
-    let url = signal::signal_url(&config.base_url, &grant.path, &grant.token, true)
+    // The subscriber connection carries data channels. Subscribing to media would ask the server to add
+    // tracks for which the data-only peer has no codecs and trigger a reconnect.
+    let url = signal::signal_url(&config.base_url, &grant.path, &grant.token, false)
         .map_err(Failure::Endpoint)?;
     let (signal, join) = Signal::connect(url).await?;
-    info!(room = config.room, server = join.server_version, "livekit: joined as a controller");
+    info!(
+        room = config.room,
+        server = join.server_version,
+        "livekit: joined as a controller"
+    );
     Ok(Some((signal, join)))
 }
 
 /// One controller's session, from the join to the goodbye.
 async fn session(
     events: &mpsc::UnboundedSender<ControlEvent>,
-    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+    mut outgoing: mpsc::Receiver<Outgoing>,
     signal: &mut Signal,
     join: &JoinResponse,
     stopped: &mut watch::Receiver<bool>,
@@ -153,12 +162,18 @@ async fn session(
         .as_ref()
         .map(|participant| participant.identity.clone())
         .unwrap_or_default();
+    let mut participants = BTreeMap::new();
+    update_participants(&mut participants, &identity, &join.other_participants);
+    let _ = events.send(ControlEvent::Participants(
+        participants.values().cloned().collect(),
+    ));
     let mut subscriber = Peer::open(subscriber_engine(), join).await?;
     let mut publisher = Peer::open(Rtc::builder().build(Instant::now()), join).await?;
     let mut keepalive = Keepalive::new(join);
     let mut sub_events = Vec::new();
     let mut pub_events = Vec::new();
     let mut sub_up = false;
+    let mut sub_candidates_sent = false;
     let mut pub_up = false;
     let mut reliable: Option<ChannelId> = None;
     let mut told_connected = false;
@@ -178,10 +193,13 @@ async fn session(
             .await?;
     }
     connect_by.get_or_insert(Instant::now() + dc_whip::CONNECT_TIMEOUT);
-    publisher.input(Input::Timeout(Instant::now()), &mut pub_events).await?;
+    publisher
+        .input(Input::Timeout(Instant::now()), &mut pub_events)
+        .await?;
 
     let result = loop {
-        let connect_deadline = connect_by.unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
+        let connect_deadline =
+            connect_by.unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
         let wake = publisher
             .wake(pub_up, connect_deadline)
             .min(subscriber.wake(sub_up, connect_deadline));
@@ -195,7 +213,8 @@ async fn session(
                         signal_response::Message::Offer(offer) => {
                             match answer(&mut subscriber.rtc, &offer.sdp) {
                                 Ok(sdp) => {
-                                    let first = connect_by.is_none();
+                                    let first = !sub_candidates_sent;
+                                    sub_candidates_sent = true;
                                     connect_by.get_or_insert(Instant::now() + dc_whip::CONNECT_TIMEOUT);
                                     let mut sent = signal
                                         .send(signal_request::Message::Answer(signal::description("answer", sdp)))
@@ -227,14 +246,8 @@ async fn session(
                             Ok(())
                         }
                         signal_response::Message::Update(update) => {
-                            let others = update
-                                .participants
-                                .iter()
-                                .filter(|p| p.identity != identity)
-                                .filter(|p| p.state() != participant_info::State::Disconnected)
-                                .map(participant)
-                                .collect();
-                            let _ = events.send(ControlEvent::Participants(others));
+                            update_participants(&mut participants, &identity, &update.participants);
+                            let _ = events.send(ControlEvent::Participants(participants.values().cloned().collect()));
                             Ok(())
                         }
                         signal_response::Message::Leave(leave) => break Err(signal::left(&leave)),
@@ -298,9 +311,7 @@ async fn session(
 /// The subscriber connection takes the server's offer, which carries the data channels the server opens for the
 /// controller. Only the data channel is used, so no media codec is enabled.
 fn subscriber_engine() -> Rtc {
-    Rtc::builder()
-        .clear_codecs()
-        .build(Instant::now())
+    Rtc::builder().clear_codecs().build(Instant::now())
 }
 
 /// The publisher's offer: the two data channels LiveKit clients open, `_reliable` (ordered, retransmitted) and
@@ -356,7 +367,7 @@ async fn send(
         .write(true, &bytes)
         .map_err(|error| Failure::Session(error.to_string()))?;
     if !written {
-        debug!("livekit: the control channel's buffer is full; a message was dropped");
+        return Err(Failure::Session("the control channel's buffer is full".to_owned()));
     }
     publisher.drain(events).await
 }
@@ -377,5 +388,63 @@ fn participant(info: &ParticipantInfo) -> Participant {
     Participant {
         identity: info.identity.clone(),
         name: info.name.clone(),
+    }
+}
+
+fn update_participants(
+    people: &mut BTreeMap<String, Participant>,
+    own: &str,
+    updates: &[ParticipantInfo],
+) {
+    for p in updates {
+        if p.identity == own || p.identity.is_empty() {
+            continue;
+        }
+        if p.state() == participant_info::State::Disconnected {
+            people.remove(&p.identity);
+        } else {
+            people.insert(p.identity.clone(), participant(p));
+        }
+    }
+}
+
+#[cfg(test)]
+mod participant_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_updates_preserve_other_members_and_remove_departures() {
+        let info = |id: &str, name: &str, state: participant_info::State| ParticipantInfo {
+            identity: id.into(),
+            name: name.into(),
+            state: state as i32,
+            ..Default::default()
+        };
+        let mut people = BTreeMap::new();
+        update_participants(
+            &mut people,
+            "me",
+            &[
+                info("me", "Self", participant_info::State::Active),
+                info("a", "Alice", participant_info::State::Active),
+                info("b", "Bob", participant_info::State::Active),
+            ],
+        );
+        update_participants(
+            &mut people,
+            "me",
+            &[info("a", "Alicia", participant_info::State::Active)],
+        );
+        assert_eq!(people.len(), 2);
+        assert_eq!(people["a"].name, "Alicia");
+        update_participants(
+            &mut people,
+            "me",
+            &[info("a", "", participant_info::State::Disconnected)],
+        );
+        assert_eq!(
+            people.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["b"]
+        );
     }
 }

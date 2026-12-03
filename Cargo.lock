@@ -2335,6 +2335,7 @@ dependencies = [
 name = "dc-livekit"
 version = "0.0.0"
 dependencies = [
+ "dc-shared-controller",
  "dc-whip",
  "futures-util",
  "livekit-protocol",
@@ -2350,6 +2351,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2449,6 +2451,7 @@ dependencies = [
  "libc",
  "libloading",
  "serde",
+ "sha2 0.10.9",
  "uuid",
 ]
 
@@ -4357,6 +4360,7 @@ dependencies = [
  "dc-proto",
  "dc-release",
  "dc-rpc",
+ "dc-shared-controller",
  "dc-state",
  "dc-tokens",
  "dc-voice",

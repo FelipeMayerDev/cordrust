@@ -47,3 +47,18 @@ estável do host.
    `build-gravecord.sh` aponta para `~/.cache/gravecord-fockytv/libvpx/lib`. No Linux ele usa o libvpx do sistema
    (pkg-config). O libvpx usa as threads Win32 dele (`HAVE_PTHREAD_H 0`), então o exe não depende de DLL nova.
 4. **`openh264` com o nasm baixado.** Sem nasm, ele compilaria sem assembly (mais lento).
+
+## Pass the Controller
+
+Para incluir os runtimes no pacote Windows, execute
+`packaging/windows-gamepad-runtimes.ps1` em um Developer PowerShell do Visual
+Studio. Copie a pasta gerada `app/assets/native/gamepad` para o mesmo caminho
+no checkout de empacotamento, antes de rodar `package-portable.sh`. O Windows
+que hospeda o controle precisa do driver ViGEmBus instalado separadamente.
+No Linux, o anfitrião precisa ter acesso a `/dev/uinput` e o convidado precisa
+do runtime SDL2 para capturar o controle físico.
+
+O recurso exige uma live ativa em um servidor FockyTV que aceite o papel
+`controller`, como o Insider. O anfitrião habilita o gamepad na barra da
+chamada, o espectador solicita ao lado do botão de convite e ambos comparam
+o código antes de o anfitrião autorizar.

@@ -1624,6 +1624,7 @@ impl Root {
             })
             .children(activity_stage.then(|| self.activity_leave_button(cx)))
             .child(self.call_bar(guild, channel, shown, cx))
+            .children(self.shared_controller_panel(cx))
             // Module 394412 in `eventPromptsContainer_9bvEB0`, which fades with the controls.
             .children(self.event_prompts(guild, channel, self.call_idle_t(shown), cx))
             .children(self.voice_menus(channel, width, height, cx))
@@ -3601,6 +3602,7 @@ impl Root {
                         )
                         .into_any_element()
                     }),
+                    self.controller_host_button(cx),
                     Some(
                         div()
                             .id("call-activity-hover")
@@ -3990,7 +3992,9 @@ impl Root {
                                     )
                                 }),
                         )
-                    }),
+                    })
+                    .gap(px(8.))
+                    .children(self.controller_request_button(cx)),
             )
             .child(
                 div()

@@ -660,7 +660,7 @@ impl dc_voice::StreamMirror for Mirror {
 
 /// The client of the session and of its announcements: the one every host that is not Discord's gets
 /// (`dc_http::plain`), and it follows no redirect, as the original's `redirect: "error"`: the key rides on the request.
-fn client() -> reqwest::Client {
+pub(super) fn client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {

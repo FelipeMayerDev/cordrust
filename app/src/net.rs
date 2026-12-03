@@ -499,6 +499,12 @@ pub enum Request {
     PluginFockyTvSound(dc_fockytv::jam::Clip),
     /// Not in the pinned client: watch `room`, a FockyTV live in the call, through its LiveKit into the stream tile
     /// of `key`. Its events come back as [`Update::Stream`], like a Discord stream's; it ends when `controls` stop.
+    PluginFockyTvController {
+        room: String,
+        server: String,
+        name: String,
+        reply: tokio::sync::oneshot::Sender<(dc_livekit::ControlSession, mpsc::UnboundedReceiver<dc_livekit::ControlEvent>)>,
+    },
     PluginFockyTvWatch {
         key: dc_voice::streams::StreamKey,
         room: String,
@@ -1428,6 +1434,7 @@ impl Request {
             Request::GifProvider { .. } => "GifProvider",
             Request::PluginFockyTv { .. } => "PluginFockyTv",
             Request::PluginFockyTvSound(_) => "PluginFockyTvSound",
+            Request::PluginFockyTvController { .. } => "PluginFockyTvController",
             Request::PluginFockyTvWatch { .. } => "PluginFockyTvWatch",
             Request::PluginFockyTvPresence(_) => "PluginFockyTvPresence",
             Request::PluginFockyTvCamera(_) => "PluginFockyTvCamera",
@@ -1578,6 +1585,7 @@ impl Request {
             // assets).
             | Request::PluginFockyTv { .. }
             | Request::PluginFockyTvSound(_)
+            | Request::PluginFockyTvController { .. }
             | Request::PluginFockyTvWatch { .. }
             | Request::PluginFockyTvPresence(_)
             | Request::PluginFockyTvCamera(_)
@@ -3935,6 +3943,13 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             Request::PluginFockyTvCamera(request) => {
                 if !crate::storage::is_capture_run() {
                     fockytv::camera(request, updates.clone());
+                }
+            }
+            Request::PluginFockyTvController { room, server, name, reply } => {
+                if !crate::storage::is_capture_run() {
+                    let _ = reply.send(dc_livekit::start_control(dc_livekit::ControlConfig {
+                        client: fockytv::client(), base_url: server, room, viewer: Some(name),
+                    }));
                 }
             }
             Request::PluginFockyTvWatch {
