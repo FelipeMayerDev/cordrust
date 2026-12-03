@@ -430,6 +430,11 @@ impl StreamControls {
         let _ = state.wait_for(|state| state.stop).await;
     }
 
+    /// Waits for the stream task to release its control receiver.
+    pub async fn connection_closed(&self) {
+        self.state.closed().await;
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.state
             .send_if_modified(|state| std::mem::replace(&mut state.paused, paused) != paused);

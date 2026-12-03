@@ -1982,7 +1982,8 @@ impl Root {
             .child(icon("voice_view_more", 16., "--white"));
         let outside = self.vv.outside;
         let media = self.tile_media_for(person);
-        let video = matches!(media, TileMedia::Video(_));
+        let video =
+            matches!(media, TileMedia::Video(key) if self.video.images.image(&key).is_some());
         let waiting = stream_tile && stream.is_none() && !person.hidden && !person.ended;
         let loading = if stream_tile {
             stream.is_some() && !video
@@ -2367,7 +2368,7 @@ impl Root {
         match person.tile.kind {
             TileKind::Stream => {
                 let key = (user, dc_voice::VideoSource::Stream(user));
-                if self.video.images.image(&key).is_some() && self.video_stream_of(user).is_some() {
+                if self.video_stream_of(user).is_some() {
                     TileMedia::Video(key)
                 } else {
                     TileMedia::None
@@ -2376,11 +2377,7 @@ impl Root {
             TileKind::User => {
                 let key = (user, dc_voice::VideoSource::Camera);
                 if video_tiles::shows_video(&person.tile) {
-                    if self.video.images.image(&key).is_some() {
-                        TileMedia::Video(key)
-                    } else {
-                        TileMedia::None
-                    }
+                    TileMedia::Video(key)
                 } else {
                     TileMedia::Avatar
                 }
@@ -2498,7 +2495,13 @@ impl Root {
                         },
                     )
                     .into_any_element(),
-                None => div().into_any_element(),
+                None => {
+                    self.video_shown(
+                        key,
+                        super::video_tiles::Shown::Contain(layout.tile_width, layout.tile_height),
+                    );
+                    div().into_any_element()
+                }
             },
         }
     }

@@ -2679,7 +2679,9 @@ fn render_rtp_section(
                 ContextKind::Default => dc_voice::VideoSource::Camera,
                 ContextKind::Stream => dc_voice::VideoSource::Stream(uid),
             };
-            let image = root.video.images.image(&(uid, source)).cloned();
+            let key = (uid, source);
+            root.video_shown(key, crate::ui::video_tiles::Shown::Whole);
+            let image = root.video.images.image(&key).cloned();
             if image.is_none() && stream_id.is_none() {
                 return None;
             }

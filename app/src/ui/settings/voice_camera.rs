@@ -24,13 +24,11 @@ use gpui::{
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REPAINT: Duration = Duration::from_millis(100);
+const CAMERA_HEALTH_CHECK: Duration = Duration::from_millis(250);
 
 /// A running Test Video.
 pub(in crate::ui) struct Test {
     camera: Option<Camera>,
-    /// The newest picture the capture thread delivered.
-    latest: Arc<Mutex<Option<Picture>>>,
     image: Option<Arc<RenderImage>>,
     error: Option<String>,
     _task: Task<()>,
@@ -84,7 +82,6 @@ impl Root {
         };
         self.voice.camera.test = Some(Test {
             camera: None,
-            latest: Arc::new(Mutex::new(None)),
             image: render_image(&picture),
             error: None,
             _task: Task::ready(()),
@@ -114,6 +111,8 @@ impl Root {
         let device = chosen(&devices);
         let latest: Arc<Mutex<Option<Picture>>> = Arc::new(Mutex::new(None));
         let sink = latest.clone();
+        let frame_ready = Arc::new(tokio::sync::Notify::new());
+        let wake = frame_ready.clone();
         let task = cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_executor()
@@ -123,6 +122,7 @@ impl Root {
                     }
                     Camera::start(device.as_deref(), move |frame| {
                         *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.preview);
+                        wake.notify_one();
                     })
                 })
                 .await;
@@ -143,29 +143,32 @@ impl Root {
                 return;
             }
             loop {
-                cx.background_executor().timer(REPAINT).await;
-                let picture = this
-                    .update(cx, |root, cx| {
-                        let test = root.voice.camera.test.as_mut()?;
-                        if let Some(camera) = &test.camera
-                            && camera.finished()
-                        {
+                // The capture thread keeps one frame, so a slow conversion always skips to the latest.
+                let _ = futures_util::future::select(
+                    std::pin::pin!(frame_ready.notified()),
+                    std::pin::pin!(cx.background_executor().timer(CAMERA_HEALTH_CHECK)),
+                )
+                .await;
+                let picture = latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some(picture) = picture else {
+                    let alive = this
+                        .update(cx, |root, cx| {
+                            let Some(test) = root.voice.camera.test.as_mut() else {
+                                return false;
+                            };
+                            let Some(camera) = &test.camera else {
+                                return false;
+                            };
+                            if !camera.finished() {
+                                return true;
+                            }
                             test.error = camera.error().or(Some("The camera stopped.".to_owned()));
                             test.camera = None;
                             cx.notify();
-                        }
-                        test.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    })
-                    .ok();
-                let Some(picture) = picture else {
-                    return;
-                };
-                let Some(picture) = picture else {
-                    // No new picture: stop when the test is gone.
-                    if this
-                        .update(cx, |root, _| root.voice.camera.test.is_none())
-                        .unwrap_or(true)
-                    {
+                            false
+                        })
+                        .unwrap_or(false);
+                    if !alive {
                         return;
                     }
                     continue;
@@ -179,12 +182,12 @@ impl Root {
                         let Some(test) = root.voice.camera.test.as_mut() else {
                             return false;
                         };
-                        if let Some(image) = image
-                            && let Some(old) = test.image.replace(image)
-                        {
-                            cx.drop_image(old, None);
+                        if let Some(image) = image {
+                            if let Some(old) = test.image.replace(image) {
+                                cx.drop_image(old, None);
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
                         true
                     })
                     .unwrap_or(false);
@@ -195,7 +198,6 @@ impl Root {
         });
         self.voice.camera.test = Some(Test {
             camera: None,
-            latest,
             image: None,
             error: None,
             _task: task,
@@ -210,7 +212,12 @@ impl Root {
         let in_call = self.call.as_ref().is_some_and(|call| call.camera_wanted());
         let image = if in_call {
             self.stores.current_user.as_ref().and_then(|me| {
-                self.video.images.image(&(me.id, dc_voice::VideoSource::Camera)).cloned()
+                let key = (me.id, dc_voice::VideoSource::Camera);
+                self.video_shown(
+                    key,
+                    crate::ui::video_tiles::Shown::Contain(self.viewport.0, 220.),
+                );
+                self.video.images.image(&key).cloned()
             })
         } else {
             test.and_then(|test| test.image.clone())

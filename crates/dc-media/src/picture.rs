@@ -93,6 +93,39 @@ impl Picture {
             && self.layout.len(self.width, self.height) == Some(self.data.len())
     }
 
+    /// Area-resamples a 4:2:0 picture while its channels are still subsampled.
+    pub fn shrink_yuv(&self, width: u32, height: u32) -> Option<Self> {
+        if self.layout == Layout::Rgba
+            || !self.is_valid()
+            || [self.width, self.height, width, height]
+                .into_iter()
+                .any(|side| side % 2 != 0)
+        {
+            return None;
+        }
+        let (src_w, src_h) = (self.width as usize, self.height as usize);
+        let (dst_w, dst_h) = (width as usize, height as usize);
+        let (luma, chroma) = self.data.split_at(src_w * src_h);
+        let mut data = shrink::<1>(luma, src_w, src_h, dst_w, dst_h)?;
+        let (src_w, src_h) = (src_w / 2, src_h / 2);
+        let (dst_w, dst_h) = (dst_w / 2, dst_h / 2);
+        match self.layout {
+            Layout::Nv12 => data.extend(shrink::<2>(chroma, src_w, src_h, dst_w, dst_h)?),
+            Layout::I420 => {
+                let (u, v) = chroma.split_at(src_w * src_h);
+                data.extend(shrink::<1>(u, src_w, src_h, dst_w, dst_h)?);
+                data.extend(shrink::<1>(v, src_w, src_h, dst_w, dst_h)?);
+            }
+            Layout::Rgba => return None,
+        }
+        Some(Self {
+            width,
+            height,
+            layout: self.layout,
+            data,
+        })
+    }
+
     /// Packed RGBA pixels, or `None` for an invalid picture.
     ///
     /// NV12 and I420 chroma is interpolated bilinearly at each pixel centre with clamped edges, the same taps a GPU
@@ -731,6 +764,18 @@ mod tests {
         assert_eq!(rgba.to_bgra().unwrap(), [3, 2, 1, 255]);
         let mut short = vec![0; 3];
         assert!(rgba.write_bgra(&mut short).is_none());
+    }
+
+    #[test]
+    fn shrinking_yuv_preserves_luma_and_chroma_in_both_layouts() {
+        for layout in [Layout::I420, Layout::Nv12] {
+            let mut picture = flat(4, 4, layout, 80, 90, 240);
+            picture.data[..4].fill(160);
+            let shrunk = picture.shrink_yuv(2, 2).unwrap();
+            assert_eq!(shrunk.layout, layout);
+            assert_eq!(shrunk.data, [120, 120, 80, 80, 90, 240]);
+            assert!(picture.shrink_yuv(1, 2).is_none());
+        }
     }
 
     #[test]

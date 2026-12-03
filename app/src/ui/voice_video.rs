@@ -71,6 +71,8 @@ type Latest = (u64, Arc<dc_media::Picture>, dc_media::Colour);
 pub(super) struct Frames {
     latest: Mutex<HashMap<Key, Latest>>,
     dirty: AtomicBool,
+    /// With no visible preview, capture still replaces the latest picture without waking the UI.
+    quiet: AtomicBool,
     seen: AtomicU64,
     /// Wakes the picture task. A wake with nobody waiting is kept for the next wait, so none is lost.
     wake: tokio::sync::Notify,
@@ -86,7 +88,8 @@ impl Frames {
                 (frame.user, frame.source),
                 (seq, Arc::new(frame.picture), frame.colour),
             );
-        if !self.dirty.swap(true, Ordering::AcqRel) {
+        let was_dirty = self.dirty.swap(true, Ordering::AcqRel);
+        if !was_dirty && !self.quiet.load(Ordering::Acquire) {
             self.wake.notify_one();
         }
     }
@@ -116,9 +119,8 @@ impl Frames {
 
     /// Wakes the picture task as a new picture would.
     fn poke(&self) {
-        if !self.dirty.swap(true, Ordering::AcqRel) {
-            self.wake.notify_one();
-        }
+        self.dirty.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 
     /// A picture arrived since the last call.
@@ -616,20 +618,22 @@ impl Root {
             && !self.call_popped_out()
             && main_window_video_occluded(self.video.main_hwnd);
         self.video.was_paused = pause_all || pause_own;
-        let paused = |key: &Key| {
-            pause_all || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
-        };
         for key in self.video.regrow.take() {
             self.video.images.redo(&key);
         }
         let now = std::time::Instant::now();
-        for (key, seq, picture, colour) in self.video.frames.pending(&mut self.video.images, paused)
-        {
-            let fit = self
-                .video
-                .shown
-                .borrow()
-                .fit(&key, picture.width, picture.height, now);
+        let shown = self.video.shown.borrow();
+        self.video
+            .frames
+            .quiet
+            .store(!shown.has_visible_sources(now), Ordering::Release);
+        let pending = self.video.frames.pending(&mut self.video.images, |key| {
+            pause_all
+                || (pause_own && Some(key.0) == me && key.1 == VideoSource::Stream(key.0))
+                || !shown.visible(key, now)
+        });
+        for (key, seq, picture, colour) in pending {
+            let fit = shown.fit(&key, picture.width, picture.height, now);
             cx.spawn(async move |this, cx| {
                 let image = cx
                     .background_executor()
@@ -665,7 +669,12 @@ impl Root {
         };
         let now = std::time::Instant::now();
         let mut sizes = self.video.shown.borrow_mut();
+        let was_visible = sizes.visible(&key, now);
         sizes.note(key, shown, now);
+        let was_quiet = self.video.frames.quiet.swap(false, Ordering::AcqRel);
+        if !was_visible || was_quiet {
+            self.video.frames.poke();
+        }
         let (Some((width, height)), Some(image)) = (
             self.video.frames.size_of(&key),
             self.video.images.image(&key),
@@ -687,6 +696,7 @@ impl Root {
 
     /// Every image goes back to gpui (the call ended).
     pub(super) fn video_release(&mut self, cx: &mut Context<Self>) {
+        *self.video.shown.borrow_mut() = ShownSizes::default();
         for image in self.video.images.clear() {
             cx.drop_image(image, None);
         }
@@ -1307,6 +1317,42 @@ impl Root {
             .detach();
         }
         "started"
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stop_linux_media_on_quit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = ()> + use<> {
+        self.close_go_live(cx);
+        dc_media::screen::forget_pick();
+        if let Some(call) = &self.call {
+            call.controls.disconnect();
+        }
+        let streams: Vec<_> = self
+            .video
+            .streams
+            .values()
+            .map(|live| {
+                live.controls.stop();
+                live.controls.clone()
+            })
+            .collect();
+        // GPUI gives quit callbacks 200 ms. Give capture a chance to release PipeWire within that budget.
+        let executor = cx.background_executor().clone();
+        async move {
+            if streams.is_empty() {
+                return;
+            }
+            let stopped = futures_util::future::join_all(
+                streams.iter().map(StreamControls::connection_closed),
+            );
+            let _ = futures_util::future::select(
+                std::pin::pin!(stopped),
+                std::pin::pin!(executor.timer(Duration::from_millis(150))),
+            )
+            .await;
+        }
     }
 
     /// The call is left: every stream watched or sent in it ends, and no watch waits for it any more.
@@ -2136,6 +2182,14 @@ mod tests {
                 .await
         });
         assert!(!frames.take_dirty());
+
+        use futures_util::FutureExt as _;
+        frames.quiet.store(true, Ordering::Release);
+        frames.store(frame(1, VideoSource::Stream(1)));
+        assert!(frames.wake.notified().now_or_never().is_none());
+        assert!(frames.latest(1, VideoSource::Stream(1)).is_some());
+        frames.poke();
+        assert!(frames.wake.notified().now_or_never().is_some());
     }
 }
 

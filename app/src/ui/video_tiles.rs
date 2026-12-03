@@ -22,10 +22,10 @@ pub(super) type Key = (u64, VideoSource);
 
 struct Slot<T> {
     image: Option<T>,
-    /// The picture sequence number `image` was made from.
+    /// The last processed sequence, even when the conversion failed.
     shown: u64,
     /// A conversion of a newer picture is running.
-    pending: bool,
+    pending: Option<u64>,
 }
 
 /// The image of every source, with the lifetime rules in one place so they can be tested without a window.
@@ -48,12 +48,12 @@ impl<T> Slots<T> {
         let slot = self.slots.entry(key).or_insert(Slot {
             image: None,
             shown: 0,
-            pending: false,
+            pending: None,
         });
-        if slot.pending || latest <= slot.shown {
+        if slot.pending.is_some() || latest <= slot.shown {
             return false;
         }
-        slot.pending = true;
+        slot.pending = Some(latest);
         true
     }
 
@@ -61,9 +61,12 @@ impl<T> Slots<T> {
     /// back, to be released.
     pub fn finish(&mut self, key: Key, seq: u64, image: Option<T>) -> Option<T> {
         let slot = self.slots.get_mut(&key)?;
-        slot.pending = false;
-        let image = image?;
+        if slot.pending != Some(seq) {
+            return None;
+        }
+        slot.pending = None;
         slot.shown = seq;
+        let image = image?;
         slot.image.replace(image)
     }
 
@@ -101,48 +104,38 @@ impl<T> Slots<T> {
     }
 }
 
-/// A gpui image of a picture: `None` for an invalid one. gpui's atlas wants BGRA, which `Picture::to_bgra` writes in one
-/// banded integer pass (6 ms for a 2560x1440 picture against 92 ms for `to_rgba` plus a byte swap, so a 60 fps stream
-/// is no longer cut to about 11 pictures a second here).
+/// A gpui image at the picture's native size and default colour.
 pub(super) fn render_image(picture: &dc_media::Picture) -> Option<Arc<RenderImage>> {
-    let bgra = picture.to_bgra()?;
-    let buffer = image::RgbaImage::from_raw(picture.width, picture.height, bgra)?;
-    Some(Arc::new(
-        RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
-    ))
+    render_image_fitted(picture, None, dc_media::Colour::default())
 }
 
-/// [`render_image`] for samples in `colour` (what the stream's SPS declares), at most `fit` (width, height) in pixels:
-/// a picture larger than that is converted, then shrunk to
-/// fit by an area average (`dc_media::shrink_packed`) before it reaches the atlas, where the renderer would draw it
-/// smaller with one bilinear tap per screen pixel. Measured on a 2560x1440 stream against the area average of the
-/// original (`dc-media` `quality_of_a_source_stream_drawn_into_smaller_tiles`): drawn at 1920x1080 30.4 dB before,
-/// 37.1 dB shrunk; 1600x900 23.6 and 38.5; 960x540 17.9 and 42.6; at exactly half size both are 41.5.
+/// Converts a picture at the tile's size. Area filtering keeps thin strokes legible in a small screen preview.
 pub(super) fn render_image_fitted(
     picture: &dc_media::Picture,
     fit: Option<(u32, u32)>,
     colour: dc_media::Colour,
 ) -> Option<Arc<RenderImage>> {
-    let bgra = picture.to_bgra_in(colour)?;
     let (width, height) = match fit {
         Some((w, h)) if w < picture.width && h < picture.height => {
             dc_media::fit_size(picture.width, picture.height, w, h)
         }
-        _ => {
-            let buffer = image::RgbaImage::from_raw(picture.width, picture.height, bgra)?;
-            return Some(Arc::new(
-                RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
-            ));
-        }
+        _ => (picture.width, picture.height),
     };
-    let small = dc_media::shrink_packed(
-        &bgra,
-        picture.width as usize,
-        picture.height as usize,
-        width as usize,
-        height as usize,
-    )?;
-    let buffer = image::RgbaImage::from_raw(width, height, small)?;
+    let (width, height, bgra) = if (width, height) == (picture.width, picture.height) {
+        (width, height, picture.to_bgra_in(colour)?)
+    } else if let Some(small) = picture.shrink_yuv(width & !1, height & !1) {
+        (small.width, small.height, small.to_bgra_in(colour)?)
+    } else {
+        let bgra = dc_media::shrink_packed(
+            &picture.to_bgra_in(colour)?,
+            picture.width as usize,
+            picture.height as usize,
+            width as usize,
+            height as usize,
+        )?;
+        (width, height, bgra)
+    };
+    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(
         RenderImage::new(vec![image::Frame::new(buffer)]).transient(),
     ))
@@ -172,6 +165,20 @@ pub(super) struct ShownSizes {
 }
 
 impl ShownSizes {
+    /// Whether a surface asked for any picture recently.
+    pub fn has_visible_sources(&self, now: std::time::Instant) -> bool {
+        self.notes.keys().any(|key| self.visible(key, now))
+    }
+
+    /// Whether a surface asked for the picture recently, even if its first frame is still pending.
+    pub fn visible(&self, key: &Key, now: std::time::Instant) -> bool {
+        self.notes.get(key).is_some_and(|notes| {
+            notes
+                .iter()
+                .any(|(_, at)| now.saturating_duration_since(*at) < SHOWN_FRESH)
+        })
+    }
+
     pub fn note(&mut self, key: Key, shown: Shown, now: std::time::Instant) {
         let notes = self.notes.entry(key).or_default();
         notes.retain(|(_, at)| now.saturating_duration_since(*at) < SHOWN_FRESH);
@@ -410,6 +417,7 @@ mod tests {
         assert!(slots.wanted(key, 2));
         assert_eq!(slots.finish(key, 2, None), None);
         assert_eq!(slots.image(&key), Some(&1));
+        assert!(!slots.wanted(key, 2), "the failing picture is not retried");
         assert!(slots.wanted(key, 3), "the next picture is tried");
     }
 
@@ -535,7 +543,7 @@ mod tests {
         let now = std::time::Instant::now();
         let key = (1, VideoSource::Stream(1));
         let mut sizes = ShownSizes::default();
-        // Nothing noted: whole.
+        assert!(!sizes.visible(&key, now));
         assert_eq!(sizes.fit(&key, 2560, 1440, now), None);
         // A 960x540 tile shrinks a 1440p picture to it.
         sizes.note(key, Shown::Contain(960., 540.), now);
@@ -556,8 +564,12 @@ mod tests {
         let later = now + SHOWN_FRESH;
         let mut sizes = ShownSizes::default();
         sizes.note(key, Shown::Contain(640., 360.), now);
+        assert!(!sizes.visible(&key, later));
         assert_eq!(sizes.fit(&key, 2560, 1440, later), None);
         assert_eq!(sizes.fit(&(2, VideoSource::Camera), 2560, 1440, now), None);
+        sizes.note(key, Shown::Contain(640., 360.), later);
+        assert!(sizes.visible(&key, later));
+        assert_eq!(sizes.fit(&key, 2560, 1440, later), Some((640, 360)));
     }
 
     #[test]

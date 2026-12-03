@@ -1724,7 +1724,12 @@ impl Root {
         // `beforeunload` (module 84046): quitting saves the open channel's text at once.
         cx.on_app_quit(|this, cx| {
             this.flush_draft(cx);
-            async {}
+            #[cfg(target_os = "linux")]
+            let media = this.stop_linux_media_on_quit(cx);
+            async move {
+                #[cfg(target_os = "linux")]
+                media.await;
+            }
         })
         .detach();
         cx.on_release(|this, cx| {

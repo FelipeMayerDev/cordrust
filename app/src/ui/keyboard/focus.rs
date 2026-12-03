@@ -644,14 +644,19 @@ impl Root {
     /// The popups of the call (its tile and bar menus, the soundboard tip, the invite suggestions) where no call is
     /// drawn: the main window shows another page, or the call is in its own window.
     pub(in crate::ui) fn drop_unseen_call_popups(&mut self) {
-        let drawn_here = !self.call_popped_out()
-            && (self.voice_view_open() || self.vv.fullscreen || self.dm_call_shown());
-        if drawn_here {
+        if !self.vv.soundboard_nux_preview
+            && !self.vv.invite_suggestions_open
+            && self.vv.menu.is_none()
+        {
+            return;
+        }
+        let popped_out = self.call_popped_out();
+        if !popped_out && (self.voice_view_open() || self.vv.fullscreen || self.dm_call_shown()) {
             return;
         }
         self.vv.soundboard_nux_preview = false;
         self.vv.invite_suggestions_open = false;
-        if !self.call_popped_out() {
+        if !popped_out {
             self.vv.menu = None;
         }
     }

@@ -869,12 +869,19 @@ pub(crate) async fn run(
                     if let Some(task) = ws_resume_task.take() {
                         task.abort();
                     }
-                    if announced && sending && let Some(sock) = ws.as_mut() {
-                        let _ = text(sock, signal::video(ssrc, None)).await;
+                    // Let desktop capture and audio go before waiting on signaling.
+                    drop(capture.take());
+                    if let Some(task) = capture_task.take() {
+                        task.abort();
                     }
                     log_ws_close("stream", &diag_host, diag_port, connect_started.elapsed().as_millis() as u64, 1000, 0);
                     if let Some(sock) = ws.as_mut() {
-                        let _ = timeout(Duration::from_secs(1), sock.close(None)).await;
+                        let _ = timeout(Duration::from_secs(1), async {
+                            if announced && sending {
+                                let _ = text(sock, signal::video(ssrc, None)).await;
+                            }
+                            let _ = sock.close(None).await;
+                        }).await;
                     }
                     return Ok(DisconnectReason::Requested);
                 }
