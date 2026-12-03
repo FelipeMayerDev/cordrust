@@ -223,6 +223,7 @@ mod fix_youtube_embeds;
 pub(in crate::ui) use fix_youtube_embeds::{
     VideoDescription, toggle_video_description, video_description, youtube_embed_policy,
 };
+pub(super) mod fockytv;
 mod full_search_context;
 pub(in crate::ui) use full_search_context::{full_search_context, full_search_context_items};
 mod full_vc_pfp;
@@ -283,6 +284,8 @@ pub(in crate::ui) use more_user_tags::{
 };
 mod mute_channel_mentions;
 mod new_guild_settings;
+#[cfg(target_os = "linux")]
+pub(crate) mod omarchy_theme;
 mod no_blocked_messages;
 pub(in crate::ui) use no_blocked_messages::on as no_blocked_messages_on;
 mod no_reply_mention;
@@ -381,6 +384,7 @@ pub(in crate::ui) use account_panel::ANCHOR as ACCOUNT_PANEL_ANCHOR;
 pub(in crate::ui) use always_animate::{Part as AnimatePart, always_animate};
 pub(in crate::ui) use download_all::{DOWNLOAD_ALL, download_all};
 
+pub(in crate::ui) use fockytv::soundboard_enabled;
 pub(super) use message_clicks::follow as follow_message_clicks;
 pub(super) use message_peek::Peek;
 pub(in crate::ui) use pin_dms::{

@@ -1353,7 +1353,11 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-muted"))
-                            .child(format!("Based on {}'s {}", def.origin.name(), def.source)),
+                            .child(if def.origin == plugins::Origin::Gravecord {
+                                format!("Source: {}", def.source)
+                            } else {
+                                format!("Based on {}'s {}", def.origin.name(), def.source)
+                            }),
                     )
                     // Vencord's plugin modal names the original's authors; here they follow its source.
                     .child(

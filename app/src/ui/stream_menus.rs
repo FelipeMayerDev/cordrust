@@ -473,10 +473,7 @@ impl Root {
     /// The camera button's chevron: the devices (the chosen one checked) and Video Settings.
     pub(super) fn camera_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let devices = dc_voice::camera_devices();
-        let chosen = crate::storage::get("audio.video_device")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|id| !id.is_empty())
-            .or_else(|| devices.first().map(|device| device.id.clone()));
+        let chosen = super::settings::voice_camera::chosen(&devices);
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, device) in devices.iter().enumerate() {
             let id = device.id.clone();

@@ -140,6 +140,9 @@ gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/
 - **Settings:** plugin ids and setting names are the originals', so an Equicord or Vencord backup imports as it is
   (see [Backup & Restore](#backup--restore)).
 
+**Omarchy (Linux):** Enable **OmarchyTheme** under **Settings > Gravecord > Plugins** to follow the desktop colors
+and light or dark mode without restarting. This does not change account appearance settings.
+
 **Credit:** every port is a rewrite of a Vencord or Equicord plugin and follows its behaviour, so each one is a
 derivative of that plugin and keeps its licence: GPL-3.0-or-later, the same as gravecord. The authors column below
 names the people each original credits in its `authors` field, and [PLUGINS.md](PLUGINS.md) gives the source file
@@ -159,6 +162,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 | Plugin | From | Authors | What it does |
 | - | - | - | - |
+| FockyTV | User plugin | Felipe Mayer | Publishes Go Live and the camera to FockyTV and plays FockyTV streams in calls. |
 | AccountPanelServerProfile | Vencord | Nuckyz, Relitrix | Right-click your account panel to view your profile in the current server. |
 | AddAttachments | Vencord | Lumap | Adds an attach button while editing your own message to upload and append more files. |
 | AltKrispSwitch | Equicord | newwares | The voice panel's noise suppression switch turns suppression off instead of falling back to Standard. |
@@ -503,7 +507,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord is **pre-1.0 and Windows only**. 0.3.0 is its first public release.
+gravecord is **pre-1.0**. This fork is based on Gravecord 0.4.0 and supports Windows and x86_64 Linux.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -524,7 +528,7 @@ gravecord is **pre-1.0 and Windows only**. 0.3.0 is its first public release.
 - **Other UI:**
   - Deep links for invites, gifts and templates are recognised but open nothing yet.
   - There is no screen reader support yet.
-- **Platforms:** macOS and Linux are not supported.
+- **Platforms:** Windows is the primary platform. This fork also builds for x86_64 Linux.
 
 ## Screenshots
 
@@ -599,7 +603,7 @@ Developer and Log Out:
 ### Installer
 
 1. Download `gravecord-setup.exe` from the repository's
-   [Releases](https://github.com/LoreanXavier/gravecord/releases) page.
+   [Releases](https://github.com/FelipeMayerDev/gravecord-fockytv/releases) page.
 2. Run it. It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\gravecord` by default.
    - **Change** picks another folder.
    - The desktop shortcut is optional.
@@ -626,7 +630,7 @@ development builds never replace themselves.
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > Gravecord > Updates.
 - **Where it looks:** GitHub's REST API, without signing in.
-  - Stable channel: `https://api.github.com/repos/LoreanXavier/gravecord/releases/latest`. Pre-releases are ignored.
+  - Stable channel: `https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
 - **What a release must contain:** one asset, `gravecord-setup.exe`. The app takes the asset's SHA-256 digest from
   GitHub's answer. An unchanged release answers `304 Not Modified`, so hourly checks stay far inside GitHub's limit for
@@ -688,15 +692,15 @@ Run `target\release\gravecord.exe` from the repository root, so it finds `app\as
 
 **Linux (experimental, [#2](https://github.com/LoreanXavier/gravecord/issues/2))**
 
-The workspace builds on x86_64 Linux and the app has run there under X11; Wayland and Vulkan rendering, which gpui
-supports, are not tested yet. Screen sharing, the camera,
-the tray, system-wide keybinds, the overlay, game clips and web content (Activities, embedded players) are not
-available there yet. On Ubuntu 24.04:
+On x86_64 Linux, the desktop portal selects screens and windows, GStreamer captures the PipeWire stream,
+PulseAudio provides application audio, and V4L2 provides camera capture. FockyTV uses these capture paths for
+its LiveKit streams. On Ubuntu 24.04:
 
 ```bash
 sudo apt-get install build-essential clang libclang-dev cmake nasm pkg-config libxkbcommon-dev \
   libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev libasound2-dev libdbus-1-dev \
-  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev
+  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev libvpx-dev libpulse-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-pipewire
 RUSTUP_TOOLCHAIN=1.98.1 cargo build --release -p gravecord
 ```
 
@@ -775,6 +779,7 @@ xtask/            Rust tooling (cargo xtask)
 tools/            Node and Python scripts for extraction and captures
 tests/            parity maps, fixtures, drift and plugins-off scenarios
 patches/          the patch applied to GPUI
+tools/cross/      the Windows cross-build from Linux and the AppImage (see its README.md)
 docs/             installer notes and screenshots
 ```
 

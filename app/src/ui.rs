@@ -289,6 +289,8 @@ mod pins;
 mod plaintext_extensions;
 mod play_time;
 pub(crate) mod plugin_hooks;
+#[cfg(target_os = "linux")]
+pub(crate) use plugin_hooks::omarchy_theme::stop as stop_omarchy_theme;
 mod poll;
 mod popout_roles;
 mod profile;
@@ -545,6 +547,8 @@ struct Prepared {
     /// Whether the pointer was over the window at the last frame.
     window_hovered: Option<bool>,
     live_activities: Option<LiveActivitiesKey>,
+    #[cfg(target_os = "linux")]
+    omarchy_generation: usize,
 }
 
 /// Whether a step keyed by `now` has anything new to read since it last ran at `last`.
@@ -600,10 +604,16 @@ fn desaturated(colour: Rgba, factor: f32) -> Rgba {
 pub(crate) fn color(name: &str) -> Rgba {
     // Not in the pinned client: a plugin's colour scope (MessageLogger's deleted text, `plugin_hooks/message_logger.rs`).
     let name = plugin_hooks::scoped_token(name).unwrap_or(name);
+    let theme = theme();
+    #[cfg(target_os = "linux")]
+    let desktop = || plugin_hooks::omarchy_theme::overlay(name, theme);
+    #[cfg(not(target_os = "linux"))]
+    let desktop = || None;
     let colour = settings::client_theme::overlay(name)
-        .or_else(|| plugin_hooks::client_theme::overlay(name, theme()))
-        .or_else(|| settings::client_theme::high_contrast(name, theme()))
-        .unwrap_or_else(|| rgba(theme().color(name)));
+        .or_else(|| plugin_hooks::client_theme::overlay(name, theme))
+        .or_else(desktop)
+        .or_else(|| settings::client_theme::high_contrast(name, theme))
+        .unwrap_or_else(|| rgba(theme.color(name)));
     let factor = saturation();
     if factor < 1. {
         desaturated(colour, factor)
@@ -2610,6 +2620,32 @@ impl Root {
             Update::NotificationClicked(channel) => self.open_notification_channel(channel, cx),
             Update::Tray(action) => self.tray_action(action, cx),
             Update::Updater => cx.notify(),
+            // Not in the pinned client: what became of FockyTV's live of a Go Live of ours.
+            Update::PluginFockyTv(notice) => self.plugin_fockytv_notify(*notice, cx),
+            Update::PluginFockyTvFell => self.stream_stop(cx),
+            Update::PluginFockyTvLives(added) => {
+                self.fockytv_live_start_sound(&added);
+                self.fockytv_sync_cameras();
+                cx.notify();
+            }
+            Update::PluginFockyTvCamera { generation, result } => {
+                self.fockytv_camera_result(generation, result);
+                cx.notify();
+            }
+            Update::PluginFockyTvCameraEnded { owner, generation } => {
+                self.fockytv_camera_ended(owner, generation);
+                cx.notify();
+            }
+            Update::PluginFockyTvViewers { channel, before, after } => {
+                self.fockytv_publisher_viewer_sound(channel, before, after);
+            }
+            Update::PluginFockyTvPresence => cx.notify(),
+            // Not in the pinned client: a sound of FockyTV's live watch room, addressed to us.
+            Update::PluginFockyTvSound {
+                sound_id,
+                volume,
+                from,
+            } => self.plugin_fockytv_sound(sound_id, volume, from, cx),
             Update::SpotifySocket { account, connected } => {
                 self.stores
                     .spotify
@@ -2751,7 +2787,15 @@ impl Root {
                 self.better_backreading_on_dispatch(&name, &data);
                 self.unread_notice_event(&name, &data);
                 match name.as_str() {
-                    "READY" => crate::start_trace::took("dur_ready_dispatch", dispatching),
+                    "READY" => {
+                        crate::start_trace::took("dur_ready_dispatch", dispatching);
+                        // Not in the pinned client: FockyTV's `[FTV]` presence poll, as the user READY named.
+                        if let Some(me) = self.stores.current_user.as_ref() {
+                            let _ = self
+                                .requests
+                                .send(crate::net::Request::PluginFockyTvPresence(me.username.clone()));
+                        }
+                    }
                     "READY_SUPPLEMENTAL" => {
                         crate::start_trace::took("dur_supp_dispatch", dispatching)
                     }
@@ -2992,6 +3036,7 @@ impl Root {
                 if name == "VOICE_STATE_UPDATE" {
                     let (others, streamers) = voice_before.unwrap_or_default();
                     self.after_voice_state(others, streamers, &data);
+                    self.fockytv_sync_cameras();
                     self.dm_auto_watch(cx);
                     let vcl_guild = data["guild_id"]
                         .as_str()
@@ -16980,7 +17025,27 @@ impl Render for Root {
         if !regions::is_cached(regions::Kind::Messages) || self.hovered.is_none() {
             hover_bar::begin_frame();
         }
+        #[cfg(target_os = "linux")]
+        plugin_hooks::omarchy_theme::observe(cx);
         self.sync_client_theme();
+        #[cfg(target_os = "linux")]
+        let omarchy_generation = {
+            let generation = plugin_hooks::omarchy_theme::generation();
+            if self.prepared.omarchy_generation != generation {
+                self.prepared.omarchy_generation = generation;
+                let editors = std::iter::once(&self.composer)
+                    .chain(self.editing.as_ref().map(|(_, editor)| editor));
+                for editor in editors {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_style(editor_style());
+                        cx.notify();
+                    });
+                }
+            }
+            generation
+        };
+        #[cfg(not(target_os = "linux"))]
+        let omarchy_generation = 0_usize;
         self.ui_scale.set(window.scale_factor());
         self.account_form_focus(window, cx);
         self.focus_new_dialog(window, cx);
@@ -17162,6 +17227,7 @@ impl Render for Root {
                     settings::client_theme::active().map(|swatch| swatch.name),
                     settings::client_theme::previewing(),
                     settings::client_theme::generation(),
+                    omarchy_generation,
                     self.pref_index(settings::prefs::TIME_FORMAT, 0),
                     dc_intl::generation(),
                     self.combined_sidebar_width().to_bits(),

@@ -233,3 +233,53 @@ mod tests {
         );
     }
 }
+
+/// Hyprland has no minimize (it ignores `set_minimized`), so close to tray parks the window on a
+/// special workspace nobody shows; elsewhere the compositor's minimize takes it off screen.
+// ponytail: hyprctl subprocess per hide/show; a native unmap in gpui_linux would cover every compositor.
+pub(crate) fn hide_window(window: &mut gpui::Window) {
+    let pid = std::process::id();
+    if !hypr_dispatch(
+        &format!(r#"hl.dsp.window.move({{ window = "pid:{pid}", workspace = "special:gravecord", follow = false }})"#),
+        &format!("movetoworkspacesilent special:gravecord,pid:{pid}"),
+    ) {
+        window.minimize_window();
+    }
+}
+
+/// Brings a window `hide_window` parked back to the workspace in view (no-op off Hyprland).
+pub(crate) fn show_window() {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let Some(workspace) = std::process::Command::new("hyprctl")
+        .args(["activeworkspace", "-j"])
+        .output()
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .and_then(|value| value["id"].as_i64())
+    else {
+        return;
+    };
+    let pid = std::process::id();
+    hypr_dispatch(
+        &format!(r#"hl.dsp.window.move({{ window = "pid:{pid}", workspace = "{workspace}", follow = false }})"#),
+        &format!("movetoworkspacesilent {workspace},pid:{pid}"),
+    );
+    hypr_dispatch(
+        &format!(r#"hl.dsp.focus({{ window = "pid:{pid}" }})"#),
+        &format!("focuswindow pid:{pid}"),
+    );
+}
+
+/// One dispatch, in the Lua syntax of current Hyprland, falling back to the classic one.
+fn hypr_dispatch(lua: &str, classic: &str) -> bool {
+    let run = |args: Vec<&str>| {
+        std::process::Command::new("hyprctl")
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout.starts_with(b"ok"))
+    };
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && (run(vec!["dispatch", lua]) || run(["dispatch"].into_iter().chain(classic.split(' ')).collect()))
+}

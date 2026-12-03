@@ -8,6 +8,10 @@ publish.workspace = true
 # Adapted from Serein's discord-voice and platform crates (MIT OR Apache-2.0). The OS calls live
 # in the `#![allow(unsafe_code)]` modules under camera/, screen/, encode/ and decode/, so everything else stays safe.
 
+[build-dependencies]
+# Finds the system libvpx for the VP8 decoder; see build.rs.
+pkg-config = "0.3"
+
 [features]
 # Simulated devices for the call simulator (crates/dc-callsim): test pictures instead of cameras and screens.
 sim = []

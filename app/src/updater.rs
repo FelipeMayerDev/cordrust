@@ -40,11 +40,10 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// The stable channel's feed for the workspace's repository, as [`Channel::feed`] builds it: `update.json` of the
-/// latest release. `GRAVECORD_UPDATE_FEED` or the `update.feed` storage key replace the channel's feed.
+/// The stable channel's default GitHub release feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/LoreanXavier/gravecord/releases/latest";
+    "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest";
 /// The renderer checks again every hour (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).

@@ -1279,7 +1279,7 @@ impl Root {
             .stores
             .voice_members(guild, channel)
             .iter()
-            .any(|state| state.user_id == user && state.self_video)
+            .any(|state| state.user_id == user && self.camera_in_voice_state(state))
             || (me && self.call.as_ref().is_some_and(|call| call.camera));
         // Module 628983: a server's voice call is NO_CHAT, a DM's NORMAL until its chat is hidden or it goes Full Screen.
         let wide = guild != 0 || self.vv.fullscreen || self.dm_call_chat_hidden();

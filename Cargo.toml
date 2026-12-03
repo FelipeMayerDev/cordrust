@@ -7,7 +7,7 @@ exclude = ["vendor"]
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-repository = "https://github.com/LoreanXavier/gravecord"
+repository = "https://github.com/FelipeMayerDev/gravecord-fockytv"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -73,12 +73,19 @@ realfft = "3"
 url = "2"
 unicode-normalization = "0.1"
 zeroize = "1.8"
+# WebRTC for the WHIP publisher (crates/dc-whip). str0m is sans-io and takes its cryptography by feature; the RustCrypto
+# backend keeps the tree free of OpenSSL and of aws-lc's C build, which the default backend would bring.
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+# The machine's interface addresses: the host candidates of a P2P answer (crates/dc-whip).
+if-addrs = "0.15"
 dc-auth = { path = "crates/dc-auth" }
 dc-detect = { path = "crates/dc-detect" }
+dc-fockytv = { path = "crates/dc-fockytv" }
 dc-gateway = { path = "crates/dc-gateway" }
 dc-clips = { path = "crates/dc-clips" }
 dc-hotkey = { path = "crates/dc-hotkey" }
 dc-intl = { path = "crates/dc-intl" }
+dc-livekit = { path = "crates/dc-livekit" }
 dc-markdown = { path = "crates/dc-markdown" }
 dc-overlay = { path = "crates/dc-overlay" }
 dc-state = { path = "crates/dc-state" }
@@ -90,6 +97,7 @@ dc-rpc = { path = "crates/dc-rpc" }
 dc-voice = { path = "crates/dc-voice" }
 dc-webhost = { path = "crates/dc-webhost" }
 dc-webauthn = { path = "crates/dc-webauthn" }
+dc-whip = { path = "crates/dc-whip" }
 dc-winaudio = { path = "crates/dc-winaudio" }
 
 [profile.dev]

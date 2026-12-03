@@ -24,6 +24,7 @@ pub(crate) mod decor;
 pub(crate) mod equibop_stream_fixes;
 pub(crate) mod experiments;
 mod experiments_table;
+pub(crate) mod fockytv;
 pub(crate) mod gif_maker;
 pub(crate) mod gif_provider;
 pub(crate) mod image_filename;
@@ -35,6 +36,8 @@ pub(crate) mod message_logger_enhanced;
 pub(crate) mod more_user_tags;
 pub(crate) mod outgoing_text;
 pub(crate) mod questify;
+#[cfg(target_os = "linux")]
+pub(crate) mod omarchy_theme;
 pub(crate) mod quoter;
 mod registry;
 pub(crate) mod screen_recorder;

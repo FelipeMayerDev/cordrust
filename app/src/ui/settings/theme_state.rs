@@ -252,7 +252,7 @@ fn update(change: impl FnOnce(&mut ThemeState)) {
 }
 
 /// What the last frame applied, so a change of any input is applied once.
-type Applied = (Pick, bool, Option<CustomTheme>);
+type Applied = (Pick, bool, Option<CustomTheme>, Option<Theme>);
 static APPLIED: Mutex<Option<Applied>> = Mutex::new(None);
 
 impl Root {
@@ -313,12 +313,18 @@ impl Root {
             let held = self.stores.custom_theme();
             update(|next| next.account_custom = held);
         }
+        #[cfg(target_os = "linux")]
+        let desktop = crate::ui::plugin_hooks::omarchy_theme::light()
+            .map(|light| if light { Theme::Light } else { Theme::Darker });
+        #[cfg(not(target_os = "linux"))]
+        let desktop = None;
         let wanted = self.theme_wanted();
         let custom = self.custom_wanted();
         let key = (
             wanted,
             self.premium() == dc_state::premium::PremiumType::None,
             custom.clone(),
+            desktop,
         );
         let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
         if applied.as_ref() == Some(&key) {
@@ -326,6 +332,11 @@ impl Root {
         }
         *applied = Some(key);
         drop(applied);
+        if let Some(theme) = desktop {
+            crate::ui::set_theme(theme);
+            super::client_theme::show_preset(None);
+            return;
+        }
         crate::ui::set_theme(wanted.palette());
         match custom
             .as_ref()

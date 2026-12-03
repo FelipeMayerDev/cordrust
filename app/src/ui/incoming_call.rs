@@ -537,11 +537,7 @@ impl Root {
                                 .child(super::voice_view::spinner())
                         }))
                         .children(picture.map(|image| {
-                            div().absolute().inset_0().child(
-                                gpui::img(image)
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
+                            div().absolute().inset_0().child(super::video_tiles::camera_frame(image))
                         }))
                         .children(preview.then(|| {
                             div().absolute().top_0().left_0().right_0().h(px(84.)).bg(

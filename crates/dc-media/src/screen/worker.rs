@@ -351,6 +351,7 @@ fn run(
     started: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let _unthrottled = crate::throttle::Guard::acquire();
+    let _gpu = crate::throttle::GpuPriority::acquire();
     let (frames_send, frames) = mpsc::sync_channel::<Frame>(1);
     let gate = state.clone();
     let want = move || {

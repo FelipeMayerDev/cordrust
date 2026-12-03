@@ -3,7 +3,7 @@ use crate::storage;
 use gpui::{Image, ImageFormat};
 use std::{path::Path, sync::Arc};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IconSet {
     #[default]
     Gravecord,

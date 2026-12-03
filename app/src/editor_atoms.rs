@@ -468,6 +468,11 @@ mod tests {
     }
 
     #[test]
+    fn raw_mentions_skip_multibyte_text_and_keep_byte_ranges() {
+        assert_eq!(raw("´ café 🙂 @bob "), vec![(14..18, at("bob", None))]);
+    }
+
+    #[test]
     fn an_unresolved_match_is_skipped_and_a_resolved_one_becomes_its_token() {
         let found = raw_mentions("@nobody @bob ", |kind| match kind {
             RawKind::At { name, .. } if name == "bob" => Some("<@7>".into()),

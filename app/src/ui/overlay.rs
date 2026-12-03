@@ -2602,7 +2602,7 @@ impl Root {
                     server_mute: state.mute || state.suppress,
                     deaf: state.self_deaf,
                     server_deaf: state.deaf,
-                    video: state.self_video,
+                    video: self.camera_badge(state),
                     current: Some(state.user_id) == me,
                 },
             ));

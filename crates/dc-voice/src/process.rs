@@ -205,7 +205,7 @@ enum ToDeep {
 /// the call; until it is ready the microphone goes through unchanged.
 struct Deep {
     send: mpsc::SyncSender<ToDeep>,
-    receive: mpsc::Receiver<(u64, Frame)>,
+    receive: mpsc::Receiver<(u64, Option<Frame>)>,
     ready: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     sequence: u64,
@@ -282,7 +282,7 @@ impl Deep {
                 let params = df::tract::RuntimeParams::default_with_ch(1).with_atten_lim(18.0);
                 // The bundled DeepFilterNet 3 model (`default-model`); a bad archive panics here, which drops the
                 // channels and leaves the microphone as it is.
-                let mut model =
+                let pristine =
                     match df::tract::DfTract::new(df::tract::DfParams::default(), &params) {
                         Ok(model) => model,
                         Err(error) => {
@@ -291,20 +291,32 @@ impl Deep {
                             return;
                         }
                     };
-                let model_delay = model.fft_size.saturating_sub(model.hop_size)
-                    + model.lookahead * model.hop_size;
+                let model_delay = pristine.fft_size.saturating_sub(pristine.hop_size)
+                    + pristine.lookahead * pristine.hop_size;
+                let mut model = pristine.clone();
+                let latency_frames = model_delay.div_ceil(BLOCK * 2);
+                let mut warmup = latency_frames;
+                let mut next = 1;
                 thread_delay.store(model_delay as u32, Ordering::Release);
                 // A restart starts again from this copy. `DfTract::init` refills the noisy-spectrum history without
                 // emptying it, so each restart made the model read that history 50 ms further back (5 hops) while the
                 // rest of its output stayed current: after a few unmutes the voice went out twice, a lagging copy
                 // under the current one. A copy also restarts the recurrent and STFT state, which `init` keeps.
-                let fresh = model.clone();
                 thread_ready.store(true, Ordering::Release);
                 // The worker dropping its end ends the thread.
                 while let Ok(message) = frames.recv() {
                     match message {
-                        ToDeep::Reset => model = fresh.clone(),
+                        ToDeep::Reset => {
+                            model = pristine.clone();
+                            warmup = latency_frames;
+                        }
                         ToDeep::Frame(sequence, mut frame) => {
+                            if sequence != next {
+                                model = pristine.clone();
+                                warmup = latency_frames;
+                            }
+                            next = sequence.wrapping_add(1);
+                            let mut complete = true;
                             for block in frame.as_chunks_mut::<BLOCK>().0 {
                                 let mut output = [0.0; BLOCK];
                                 let noisy = ndarray::ArrayView2::from_shape((1, BLOCK), &*block);
@@ -314,6 +326,7 @@ impl Deep {
                                     match model.process(noisy, enhanced) {
                                         Ok(_) => block.copy_from_slice(&output),
                                         Err(error) => {
+                                            complete = false;
                                             debug!(
                                                 "DeepFilterNet could not process a block: {error}"
                                             )
@@ -321,7 +334,14 @@ impl Deep {
                                     }
                                 }
                             }
-                            if results.send((sequence, frame)).is_err() {
+                            let filtered = (complete && warmup == 0).then_some(frame);
+                            warmup = warmup.saturating_sub(1);
+                            if !complete {
+                                next = sequence;
+                            }
+                            if let Err(mpsc::TrySendError::Disconnected(_)) =
+                                results.try_send((sequence, filtered))
+                            {
                                 return;
                             }
                         }
@@ -407,7 +427,7 @@ impl Deep {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.receive.recv_timeout(left) {
                 // A frame that came back too late for its turn is dropped.
-                Ok((sequence, done)) if sequence == self.sequence => return Some(done),
+                Ok((sequence, done)) if sequence == self.sequence => return done,
                 Ok(_) => continue,
                 Err(_) => {
                     debug!("DeepFilterNet fell behind; using level-matched microphone audio");

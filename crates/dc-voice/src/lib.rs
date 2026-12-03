@@ -95,7 +95,7 @@ pub mod voice_player;
 pub mod voice_recorder;
 pub mod voice_wave;
 pub use stream_conn::{StreamEvent, StreamSource, ended_locally};
-pub use video::{RemoteFrame, VideoHub, VideoSink, VideoSource};
+pub use video::{ExternalStream, RemoteFrame, VideoHub, VideoSink, VideoSource};
 
 pub use audio::{
     Prefs, Preview, default_input_device, default_output_device, input_devices, output_devices,
@@ -371,9 +371,32 @@ pub fn camera_devices() -> Vec<dc_media::camera::CameraDevice> {
     dc_media::camera::devices().unwrap_or_default()
 }
 
+/// A second consumer of what a Go Live sender makes, beside the Discord stream: every picture the capture encodes
+/// and every Opus packet of its sound, as they are made. gravecord's FockyTV plugin mirrors a share to its own server
+/// through one; the stream itself does not know that.
+///
+/// `video` is called on the capture's thread and the rest on the stream's loop, and each must return at once: a
+/// mirror that is behind drops what it cannot take, and asks for a keyframe when it has.
+pub trait StreamMirror: Send + Sync {
+    /// One encoded picture, as the encoder made it.
+    fn video(&self, frame: &dc_media::EncodedFrame);
+    /// One Opus packet of the share's sound: 20 ms of stereo, before any encryption.
+    fn opus(&self, packet: &[u8]);
+    /// Takes the mirror's request for the next picture the encoder makes to be a keyframe.
+    fn take_keyframe_request(&self) -> bool;
+    /// Takes the mirror's request for a picture of the share as a thumbnail, the kind Discord's previews are.
+    fn take_preview_request(&self) -> bool;
+    /// The thumbnail that was asked for: a JPEG that fits 512 x 288, as the previews Discord is shown.
+    fn preview(&self, jpeg: Vec<u8>);
+}
+
 /// Handle of one stream connection (see [`connect_stream`]).
 #[derive(Clone)]
-pub struct StreamControls(Arc<watch::Sender<stream_conn::StreamControlState>>);
+pub struct StreamControls {
+    state: Arc<watch::Sender<stream_conn::StreamControlState>>,
+    /// What else the sender feeds, from its next connection on ([`StreamControls::set_mirror`]).
+    mirror: Arc<std::sync::Mutex<Option<Arc<dyn StreamMirror>>>>,
+}
 impl Default for StreamControls {
     fn default() -> Self {
         Self::new()
@@ -382,42 +405,71 @@ impl Default for StreamControls {
 impl StreamControls {
     /// Previews are on, the default of `audio.stream_previews`.
     pub fn new() -> Self {
-        Self(Arc::new(
-            watch::channel(stream_conn::StreamControlState {
-                stop: false,
-                paused: false,
-                previews: true,
-            })
-            .0,
-        ))
+        Self {
+            state: Arc::new(
+                watch::channel(stream_conn::StreamControlState {
+                    stop: false,
+                    paused: false,
+                    previews: true,
+                })
+                .0,
+            ),
+            mirror: Arc::new(std::sync::Mutex::new(None)),
+        }
     }
     /// Ends the stream connection. The main gateway's `STREAM_DELETE` (op 19) is separate.
     pub fn stop(&self) {
-        self.0
+        self.state
             .send_if_modified(|state| !std::mem::replace(&mut state.stop, true));
     }
     /// A sender stops sending media while paused.
+    /// Resolves once [`Self::stop`] was called: what a stream fed from outside this crate (a FockyTV live watched
+    /// through `ExternalStream`) waits on to end with its tile.
+    pub async fn stopped(&self) {
+        let mut state = self.state.subscribe();
+        let _ = state.wait_for(|state| state.stop).await;
+    }
+
     pub fn set_paused(&self, paused: bool) {
-        self.0
+        self.state
             .send_if_modified(|state| std::mem::replace(&mut state.paused, paused) != paused);
     }
     /// Whether the sender uploads previews (`audio.stream_previews`).
     pub fn set_previews(&self, previews: bool) {
-        self.0
+        self.state
             .send_if_modified(|state| std::mem::replace(&mut state.previews, previews) != previews);
     }
+    /// What else the sender feeds. Taken when the stream's next connection starts, so it has to be set before the
+    /// one it is meant for.
+    pub fn set_mirror(&self, mirror: Option<Arc<dyn StreamMirror>>) {
+        *self
+            .mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mirror;
+    }
+    /// The mirror, if one was set.
+    pub fn mirror(&self) -> Option<Arc<dyn StreamMirror>> {
+        self.mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
     /// Ends the connection these controls drive and returns controls for its replacement, paused and previews as
-    /// they were (the stream moved to another server).
+    /// they were (the stream moved to another server), and with the same mirror: what the sender feeds elsewhere
+    /// does not start over with Discord.
     pub fn renew(&self) -> Self {
-        let current = *self.0.borrow();
+        let current = *self.state.borrow();
         self.stop();
-        Self(Arc::new(
-            watch::channel(stream_conn::StreamControlState {
-                stop: false,
-                ..current
-            })
-            .0,
-        ))
+        Self {
+            state: Arc::new(
+                watch::channel(stream_conn::StreamControlState {
+                    stop: false,
+                    ..current
+                })
+                .0,
+            ),
+            mirror: Arc::clone(&self.mirror),
+        }
     }
 }
 
@@ -546,7 +598,8 @@ pub fn connect(
 
 /// Starts the second voice connection of a Go Live stream on the current tokio runtime: as the sender with
 /// `source`, or as a watcher with `None`. The stream's key, role, endpoint and token come from a
-/// [`streams::Tracker`]. Pictures and audio of a watched stream reach `hub`.
+/// [`streams::Tracker`]. Pictures and audio of a watched stream reach `hub`. A sender also feeds the controls' mirror
+/// ([`StreamControls::set_mirror`]), if one was set.
 pub fn connect_stream(
     join: streams::StreamJoin,
     source: Option<StreamSource>,
@@ -555,17 +608,46 @@ pub fn connect_stream(
 ) -> (JoinHandle<()>, mpsc::UnboundedReceiver<StreamEvent>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (events, receiver) = mpsc::unbounded_channel();
-    let state = controls.0.subscribe();
+    let state = controls.state.subscribe();
+    let mirror = controls.mirror();
     let hub = hub.clone();
     let session_events = events.clone();
     let task = tokio::spawn(async move {
         let _priority = dc_media::throttle::ConnectedPriority::acquire();
         let result = clock::isolated("dc-voice-stream", move || {
-            stream_conn::run(join, source, state, hub, session_events)
+            stream_conn::run(join, source, state, mirror, hub, session_events)
         })
         .await;
         let reason = result.unwrap_or_else(DisconnectReason::Failed);
         tracing::info!(?reason, "stream connection ended");
+        let _ = events.send(StreamEvent::Ended { reason });
+    });
+    (task, receiver)
+}
+
+/// A Go Live share that never touches Discord's stream connection: `source` is captured and encoded as
+/// [`connect_stream`] would, and every picture and Opus packet goes to the mirror of `controls` (set it first). Our own
+/// tile shows the share as `owner`'s stream. Events: [`StreamEvent::Connected`] once the capture runs,
+/// [`StreamEvent::Live`] (no privacy code) at its first keyframe, then [`StreamEvent::Ended`], whose reason is
+/// [`ended_locally`] when the capture ended, a screen capture could not start or the controls stopped. Never a
+/// preview: there is no Discord stream to upload one to.
+pub fn share_locally(
+    source: StreamSource,
+    owner: u64,
+    hub: &VideoHub,
+    controls: &StreamControls,
+) -> (JoinHandle<()>, mpsc::UnboundedReceiver<StreamEvent>) {
+    let (events, receiver) = mpsc::unbounded_channel();
+    let state = controls.state.subscribe();
+    let mirror = controls.mirror();
+    let hub = hub.clone();
+    let task = tokio::spawn(async move {
+        let _priority = dc_media::throttle::ConnectedPriority::acquire();
+        let audio = mpsc::channel(32);
+        let result =
+            stream_conn::share_locally(source, owner, state, mirror, hub, audio, &events).await;
+        let reason = result.unwrap_or_else(DisconnectReason::Failed);
+        tracing::info!(?reason, "local share ended");
         let _ = events.send(StreamEvent::Ended { reason });
     });
     (task, receiver)

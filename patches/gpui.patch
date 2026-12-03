@@ -7225,3 +7225,88 @@ index 5d8415a..32ed292 100644
          self.state
              .renderer
              .borrow_mut()
+diff --git c/crates/gpui_linux/src/linux/wayland/window.rs w/crates/gpui_linux/src/linux/wayland/window.rs
+index 6647a8e..e2e2804 100644
+--- c/crates/gpui_linux/src/linux/wayland/window.rs
++++ w/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -36,6 +36,7 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+ use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+ use gpui::{
+     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
++    MouseButton,
+     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
+@@ -59,6 +60,7 @@ pub(crate) struct Callbacks {
+     display_changed: Option<Box<dyn FnMut()>>,
+     should_close: Option<Box<dyn FnMut() -> bool>>,
+     close: Option<Box<dyn FnOnce()>>,
++    hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+     appearance_changed: Option<Box<dyn FnMut()>>,
+     button_layout_changed: Option<Box<dyn FnMut()>>,
+ }
+@@ -1585,6 +1587,54 @@ impl WaylandWindowStatePtr {
+         if self.is_blocked() {
+             return;
+         }
++        // The window's own controls (the app marks their regions with `window_control_area`): a
++        // primary press over one of them is the platform's business and does not reach the
++        // elements, which carry no click handlers for it.
++        if let PlatformInput::MouseDown(mouse) = &input
++            && mouse.button == MouseButton::Left
++            && let Some(area) = self
++                .callbacks
++                .borrow_mut()
++                .hit_test_window_control
++                .as_mut()
++                .and_then(|test| test())
++        {
++            match area {
++                WindowControlArea::Close => {
++                    let mut callbacks = self.callbacks.borrow_mut();
++                    let should_close = callbacks.should_close.take();
++                    drop(callbacks);
++                    let closes = match should_close {
++                        Some(mut should_close) => {
++                            let closes = (should_close)();
++                            self.callbacks.borrow_mut().should_close = Some(should_close);
++                            closes
++                        }
++                        None => true,
++                    };
++                    if closes {
++                        self.close();
++                    }
++                }
++                WindowControlArea::Min => {
++                    if let Some(toplevel) = self.toplevel() {
++                        toplevel.set_minimized();
++                    }
++                }
++                WindowControlArea::Max => {
++                    let state = self.state.borrow();
++                    if let Some(toplevel) = state.surface_state.toplevel() {
++                        if state.maximized {
++                            toplevel.unset_maximized();
++                        } else {
++                            toplevel.set_maximized();
++                        }
++                    }
++                }
++                _ => {}
++            }
++            return;
++        }
+         let callback = self.callbacks.borrow_mut().input.take();
+         if let Some(mut fun) = callback {
+             let result = fun(input.clone());
+@@ -2010,7 +2060,8 @@ impl PlatformWindow for WaylandWindow {
+         self.0.callbacks.borrow_mut().close = Some(callback);
+     }
+
+-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++        self.0.callbacks.borrow_mut().hit_test_window_control = Some(callback);
+     }
+
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

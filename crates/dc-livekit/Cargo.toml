@@ -1,0 +1,30 @@
+[package]
+name = "dc-livekit"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# A minimal LiveKit client: publishing one H.264 video track and one Opus audio track to a room, or watching a room's
+# tracks, over LiveKit's own signaling (protobuf on a WebSocket) and a sans-io WebRTC peer (str0m, as dc-whip).
+
+[dependencies]
+dc-whip.workspace = true
+futures-util.workspace = true
+livekit-protocol = "0.9"
+# livekit-protocol's messages are prost's, at its version.
+prost = "0.14"
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+str0m.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The integration test prints what the sessions and str0m did when DC_LIVEKIT_LOG is set.
+tracing-subscriber.workspace = true
+# The integration test encodes its test pattern with gravecord's software encoder.
+openh264.workspace = true

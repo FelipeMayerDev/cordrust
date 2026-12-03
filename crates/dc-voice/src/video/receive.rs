@@ -11,7 +11,7 @@ use crate::{
     rtp::{self, H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, Rtp},
     transport_cc::TransportFeedback,
 };
-use dc_media::decode::{DecodeError, Decoder};
+use dc_media::decode::{Codec, DecodeError, Decoder};
 use std::{
     collections::HashMap,
     sync::{
@@ -36,7 +36,7 @@ const MAX_HELD: usize = 32;
 const HOLD_STEP: Duration = Duration::from_millis(10);
 /// A source that wants a keyframe is asked again this often while none comes (libwebrtc's video receive stream:
 /// `max_wait_for_keyframe`, 200 ms).
-const PLI_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const PLI_INTERVAL: Duration = Duration::from_millis(200);
 /// Audio sources a connection keeps reception statistics for; a new one replaces the longest silent.
 const MAX_AUDIO_SOURCES: usize = 64;
 /// A decoder that failed to start is not tried again for this long.
@@ -669,6 +669,8 @@ pub(crate) enum Offer {
 pub(crate) struct Decoders {
     hub: VideoHub,
     kind: fn(u64) -> VideoSource,
+    /// What the decoders it starts take: H.264 from Discord, either codec from a FockyTV live (`external.rs`).
+    pub(super) codec: Codec,
     slots: HashMap<u64, Slot>,
     failed: HashMap<u64, Instant>,
 }
@@ -678,6 +680,7 @@ impl Decoders {
         Self {
             hub,
             kind,
+            codec: Codec::H264,
             slots: HashMap::new(),
             failed: HashMap::new(),
         }
@@ -764,12 +767,17 @@ impl Decoders {
         let stats = Arc::new(DecoderStats::default());
         let decoder_stats = Arc::clone(&stats);
         let (started_send, started) = mpsc::sync_channel::<bool>(1);
+        let codec = self.codec;
         let thread = std::thread::Builder::new()
             .name("dc-voice-decode".into())
             .spawn(move || {
                 let _unthrottled = dc_media::throttle::Guard::acquire();
                 let waiter = dc_media::throttle::Waiter::new();
-                let mut decoder = match Decoder::new() {
+                let decoder = match codec {
+                    Codec::H264 => Decoder::new(),
+                    Codec::Vp8 => Decoder::vp8(),
+                };
+                let mut decoder = match decoder {
                     Ok(decoder) => {
                         *decoder_stats
                             .backend
@@ -831,7 +839,7 @@ impl Decoders {
                                 .height
                                 .store(picture.height, Ordering::Relaxed);
                             decoder_stats.frames_decoded.fetch_add(1, Ordering::Relaxed);
-                            if super::h264_has_idr(&job.data) {
+                            if codec.is_keyframe(&job.data) {
                                 decoder_stats
                                     .keyframes_decoded
                                     .fetch_add(1, Ordering::Relaxed);

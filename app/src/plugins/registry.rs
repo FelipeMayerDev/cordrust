@@ -346,6 +346,21 @@ impl Setting {
     }
 }
 
+/// FockyTV's `liveStyle` options, from `dc_fockytv::LIVE_STYLES`: the label shown and the id stored.
+const fn style_options(
+    styles: &[(&'static str, &'static str)],
+) -> [(&'static str, Lit); dc_fockytv::LIVE_STYLES.len()] {
+    let mut out = [("", Lit::Str("")); dc_fockytv::LIVE_STYLES.len()];
+    let mut index = 0;
+    while index < styles.len() {
+        out[index] = (styles[index].1, Lit::Str(styles[index].0));
+        index += 1;
+    }
+    out
+}
+
+const LIVE_STYLES: &[(&str, Lit)] = &style_options(dc_fockytv::LIVE_STYLES);
+
 /// Whole numbers are kept as integers, as the original settings store them.
 fn number_value(number: f64) -> Value {
     if number.fract() == 0. && number.abs() < 1e15 {
@@ -359,6 +374,7 @@ fn number_value(number: f64) -> Value {
 pub(crate) enum Origin {
     Vencord,
     Equicord,
+    Gravecord,
 }
 
 impl Origin {
@@ -366,6 +382,7 @@ impl Origin {
         match self {
             Origin::Vencord => "Vencord",
             Origin::Equicord => "Equicord",
+            Origin::Gravecord => "Gravecord",
         }
     }
 }
@@ -5735,6 +5752,55 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
+        id: "FockyTV",
+        name: "FockyTV",
+        description: "Your Go Live goes to the FockyTV server instead of Discord (as the Vencord plugin does), its bot posts in the voice channel, and the FockyTV lives of the call show and play here",
+        origin: Origin::Vencord,
+        source: "userplugins/fockytv/index.tsx",
+        authors: &["Felipe Mayer"],
+        // On out of the box, on the insider server with P2P, as its owner asked (29/11).
+        default_on: true,
+        settings: &[
+            Setting {
+                key: "updateBranch",
+                label: "Server",
+                description: "The FockyTV server your live goes to: main is fockytv.felipemayer.com.br, insider is fockytv-insider.felipemayer.com.br.",
+                kind: Kind::Select {
+                    options: &[
+                        ("main · estável", Lit::Str("main")),
+                        ("insider · experimental", Lit::Str("insider")),
+                    ],
+                    // This build goes with the insider server, as its owner asked.
+                    default: 1,
+                },
+            },
+            Setting {
+                key: "liveStyle",
+                label: "Live style",
+                description: "The look of your live's badge and avatar ring, as other plugins' users see it.",
+                kind: Kind::Select {
+                    options: LIVE_STYLES,
+                    default: dc_fockytv::DEFAULT_LIVE_STYLE_INDEX,
+                },
+            },
+            Setting {
+                key: "liveTitle",
+                label: "Live title",
+                description: "The title in the voice channel's announcement (empty: \"Live de <your name>\"). What is shared shows under it.",
+                kind: Kind::Text {
+                    default: "",
+                    max_len: 100,
+                },
+            },
+            Setting {
+                key: "p2p",
+                label: "P2P",
+                description: "Até 3 espectadores recebem sua live direto de você, sem passar pelo servidor. Os outros, o site e quem não conectar direto continuam pelo servidor.",
+                kind: Kind::Switch { default: true },
+            },
+        ],
+    },
+    Def {
         id: "FollowVoiceUser",
         name: "FollowVoiceUser",
         description: "Follow a friend in voice chat.",
@@ -9054,6 +9120,17 @@ pub(crate) const DEFS: &[Def] = &[
                 kind: Kind::Switch { default: false },
             },
         ],
+    },
+    #[cfg(target_os = "linux")]
+    Def {
+        id: "OmarchyTheme",
+        name: "OmarchyTheme",
+        description: "Follow Omarchy's active colors and light or dark mode as the desktop theme changes.",
+        origin: Origin::Gravecord,
+        source: "app/src/plugins/omarchy_theme.rs",
+        authors: &["Felipe Mayer"],
+        default_on: false,
+        settings: &[],
     },
     Def {
         id: "OpenInApp",
@@ -14587,16 +14664,15 @@ pub(crate) const DEFS: &[Def] = &[
 
 #[cfg(test)]
 mod tests {
-    /// A fresh install has the plugins' master switch on and exactly one plugin on: MessageClickActions
-    /// (double-click to edit). Everything else starts as the pinned client.
+    /// A fresh install enables FockyTV and MessageClickActions (double-click to edit).
     #[test]
-    fn only_message_click_actions_is_on_by_default() {
+    fn fockytv_and_message_click_actions_are_on_by_default() {
         let on: Vec<&str> = DEFS
             .iter()
             .filter(|def| def.default_on)
             .map(|def| def.id)
             .collect();
-        assert_eq!(on, ["MessageClickActions"]);
+        assert_eq!(on, ["FockyTV", "MessageClickActions"]);
     }
 
     use super::*;

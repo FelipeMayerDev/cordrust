@@ -287,7 +287,8 @@ impl Root {
             .stores
             .voice_members(call.guild, call.channel)
             .into_iter()
-            .filter(|state| state.self_video && !super::call_menus::video_disabled(state.user_id))
+            .filter(|state| self.camera_in_voice_state(state)
+                && !super::call_menus::video_disabled(state.user_id))
             .map(|state| state.user_id)
             .collect();
         if streams.is_empty() && cameras.is_empty() {
@@ -699,6 +700,9 @@ impl Root {
         self.video_pip.drawn_at.set(Some((x, y)));
         // The picture, or the person's 80px avatar (module 806911 renders the video component's avatar fallback).
         let content = match picture {
+            Some(picture) if matches!(on_screen, OnScreen::Camera(_)) => {
+                super::video_tiles::camera_frame(picture).into_any_element()
+            }
             Some(picture) => img(picture)
                 .size_full()
                 .rounded(px(8.))

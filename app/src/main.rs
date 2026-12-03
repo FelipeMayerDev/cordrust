@@ -399,6 +399,16 @@ async fn open_link_when_ready(
 }
 
 fn main() -> std::process::ExitCode {
+    // glibc gives each contending thread its own 64 MiB malloc arena and keeps freed memory in them; with the tokio
+    // and gpui worker pools that held ~110 MB idle. Two arenas (what MALLOC_ARENA_MAX=2 does), set before any thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_ARENA_MAX: i32 = -8;
+        unsafe { mallopt(M_ARENA_MAX, 2) };
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

@@ -15,6 +15,17 @@ fn attributes(target: &str) -> Vec<(&str, &str)> {
     vec![("application", APPLICATION), ("target", target)]
 }
 
+/// The fork's previous Secret Service backend used rust-keyring's entry attributes.
+fn legacy_attributes(target: &str) -> Option<Vec<(&str, &str)>> {
+    let (service, _) = target.split_once('/')?;
+    (service == super::SERVICE).then_some(vec![
+        ("application", "rust-keyring"),
+        ("service", super::SERVICE),
+        ("target", "default"),
+        ("username", target),
+    ])
+}
+
 /// `None`: no Secret Service on this session bus (or no session bus at all).
 fn keyring() -> Option<oo7::Keyring> {
     futures_lite::future::block_on(oo7::Keyring::new()).ok()
@@ -29,10 +40,18 @@ pub fn read(target: &str) -> Result<Option<Vec<u8>>, CredentialError> {
             .unlock()
             .await
             .map_err(|_| CredentialError::Unavailable)?;
-        let items = keyring
+        let mut items = keyring
             .search_items(&attributes(target))
             .await
             .map_err(|_| CredentialError::Unavailable)?;
+        if items.is_empty()
+            && let Some(legacy) = legacy_attributes(target)
+        {
+            items = keyring
+                .search_items(&legacy)
+                .await
+                .map_err(|_| CredentialError::Unavailable)?;
+        }
         let Some(item) = items.into_iter().next() else {
             return Ok(None);
         };
@@ -80,6 +99,12 @@ pub fn delete(target: &str) -> Result<(), CredentialError> {
             .unlock()
             .await
             .map_err(|_| CredentialError::Unavailable)?;
+        if let Some(legacy) = legacy_attributes(target) {
+            keyring
+                .delete(&legacy)
+                .await
+                .map_err(|_| CredentialError::Unavailable)?;
+        }
         keyring
             .delete(&attributes(target))
             .await

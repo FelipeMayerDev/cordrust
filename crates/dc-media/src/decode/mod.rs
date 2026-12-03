@@ -1,5 +1,6 @@
 //! H.264 decoding of Annex B access units: the Windows Media Foundation decoder (`CLSID_MSH264DecoderMFT`, on its
-//! multi-threaded CPU path: see `mf.rs` for why not DXVA) first, openh264 when that is missing or fails to start.
+//! multi-threaded CPU path: see `mf.rs` for why not DXVA) first, openh264 when that is missing or fails to start. VP8
+//! frames go to libvpx (`vp8.rs`), behind the same [`Decoder`].
 //!
 //! No threads live in here and nothing is shared: one [`Decoder`] per remote source, driven by whichever thread the
 //! caller picks. The hardware path keeps COM state on the thread that made it, so a `Decoder` is not `Send`; make it on
@@ -71,6 +72,7 @@ impl VodConfig {
         }
     }
 }
+mod vp8;
 
 /// Pictures larger than this many pixels are refused: a corrupt stream must not make the decoder allocate gigabytes.
 pub const MAX_PICTURE_PIXELS: usize = 7680 * 4320;
@@ -78,6 +80,23 @@ pub const MAX_PICTURE_PIXELS: usize = 7680 * 4320;
 pub const VOD_MAX_REORDER: usize = 16;
 
 pub use crate::encode::Backend;
+
+/// What a [`Decoder`] takes: H.264 access units in Annex B form, or whole VP8 frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Vp8,
+}
+
+impl Codec {
+    /// Whether a decoder can start from this access unit or frame.
+    pub fn is_keyframe(self, data: &[u8]) -> bool {
+        match self {
+            Self::H264 => h264::is_keyframe(data),
+            Self::Vp8 => vp8::is_keyframe(data),
+        }
+    }
+}
 
 /// Why an access unit produced nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -97,6 +116,7 @@ enum Inner {
     #[cfg(windows)]
     Hardware(mf::Decoder),
     Software(openh264::decoder::Decoder),
+    Vp8(vp8::Vp8),
 }
 
 #[derive(Debug)]
@@ -177,6 +197,7 @@ impl VodReorder {
 
 pub struct Decoder {
     inner: Option<Inner>,
+    codec: Codec,
     backend: Backend,
     vod: bool,
     reorder: VodReorder,
@@ -214,6 +235,14 @@ impl Decoder {
         Ok(Self::with(Inner::software_vod()?, Backend::Software, true))
     }
 
+    /// libvpx's VP8 decoder. Live only: [`Decoder::decode`] takes whole frames.
+    pub fn vp8() -> Result<Self> {
+        Ok(Self {
+            codec: Codec::Vp8,
+            ..Self::with(Inner::Vp8(vp8::Vp8::new()?), Backend::Software, false)
+        })
+    }
+
     /// The Media Foundation decoder only; an error where it cannot start.
     pub fn hardware() -> Result<Self> {
         #[cfg(windows)]
@@ -245,6 +274,7 @@ impl Decoder {
     fn with(inner: Inner, backend: Backend, vod: bool) -> Self {
         Self {
             inner: Some(inner),
+            codec: Codec::H264,
             backend,
             vod,
             reorder: VodReorder::new(if vod { VOD_MAX_REORDER } else { 0 }),
@@ -269,8 +299,8 @@ impl Decoder {
         self.needs_keyframe
     }
 
-    /// Feeds one access unit. `Ok(None)` when the decoder is still buffering. NV12 from the hardware path and I420 from
-    /// openh264, tightly packed; colour is BT.601 limited range either way.
+    /// Feeds one access unit (one frame for VP8). `Ok(None)` when the decoder is still buffering. NV12 from the hardware
+    /// path and I420 from openh264 and libvpx, tightly packed; colour is BT.601 limited range in every case.
     pub fn decode(
         &mut self,
         access_unit: &[u8],
@@ -278,7 +308,7 @@ impl Decoder {
         if access_unit.is_empty() || access_unit.len() > h264::MAX_ACCESS_UNIT {
             return Err(DecodeError::Invalid);
         }
-        let keyframe = h264::is_keyframe(access_unit);
+        let keyframe = self.codec.is_keyframe(access_unit);
         if self.needs_keyframe && !keyframe {
             return Err(DecodeError::NeedKeyframe);
         }
@@ -297,7 +327,7 @@ impl Decoder {
         {
             Ok(picture) => picture,
             Err(error) => {
-                tracing::debug!("H.264 decode failed: {error}");
+                tracing::debug!("{:?} decode failed: {error}", self.codec);
                 self.needs_keyframe = true;
                 self.dirty = true;
                 return Err(DecodeError::Failed);
@@ -377,6 +407,7 @@ impl Decoder {
                     }
                 }
             }
+            Inner::Vp8(_) => return Err(DecodeError::Invalid),
         }
         if keyframe {
             self.needs_keyframe = false;
@@ -424,6 +455,7 @@ impl Decoder {
                         return Err(DecodeError::Failed);
                     }
                 },
+                Inner::Vp8(_) => {}
             }
         }
         let mut out = Vec::new();
@@ -453,6 +485,7 @@ impl Decoder {
                 Inner::Software(decoder) => {
                     let _ = decoder.flush_remaining();
                 }
+                Inner::Vp8(_) => {}
             }
         }
         Ok(())
@@ -462,6 +495,7 @@ impl Decoder {
         self.inner = None;
         self.reorder.clear();
         self.inner = Some(match self.backend {
+            _ if self.codec == Codec::Vp8 => Inner::Vp8(vp8::Vp8::new()?),
             Backend::Software if self.vod => Inner::software_vod()?,
             Backend::Software => Inner::software()?,
             #[cfg(windows)]
@@ -493,6 +527,7 @@ impl Inner {
         match self {
             #[cfg(windows)]
             Self::Hardware(decoder) => decoder.decode(access_unit),
+            Self::Vp8(decoder) => decoder.decode(access_unit),
             Self::Software(decoder) => {
                 let decoded = match decoder.decode(access_unit) {
                     Ok(Some(yuv)) => yuv,

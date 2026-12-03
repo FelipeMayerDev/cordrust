@@ -194,6 +194,9 @@ struct Live {
     remote_quality: Option<(Option<u32>, u32)>,
     /// Module 773262: DAVE MLS stream epoch authenticator (`StreamEvent::Live { privacy_code }`).
     privacy_code: Option<String>,
+    /// A FockyTV live, with no Discord stream behind it: our Go Live with FockyTV on (sent only to its LiveKit), or a
+    /// FockyTV live we watch. Nothing about it goes to Discord's gateway (ops 18 to 21), and it never reconnects there.
+    local: bool,
 }
 
 static STREAM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -229,6 +232,8 @@ struct PendingRestart {
     source: StreamSource,
     started: Started,
     focus: Option<(u64, super::video_tiles::TileKind)>,
+    /// What the stream it replaces fed elsewhere (FockyTV's live): the same Go Live goes on, and so does that.
+    mirror: Option<Arc<dyn dc_voice::StreamMirror>>,
 }
 
 #[derive(Default)]
@@ -499,6 +504,7 @@ impl Root {
         if self.call.is_none() {
             return;
         }
+        self.start_voice_tick(cx);
         let frames = self.video.frames.clone();
         frames.clear();
         self.video_release(cx);
@@ -538,6 +544,15 @@ impl Root {
         .detach();
     }
 
+    /// A native or FockyTV camera for a participant in this voice state.
+    pub(super) fn camera_in_voice_state(&self, state: &dc_state::VoiceState) -> bool {
+        state.self_video || self.call.as_ref().is_some_and(|call| {
+            call.channel == state.channel_id
+                && (call.fockytv_cameras.viewing(state.user_id)
+                    || (call.camera && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)))
+        })
+    }
+
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
     /// `Event::VideoState`), a stream is one we send or watch.
     fn video_source_live(&self, key: &Key) -> bool {
@@ -555,10 +570,11 @@ impl Root {
                 {
                     call.camera
                 } else {
-                    self.stores
-                        .voice_members(call.guild, call.channel)
-                        .iter()
-                        .any(|state| state.user_id == user && state.self_video)
+                    call.fockytv_cameras.viewing(user)
+                        || self.stores
+                            .voice_members(call.guild, call.channel)
+                            .iter()
+                            .any(|state| state.user_id == user && state.self_video)
                 }
             }
             VideoSource::Stream(owner) => self.video.streams.keys().any(|key| key.owner() == owner),
@@ -682,7 +698,7 @@ impl Root {
         let turning_on = self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted());
+            .is_some_and(|call| !call.camera_wanted());
         if turning_on && self.always_preview_video() {
             // "Always preview video": the modal opens first; its Turn On Camera calls `voice_camera_start`.
             self.open_camera_preview(cx);
@@ -696,7 +712,7 @@ impl Root {
         if self
             .call
             .as_ref()
-            .is_some_and(|call| !call.controls.camera_wanted())
+            .is_some_and(|call| !call.camera_wanted())
         {
             self.voice_camera_toggle(cx);
         }
@@ -711,12 +727,18 @@ impl Root {
             return;
         };
         let controls = &call.controls;
-        if controls.camera_wanted() {
+        if call.fockytv_cameras.publishing() {
+            self.fockytv_camera_stop();
+        } else if controls.camera_wanted() {
             controls.set_camera(None);
         } else {
             let devices = dc_voice::camera_devices();
             let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
-            controls.set_camera(Some(device));
+            if self.fockytv_takes_go_live() {
+                self.fockytv_camera_start(device);
+            } else {
+                controls.set_camera(Some(device));
+            }
         }
         cx.notify();
     }
@@ -733,7 +755,7 @@ impl Root {
                     // `T` of VideoBackgroundStore (module 912630): video on in the channel with a background set.
                     call.used_background |= *camera && background;
                     if was != *camera {
-                        crate::sounds::play_event(if *camera { "camera_on" } else { "camera_off" });
+                        crate::sounds::play_event(super::voice_sounds::camera_sound(*camera));
                     }
                     let (guild, channel) = (call.guild, call.channel);
                     self.send_voice_state(guild, Some(channel));
@@ -812,6 +834,19 @@ impl Root {
         started: Started,
         cx: &mut Context<Self>,
     ) {
+        self.stream_start_with(source, started, None, false, cx);
+    }
+
+    /// [`Self::stream_start`] as the replacement of a Go Live that was stopped for it, with what that one fed
+    /// elsewhere ([`PendingRestart::mirror`]).
+    pub(super) fn stream_start_with(
+        &mut self,
+        source: StreamSource,
+        started: Started,
+        carried: Option<Arc<dyn dc_voice::StreamMirror>>,
+        restarting: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((me, session)) = self.stream_identity() else {
             return;
         };
@@ -834,7 +869,11 @@ impl Root {
         }
         let generation = STREAM_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         let controls = StreamControls::new();
-        controls.set_previews(self.stream_previews_on());
+        let local = self.fockytv_takes_go_live();
+        // Discord's thumbnail upload has no stream to go to on a local one; the mirror asks for its own.
+        controls.set_previews(self.stream_previews_on() && !local);
+        // FockyTV: the Go Live's live on its server starts with it, or goes on when this is the same Go Live.
+        self.fockytv_go_live(&controls, &started, source, carried);
         let tracker = Tracker::new(key, Role::Send, me, session, Instant::now());
         let last = tracker.current();
         self.video.streams.insert(
@@ -850,8 +889,28 @@ impl Root {
                 started: Some(started),
                 remote_quality: None,
                 privacy_code: None,
+                local,
             },
         );
+        if local {
+            // FockyTV on: the Go Live is captured here and goes only to FockyTV (the mirror), never to Discord.
+            info!("stream: local (FockyTV)");
+            if let Some(call) = &self.call {
+                let requested = self.requests.send(Request::StreamLocal {
+                    key,
+                    owner: me,
+                    source,
+                    hub: call.controls.hub(),
+                    controls: self.video.streams[&key].controls.clone(),
+                    generation,
+                });
+                if requested.is_ok() && !restarting && !self.room(call.guild, channel).is_silent() {
+                    crate::sounds::play_event("stream_started");
+                }
+            }
+            cx.notify();
+            return;
+        }
         info!("stream: create");
         let _ = self.requests.send(Request::StreamOp {
             op: Op::StreamCreate,
@@ -883,9 +942,17 @@ impl Root {
             self.vv.focus.tile = focus;
             return;
         };
+        // Taken before the stop forgets the live, and held here over the gap between the two Discord streams, where
+        // nothing else feeds it.
+        let mirror = self
+            .video
+            .streams
+            .get(&key)
+            .and_then(|live| live.controls.mirror());
         self.stream_stop_key(key, cx);
         self.video.pending_restart = Some(PendingRestart {
             key,
+            mirror,
             source,
             started,
             focus,
@@ -904,10 +971,11 @@ impl Root {
                         source,
                         started,
                         focus,
+                        mirror,
                         ..
                     }) = root.video.pending_restart.take()
                 {
-                    root.stream_start(source, started, cx);
+                    root.stream_start_with(source, started, mirror, true, cx);
                     root.vv.focus.tile = focus;
                 }
             });
@@ -1130,6 +1198,7 @@ impl Root {
                 started: None,
                 remote_quality: watch.then_some((Some(1440), 60)),
                 privacy_code: None,
+                local: false,
             },
         );
         if watch {
@@ -1255,7 +1324,7 @@ impl Root {
             .voice_members(key.guild().unwrap_or(0), key.channel())
             .iter()
             .find(|state| state.user_id == key.owner())
-            .map(|state| state.self_stream);
+            .map(|state| state.self_stream || self.fockytv_live(key.owner()).is_some());
         // A failed stream stays until closed while its owner is in the channel (`FAILED` is not cleared by a voice
         // state); an ended one goes once its owner streams again or leaves.
         let keep = if self.video.ended_failed {
@@ -1315,10 +1384,12 @@ impl Root {
             self.sync_quest_heartbeats(cx);
         }
         let _ = live.tracker.stopped();
-        let _ = self.requests.send(Request::StreamOp {
-            op: Op::StreamDelete,
-            data: streams::delete(&key),
-        });
+        if !live.local {
+            let _ = self.requests.send(Request::StreamOp {
+                op: Op::StreamDelete,
+                data: streams::delete(&key),
+            });
+        }
         cx.notify();
     }
 
@@ -1334,6 +1405,8 @@ impl Root {
         self.video.watched_owners.insert(key.owner());
         let tracker = Tracker::new(key, Role::Watch, me, session, Instant::now());
         let last = tracker.current();
+        // Not in the pinned client: the owner's Go Live is a FockyTV live, watched through its LiveKit, not Discord.
+        let fockytv = self.fockytv_live(key.owner());
         self.video.streams.insert(
             key,
             Live {
@@ -1347,10 +1420,28 @@ impl Root {
                 started: None,
                 remote_quality: None,
                 privacy_code: None,
+                local: fockytv.is_some(),
             },
         );
         // The Stream Volume and Mute of this owner, as last chosen.
         self.apply_stream_volume(key.owner());
+        if let Some(live) = fockytv {
+            info!("stream: watch (FockyTV)");
+            if let Some(call) = &self.call {
+                let viewer = self.stores.current_user.as_ref().map(|me| me.username.to_lowercase());
+                let _ = self.requests.send(Request::PluginFockyTvWatch {
+                    key,
+                    room: live.key,
+                    quality: live.quality,
+                    viewer,
+                    hub: call.controls.hub(),
+                    controls: self.video.streams[&key].controls.clone(),
+                    generation,
+                });
+            }
+            cx.notify();
+            return;
+        }
         let _ = self.requests.send(Request::StreamOp {
             op: Op::StreamWatch,
             data: streams::watch(&key),
@@ -1413,10 +1504,13 @@ impl Root {
     /// when our camera is on.
     pub(super) fn choose_camera(&mut self, id: String, cx: &mut Context<Self>) {
         crate::storage::set("audio.video_device", Value::String(id.clone()));
-        if let Some(call) = &self.call
-            && call.controls.camera_wanted()
-        {
-            call.controls.set_camera(Some(id));
+        if let Some(call) = &self.call {
+            if call.fockytv_cameras.publishing() {
+                self.fockytv_camera_stop();
+                self.fockytv_camera_start(id);
+            } else if call.controls.camera_wanted() {
+                call.controls.set_camera(Some(id));
+            }
         }
         cx.notify();
     }
@@ -1591,7 +1685,9 @@ impl Root {
             self.stores
                 .voice_members(call.guild, call.channel)
                 .into_iter()
-                .any(|state| state.user_id == owner && state.self_stream)
+                .any(|state| {
+                    state.user_id == owner && (state.self_stream || self.fockytv_live(owner).is_some())
+                })
         })
     }
 
@@ -1713,11 +1809,21 @@ impl Root {
                 source,
                 started,
                 focus,
+                mirror,
                 ..
             }) = self.video.pending_restart.take()
         {
-            self.stream_start(source, started, cx);
+            self.stream_start_with(source, started, mirror, true, cx);
             self.vv.focus.tile = focus;
+        }
+    }
+
+    pub(super) fn fockytv_publisher_viewer_sound(&self, channel: u64, before: usize, after: usize) {
+        if self.video.streams.iter().any(|(key, live)| {
+            key.channel() == channel && live.local && live.last.role == Role::Send
+        }) && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+        {
+            crate::sounds::play_event(sound);
         }
     }
 
@@ -1738,6 +1844,14 @@ impl Root {
         else {
             return;
         };
+        if let StreamEvent::Viewers { before, after } = event {
+            if live.last.status == StreamStatus::Live
+                && let Some(sound) = super::voice_sounds::viewer_sound(before, after)
+            {
+                crate::sounds::play_event(sound);
+            }
+            return;
+        }
         if let StreamEvent::Quality { height, fps } = event {
             live.remote_quality = Some((height, fps));
             cx.notify();
@@ -1750,6 +1864,7 @@ impl Root {
             live.retry.succeed();
         }
         if let StreamEvent::Ended { reason } = &event
+            && !live.local
             && !dc_voice::ended_locally(reason)
             && let Some((join, update)) = live.tracker.lost()
         {
@@ -1899,7 +2014,7 @@ impl Root {
                     self.video.ended_failed = true;
                 }
                 live.controls.stop();
-                if tell_gateway && reason != EndReason::StreamFull {
+                if tell_gateway && reason != EndReason::StreamFull && !live.local {
                     let _ = self.requests.send(Request::StreamOp {
                         op: Op::StreamDelete,
                         data: streams::delete(&key),

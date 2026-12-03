@@ -85,6 +85,7 @@ Every plugin below is off by default and contacts nothing until you switch it on
 
 | Plugin | Service | What it sends | When |
 | - | - | - | - |
+| FockyTV | The selected FockyTV service (fockytv.felipemayer.com.br or fockytv-insider.felipemayer.com.br), its LiveKit deployment, and peers for P2P sessions. | Screen video and shared audio when going live, camera video when enabled, Discord identifiers for presence and sessions, stream quality and announcement details, and soundboard events on insider. | While the plugin is enabled and when using its call or streaming features. |
 | GlobalBadges | `badges.equicord.org` (address editable), plus the hosts of the badge images it lists | A request for the badge list | While on: at start, then every 30 minutes |
 | UserPFP | UserPFP's list on GitHub Pages and its images on GitHub (address editable), plus image hosts in the list | A request for the list, then the pictures | While on, when a listed person's avatar is shown |
 | USRBG | `usrbg.is-hardly.online` and the image host it names | A request for the list, then banner requests. A banner request contains the Discord user id of the person whose profile you are viewing. | While on, when a listed person's profile or voice tile is shown |

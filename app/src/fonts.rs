@@ -30,7 +30,7 @@ const DEFERRED_FACES: [&str; 10] = [
 
 pub(crate) fn cache_dir() -> Result<PathBuf> {
     let dir = crate::storage::data_dir()
-        .context("LOCALAPPDATA is not set")?
+        .context("the data folder is unknown")?
         .join("fonts");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

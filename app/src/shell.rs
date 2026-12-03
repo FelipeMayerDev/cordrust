@@ -80,7 +80,7 @@ impl Shell {
         {
             let hide = |window: &mut Window, _: &mut gpui::App| {
                 if crate::tray::hides_on_close() {
-                    window.minimize_window();
+                    crate::tray::hide_window(window);
                     return false;
                 }
                 true
@@ -142,6 +142,8 @@ impl Shell {
             return false;
         }
         if matches!(update, Update::Tray(Action::Show)) {
+            #[cfg(target_os = "linux")]
+            crate::tray::show_window();
             window.activate_window();
             return true;
         }
@@ -328,6 +330,8 @@ impl Shell {
     /// `offline` (a `--login <state>` capture) starts no controller: nothing reaches the network, and the state shown
     /// is the one the preview set.
     fn show_login(&mut self, offline: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        crate::ui::stop_omarchy_theme();
         crate::ui::set_theme(dc_tokens::Theme::Darker);
         let login = self.new_login(offline, cx);
         login.update(cx, |login, cx| login.focus_first(window, cx));

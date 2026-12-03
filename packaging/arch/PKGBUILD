@@ -16,7 +16,7 @@ pkgver=0.4.0.r0
 pkgrel=1
 pkgdesc='Unofficial native Discord client written in Rust on GPUI (experimental on Linux)'
 arch=('x86_64')
-url='https://github.com/LoreanXavier/gravecord'
+url='https://github.com/FelipeMayerDev/gravecord-fockytv'
 license=('GPL-3.0-or-later')
 depends=(
   'alsa-lib'
@@ -34,6 +34,7 @@ depends=(
   'gstreamer'
   'hicolor-icon-theme'
   'libpulse'
+  'libvpx'
   'libxcb'
   'libxkbcommon'
   'libxkbcommon-x11'
@@ -49,7 +50,7 @@ optdepends=(
   'hunspell-en_us: spell checking in English (or another hunspell dictionary)'
 )
 options=('!lto' '!debug')
-_branch=main
+_branch=fockytv
 _zedcommit=b5cd310b3b54dfc659fcc06453e6358843dfe216
 _toolchain=1.98.1
 _threads=
