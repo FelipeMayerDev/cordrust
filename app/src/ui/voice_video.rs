@@ -807,6 +807,15 @@ impl Root {
         Some((me, session))
     }
 
+    pub(super) fn controller_streams(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let channel = self.call.as_ref().map(|call| call.channel);
+        self.video.streams.iter()
+            .filter(move |(key, live)| {
+                Some(key.channel()) == channel && live.local && live.last.status == StreamStatus::Live
+            })
+            .map(|(key, live)| (key.owner(), live.generation))
+    }
+
     /// Whether we are sending a stream (`getCurrentUserActiveStream() != null`).
     pub(in crate::ui) fn own_stream_active(&self) -> bool {
         self.video
@@ -2039,7 +2048,13 @@ impl Root {
                     crate::sounds::play_event(sound);
                 }
             }
+            let controller_available = live.local
+                && was.status != StreamStatus::Live && update.status == StreamStatus::Live
+                && update.role == Role::Watch;
             live.last = update;
+            if controller_available {
+                self.controller_watch_started(key.owner(), cx);
+            }
         }
         cx.notify();
     }

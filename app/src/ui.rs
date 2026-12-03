@@ -482,6 +482,7 @@ pub(crate) use plugin_hooks::{
 mod voice_sounds;
 mod voice_user_popout;
 mod voice_video;
+mod shared_controller;
 mod voice_view;
 mod web_presence;
 
@@ -1584,6 +1585,7 @@ pub struct Root {
     profile: Option<profile::Popout>,
     /// The voice call, from joining until leaving.
     call: Option<voice::Call>,
+    shared_controller: shared_controller::State,
     /// A call asked for with a person whose DM did not exist yet: (video), started when the DM opens.
     pending_call: Option<bool>,
     dmc: dm_call_view::State,
@@ -2253,6 +2255,7 @@ impl Root {
             search_highlight_words: RefCell::new(Vec::new()),
             profile: None,
             call: None,
+            shared_controller: Default::default(),
             pending_call: None,
             dmc: Default::default(),
             ring_audio: Default::default(),

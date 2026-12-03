@@ -177,7 +177,12 @@ async fn a_live_reaches_a_viewer_and_ends() {
                 println!("track {sid} ({kind:?}, {size:?}) of {participant}");
                 tracks.push((participant, kind));
             }
-            SubEvent::Video { codec, data, keyframe, .. } => {
+            SubEvent::Video {
+                codec,
+                data,
+                keyframe,
+                ..
+            } => {
                 assert_eq!(codec, dc_livekit::VideoCodec::H264);
                 assert!(
                     data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]),
@@ -227,7 +232,10 @@ async fn a_live_reaches_a_viewer_and_ends() {
     loop {
         match next(&mut watched, by - Instant::now()).await {
             SubEvent::PublisherLeft => break,
-            SubEvent::Video { .. } | SubEvent::Audio { .. } | SubEvent::Track { .. } | SubEvent::Viewers { .. } => {}
+            SubEvent::Video { .. }
+            | SubEvent::Audio { .. }
+            | SubEvent::Track { .. }
+            | SubEvent::Viewers { .. } => {}
             other => panic!("the viewer got {other:?} before the publisher left"),
         }
     }
@@ -258,4 +266,268 @@ fn pattern(picture: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         y[left + row * WIDTH..left + side + row * WIDTH].fill(200);
     }
     (y, u, v)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a FockyTV API and LiveKit server"]
+async fn two_controllers_exchange_data_in_a_fockytv_room() {
+    use dc_livekit::{ControlConfig, ControlEvent, ControlSession, start_control};
+    use dc_shared_controller::{
+        CallBinding, Gamepad, GuestMessage, HostGrant, Outcome, Peer, VirtualGamepad,
+        pairing::{Pending, Transcript},
+        protocol::Message,
+    };
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+
+    struct Output(Arc<Mutex<Vec<Gamepad>>>);
+    impl VirtualGamepad for Output {
+        type Error = std::convert::Infallible;
+        fn submit(&mut self, report: Gamepad) -> Result<(), Self::Error> {
+            self.0.lock().unwrap().push(report);
+            Ok(())
+        }
+    }
+
+    fn send(session: &ControlSession, target: &str, message: Message) {
+        session
+            .send(
+                vec![target.to_owned()],
+                serde_json::to_vec(&message).unwrap(),
+            )
+            .unwrap();
+    }
+
+    async fn connected(events: &mut mpsc::UnboundedReceiver<ControlEvent>) -> String {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                match events.recv().await.expect("controller events") {
+                    ControlEvent::Connected { identity } => return identity,
+                    ControlEvent::Ended(result) => panic!("controller ended: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("controller connected")
+    }
+
+    async fn delivered(events: &mut mpsc::UnboundedReceiver<ControlEvent>) -> (String, Message) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.expect("controller events") {
+                    ControlEvent::Message { from, payload } => {
+                        return (from, serde_json::from_slice(&payload).unwrap());
+                    }
+                    ControlEvent::Ended(result) => panic!("controller ended: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("directed data was delivered")
+    }
+
+    let base = std::env::var("FOCKYTV_CONTROLLER_TEST_ORIGIN")
+        .unwrap_or_else(|_| "http://127.0.0.1:19783".to_owned());
+    let room = format!("ptc-test-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let client = reqwest::Client::new();
+    let (published, mut events) = mpsc::unbounded_channel();
+    let live = Publisher::start(
+        tokio::runtime::Handle::current(),
+        PublishConfig {
+            base_url: base.clone(),
+            room: room.clone(),
+            client: client.clone(),
+            ..config()
+        },
+        published,
+    );
+    assert_eq!(
+        next(&mut events, Duration::from_secs(25)).await,
+        Event::Connected
+    );
+    let feeder = tokio::spawn({
+        let live = live.clone();
+        async move {
+            loop {
+                live.opus(&SILENCE, Duration::from_millis(20));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let (host, mut host_events) = start_control(ControlConfig {
+        client: client.clone(),
+        base_url: base.clone(),
+        room: room.clone(),
+        viewer: Some("100".into()),
+    });
+    let host_id = connected(&mut host_events).await;
+    let (guest, mut guest_events) = start_control(ControlConfig {
+        client,
+        base_url: base,
+        room: room.clone(),
+        viewer: Some("200".into()),
+    });
+    let guest_id = connected(&mut guest_events).await;
+    assert_ne!(host_id, guest_id);
+    let host_nonce = Uuid::new_v4();
+    let guest_nonce = Uuid::new_v4();
+    let binding = CallBinding {
+        channel: 10,
+        host_voice_session: "host-session".into(),
+        guest_voice_session: "guest-session".into(),
+        publication: Uuid::new_v4(),
+    };
+    send(
+        &host,
+        &guest_id,
+        Message::Offer {
+            host_account: 100,
+            guest_account: 200,
+            binding: binding.clone(),
+            host_nonce,
+        },
+    );
+    let (from, offer) = delivered(&mut guest_events).await;
+    assert_eq!(from, host_id);
+    assert!(
+        matches!(offer, Message::Offer { host_account: 100, guest_account: 200, binding: received, host_nonce: nonce }
+        if received == binding && nonce == host_nonce)
+    );
+
+    send(
+        &guest,
+        &host_id,
+        Message::Answer {
+            host_nonce,
+            guest_nonce,
+        },
+    );
+    let (from, answer) = delivered(&mut host_events).await;
+    assert_eq!(from, guest_id);
+    assert!(
+        matches!(answer, Message::Answer { host_nonce: host, guest_nonce: guest }
+        if host == host_nonce && guest == guest_nonce)
+    );
+
+    let transcript = Transcript {
+        room,
+        host_identity: host_id.clone(),
+        guest_identity: guest_id.clone(),
+        host_nonce,
+        guest_nonce,
+        binding: binding.clone(),
+    };
+    let mut host_pairing = Pending::new(transcript.clone(), &host_id, Instant::now()).unwrap();
+    let mut guest_pairing = Pending::new(transcript.clone(), &guest_id, Instant::now()).unwrap();
+    assert_eq!(host_pairing.code(), guest_pairing.code());
+    for (pair, receiver, transport, target) in [
+        (&mut host_pairing, &mut guest_events, &host, &guest_id),
+        (&mut guest_pairing, &mut host_events, &guest, &host_id),
+    ] {
+        assert!(pair.confirm_local(&transcript, Instant::now()));
+        send(
+            transport,
+            target,
+            Message::Confirm {
+                host_nonce,
+                guest_nonce,
+            },
+        );
+        let (sender, confirm) = delivered(receiver).await;
+        assert_ne!(&sender, target);
+        assert!(
+            matches!(confirm, Message::Confirm { host_nonce: host, guest_nonce: guest }
+            if host == host_nonce && guest == guest_nonce)
+        );
+        if target == &guest_id {
+            assert_eq!(sender, host_id);
+        } else {
+            assert_eq!(sender, guest_id);
+        }
+    }
+    assert!(host_pairing.confirm_remote(&guest_id, &transcript, Instant::now()));
+    assert!(guest_pairing.confirm_remote(&host_id, &transcript, Instant::now()));
+    let verified = host_pairing.finish(&transcript, Instant::now()).unwrap();
+    let mut grant = HostGrant::offer_verified(verified, 200, &binding, Instant::now()).unwrap();
+    let invite = grant.invitation();
+    send(
+        &host,
+        &guest_id,
+        Message::Invite {
+            host_nonce,
+            guest_nonce,
+            invite,
+        },
+    );
+    let (from, invitation) = delivered(&mut guest_events).await;
+    assert_eq!(from, host_id);
+    assert!(matches!(invitation, Message::Invite { invite: received, .. } if received == invite));
+    assert!(guest_pairing.finish(&transcript, Instant::now()).is_some());
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let held = Gamepad {
+        buttons: 0x1000,
+        ..Default::default()
+    };
+    for (message, expected) in [
+        (GuestMessage::Accept { invite }, Outcome::Accepted),
+        (
+            GuestMessage::State {
+                invite,
+                sequence: 1,
+                gamepad: held,
+            },
+            Outcome::Applied,
+        ),
+        (GuestMessage::Revoke { invite }, Outcome::Ended),
+    ] {
+        send(&guest, &host_id, Message::Guest { message });
+        let (from, message) = delivered(&mut host_events).await;
+        assert_eq!(from, guest_id);
+        let Message::Guest { message } = message else {
+            panic!("expected a guest packet")
+        };
+        let connection = Uuid::parse_str(from.strip_prefix("controller-").unwrap()).unwrap();
+        assert_eq!(
+            grant
+                .receive(
+                    Instant::now(),
+                    Some(&binding),
+                    Peer {
+                        account: 200,
+                        connection
+                    },
+                    message,
+                    || Ok(Output(reports.clone())),
+                )
+                .unwrap(),
+            expected
+        );
+        if expected == Outcome::Accepted {
+            send(
+                &host,
+                &guest_id,
+                Message::Active {
+                    host_nonce,
+                    guest_nonce,
+                    invite,
+                },
+            );
+            let (from, active) = delivered(&mut guest_events).await;
+            assert_eq!(from, host_id);
+            assert!(
+                matches!(active, Message::Active { invite: received, .. } if received == invite)
+            );
+        }
+    }
+    assert_eq!(
+        *reports.lock().unwrap(),
+        [Gamepad::default(), held, Gamepad::default()]
+    );
+    drop(guest);
+    drop(host);
+    feeder.abort();
+    live.stop().await;
 }

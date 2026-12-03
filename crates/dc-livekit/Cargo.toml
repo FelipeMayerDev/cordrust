@@ -24,6 +24,8 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+dc-shared-controller = { path = "../dc-shared-controller" }
+uuid.workspace = true
 # The integration test prints what the sessions and str0m did when DC_LIVEKIT_LOG is set.
 tracing-subscriber.workspace = true
 # The integration test encodes its test pattern with gravecord's software encoder.

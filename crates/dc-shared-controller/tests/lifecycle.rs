@@ -189,3 +189,57 @@ fn dropping_grant_neutralizes_output() {
     drop(setup);
     assert_eq!(reports.borrow().last(), Some(&Gamepad::default()));
 }
+
+#[test]
+fn a_verified_pairing_grants_only_its_confirmed_livekit_connection() {
+    use dc_shared_controller::pairing::{Pending, Transcript};
+    let setup = Setup::new();
+    let now = setup.now;
+    let host = format!("controller-{}", Uuid::new_v4());
+    let guest = format!("controller-{}", setup.peer.connection);
+    let transcript = Transcript {
+        room: "stream".into(),
+        host_identity: host.clone(),
+        guest_identity: guest.clone(),
+        host_nonce: Uuid::new_v4(),
+        guest_nonce: Uuid::new_v4(),
+        binding: setup.binding.clone(),
+    };
+    let mut pending = Pending::new(transcript.clone(), &host, now).unwrap();
+    assert!(pending.confirm_local(&transcript, now));
+    assert!(pending.confirm_remote(&guest, &transcript, now));
+    let verified = pending.finish(&transcript, now).unwrap();
+    let mut grant =
+        HostGrant::<Output>::offer_verified(verified, setup.peer.account, &setup.binding, now)
+            .unwrap();
+    let invite = grant.invitation();
+    let reports = setup.reports.clone();
+    let wrong = Peer {
+        connection: Uuid::new_v4(),
+        ..setup.peer
+    };
+    assert_eq!(
+        grant
+            .receive(
+                now,
+                Some(&setup.binding),
+                wrong,
+                GuestMessage::Accept { invite },
+                || Ok(Output(reports.clone()))
+            )
+            .unwrap(),
+        Outcome::Ignored
+    );
+    assert_eq!(
+        grant
+            .receive(
+                now,
+                Some(&setup.binding),
+                setup.peer,
+                GuestMessage::Accept { invite },
+                || Ok(Output(reports.clone()))
+            )
+            .unwrap(),
+        Outcome::Accepted
+    );
+}

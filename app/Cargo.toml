@@ -24,6 +24,7 @@ dc-clips.workspace = true
 # FockyTV's live of a Go Live of ours (net/fockytv.rs): the session on its server, and what the server is told of it.
 dc-whip.workspace = true
 dc-livekit.workspace = true
+dc-shared-controller = { path = "../crates/dc-shared-controller" }
 dc-fockytv.workspace = true
 dc-callsim = { path = "../crates/dc-callsim", optional = true }
 dc-gateway.workspace = true

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub mod pairing;
+pub mod protocol;
+
 const INVITE_TTL: Duration = Duration::from_secs(30);
 const INPUT_TTL: Duration = Duration::from_millis(750);
 
@@ -98,6 +101,38 @@ pub struct HostGrant<D: VirtualGamepad> {
 }
 
 impl<D: VirtualGamepad> HostGrant<D> {
+    /// Create a grant only for the connection just confirmed by both people. The caller must obtain `account`
+    /// from the selected, currently observed call member and obtain `observed` from current gateway state.
+    /// This does not replace the host's explicit consent to create a system-wide virtual device.
+    pub fn offer_verified(
+        verified: pairing::Verified,
+        account: u64,
+        observed: &CallBinding,
+        now: Instant,
+    ) -> Option<Self> {
+        let transcript = verified.transcript();
+        if !verified.valid_at(now)
+            || verified.local_identity() != transcript.host_identity
+            || &transcript.binding != observed
+            || account == 0
+        {
+            return None;
+        }
+        let connection =
+            Uuid::parse_str(transcript.guest_identity.strip_prefix("controller-")?).ok()?;
+        if connection.is_nil() {
+            return None;
+        }
+        Some(Self::offer(
+            Peer {
+                account,
+                connection,
+            },
+            observed.clone(),
+            now,
+        ))
+    }
+
     /// Call only after the host explicitly confirms system-wide device visibility.
     pub fn offer(guest: Peer, binding: CallBinding, now: Instant) -> Self {
         Self {

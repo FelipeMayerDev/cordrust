@@ -17,3 +17,6 @@ LEDGER.tsv
 /docs/parity-system.md
 /tools/voice-notes.md
 /coverage/
+
+# Generated Windows controller runtimes
+/app/assets/native/gamepad/
