@@ -19,7 +19,7 @@
 > **gravecord is made by one person in their spare time.** If you want to see it finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
-> **Early release (0.3.2).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
+> **Early release (0.4.0).** Parts of it work well, others are not built yet. It is an unofficial client, not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account.
 
 ## What it is
 
@@ -153,7 +153,7 @@ contributed to the two projects:
 - [Equicord](https://github.com/Equicord/Equicord): Copyright (c) Equicord contributors (a fork of Vencord),
   GPL-3.0-or-later.
 
-**Coverage:** 328 plugins are ported. 17 more are things gravecord already does without a plugin, and 2 are
+**Coverage:** 328 plugins are ported. 17 more are things gravecord already does without a plugin, and 1 is
 planned and not listed here. [PLUGINS.md](PLUGINS.md) has the full status table, with each plugin's source and settings.
 Plugin names are the ones the Plugins page shows. Plugins marked † can reach a site outside Discord once turned on; [PRIVACY.md](PRIVACY.md) says what each one sends.
 
@@ -342,6 +342,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | MusicControls † | Equicord | Ven, afn, KraXen72, Av32000, nin0dev, thororen, vmohammad, Joona | Adds Spotify and TidaLuna playback controls and synced lyrics above the user account panel. |
 | MusicRichPresence † | Vencord | rini, V, angelcube, RuiNtD, blahaj.zip, archer_uwu | Sets Discord Rich Presence from your Last.fm or ListenBrainz listening activity with cover artwork. |
 | MuteChannelMentions | User plugin | ShaggyLorean | Hides mention badges of channels you pick. |
+| MutedServersActivityBadge | Equicord | NiNoX | Keeps the server activity badge visible on the server rail even when the server is muted. |
 | MutualGroupDMs | Vencord | amia | Lists mutual group DMs in user profiles and DM sidebars. |
 | NewGuildSettings | Vencord | Glitchy, Nuckyz, carince, Mopi, GabiRP | Applies your chosen notification settings to servers you join. |
 | NewPluginsManager | Equicord | Sqaaakoi | Highlights newly added plugins and settings on startup and in Plugins settings. |
@@ -412,7 +413,6 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | ShowAllMessageButtons | Vencord | Nuckyz | Shows every message button without holding Shift. |
 | ShowBadgesInChat | Equicord | Inbestigator, KrystalSkull | Renders Discord profile flag badges and cached Nitro badges beside message authors in chat headers. |
 | ShowConnections | Vencord | TheKodeToad | Shows people's connected accounts as icons in profiles. |
-| ShowHiddenChannels | Vencord | BigDuck, Average React Enjoyer, D3SOX, V, Nuckyz, Nickyux, rini, Oggetto | Keeps hidden server channels visible in the sidebar with lock/eye styles and a channel details view. |
 | ShowHiddenThings | Vencord | Dolfies | Shows timeout clocks, paused invites and Open in Mod View without moderator permissions. |
 | ShowMessageEmbeds | Equicord | Suffocate | Adds message context actions to unfurl missing embeds or hide embeds locally. |
 | ShowMeYourName | Equicord | Riolubruh, Kyuuhachi, Grzesiek11 | Displays customizable templates of custom, friend, server, display, and usernames across chat and lists. |
@@ -507,7 +507,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord is **pre-1.0 and Windows only**. 0.3.0 is its first public release.
+gravecord is **pre-1.0**. This fork is based on Gravecord 0.4.0 and supports Windows and x86_64 Linux.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -603,7 +603,7 @@ Developer and Log Out:
 ### Installer
 
 1. Download `gravecord-setup.exe` from the repository's
-   [Releases](https://github.com/LoreanXavier/gravecord/releases) page.
+   [Releases](https://github.com/FelipeMayerDev/gravecord-fockytv/releases) page.
 2. Run it. It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\gravecord` by default.
    - **Change** picks another folder.
    - The desktop shortcut is optional.
@@ -630,7 +630,7 @@ development builds never replace themselves.
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > Gravecord > Updates.
 - **Where it looks:** GitHub's REST API, without signing in.
-  - Stable channel: `https://api.github.com/repos/LoreanXavier/gravecord/releases/latest`. Pre-releases are ignored.
+  - Stable channel: `https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
 - **What a release must contain:** one asset, `gravecord-setup.exe`. The app takes the asset's SHA-256 digest from
   GitHub's answer. An unchanged release answers `304 Not Modified`, so hourly checks stay far inside GitHub's limit for
@@ -692,20 +692,22 @@ Run `target\release\gravecord.exe` from the repository root, so it finds `app\as
 
 **Linux (experimental, [#2](https://github.com/LoreanXavier/gravecord/issues/2))**
 
-The workspace builds on x86_64 Linux and the app has run there under X11; Wayland and Vulkan rendering, which gpui
-supports, are experimental. The fork adds PipeWire screen sharing through the desktop portal, Video4Linux cameras,
-and a Linux tray icon. On Ubuntu 24.04:
+On x86_64 Linux, the desktop portal selects screens and windows, GStreamer captures the PipeWire stream,
+PulseAudio provides application audio, and V4L2 provides camera capture. FockyTV uses these capture paths for
+its LiveKit streams. On Ubuntu 24.04:
 
 ```bash
 sudo apt-get install build-essential clang libclang-dev cmake nasm pkg-config libxkbcommon-dev \
   libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libvulkan-dev libasound2-dev libdbus-1-dev \
-  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev libvpx-dev libpipewire-0.3-dev
+  libfontconfig-dev libfreetype-dev libssl-dev libzstd-dev libglib2.0-dev libspeechd-dev libvpx-dev libpulse-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-pipewire
 RUSTUP_TOOLCHAIN=1.98.1 cargo build --release -p gravecord
 ```
 
 `rust-toolchain.toml` names the Windows toolchain, so `RUSTUP_TOOLCHAIN=1.98.1` picks the same Rust release for
 Linux. `cargo xtask package-linux` writes a tarball (the binary, `app/assets`, a desktop entry and `install.sh`)
-to `gravecord-dist/linux`. The sign-in token is kept in the Secret Service (GNOME Keyring, KWallet); without one it
+to `gravecord-dist/linux`; `--arch` adds an Arch package and `--appimage` a self-updating AppImage (see
+[docs/installer.md](docs/installer.md#linux)). `packaging/arch/PKGBUILD` also builds from source with makepkg. The sign-in token is kept in the Secret Service (GNOME Keyring, KWallet); without one it
 is kept in a file only the user can read.
 
 **Workspace commands** (`cargo xtask <command>`, an alias in `.cargo/config.toml`):
@@ -713,6 +715,7 @@ is kept in a file only the user can read.
 | command | what it does |
 | - | - |
 | `package` | Builds the installer `gravecord-setup.exe` and a portable folder in `gravecord-dist` next to the repository. `--channel nightly` builds a tester build. |
+| `package-linux` | On Linux: the release tarball in `gravecord-dist/linux`, with `--arch` the Arch package and with `--appimage` the self-updating AppImage. `--channel nightly` builds a tester build. |
 | `parity [--screen X]` | Layout-tree and pixel comparison of a screen against the official captures. |
 | `drift` | Re-captures screens and compares them with the official ones. |
 | `plugins-off` | Proves that the app with its plugins off matches the app without plugin code. |

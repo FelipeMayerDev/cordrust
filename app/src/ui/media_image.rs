@@ -11,6 +11,15 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Lossless high-resolution CDN URL for custom reaction emojis (`486020.js` DPR-scaled 96px).
+pub(super) fn custom_reaction_emoji_url(id: Id, animated: bool, animate_emoji: bool) -> String {
+    if animated && animate_emoji {
+        format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&animated=true")
+    } else {
+        format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless")
+    }
+}
+
 /// Assets used by the same message renderer in the timeline, pins and forwarded copies.
 pub(super) fn attachment_preview_url(attachment: &Attachment) -> Option<String> {
     let (width, height) = super::fit_media(
@@ -84,7 +93,7 @@ pub(super) fn wanted(
                 )),
                 Kind::Emoji { id, .. } => media.push((
                     format!("custom:{id}"),
-                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
                 )),
                 _ => {}
             }
@@ -104,7 +113,7 @@ pub(super) fn wanted(
                 }
                 Kind::Emoji { id, .. } => media.push((
                     format!("custom:{id}"),
-                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
                 )),
                 _ => {}
             }
@@ -115,7 +124,7 @@ pub(super) fn wanted(
         if let Some(id) = &sound.emoji_id {
             media.push((
                 format!("custom:{id}"),
-                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
             ));
         } else if let Some(name) = &sound.emoji_name
             && let Some(file) = dc_tokens::emoji_file(name)
@@ -130,7 +139,7 @@ pub(super) fn wanted(
         if let Some(id) = reaction.emoji_id {
             media.push((
                 format!("emoji-id:{id}"),
-                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48"),
+                custom_reaction_emoji_url(id, reaction.animated, animate_emoji),
             ));
         } else if let Some(file) = dc_tokens::emoji_file(&reaction.name) {
             media.push((
@@ -310,11 +319,65 @@ pub(super) fn attachment_url(attachment: &Attachment, width: u32, height: u32) -
 /// `window.devicePixelRatio` (module 835517) as the main window last drew: f32 bits, 1.0 until the first frame.
 static PIXEL_RATIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
-/// Records the main window's scale factor; pictures asked for afterwards are sized for it.
-pub(super) fn set_pixel_ratio(ratio: f32) {
-    if ratio.is_finite() && ratio > 0. {
-        PIXEL_RATIO.store(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
+/// Records the main window's scale factor (with the UI zoom); pictures asked for afterwards are sized for it. Returns
+/// whether it changed, so the pictures already sized for the old one can be asked for again.
+pub(super) fn set_pixel_ratio(ratio: f32) -> bool {
+    if !ratio.is_finite() || ratio <= 0. {
+        return false;
     }
+    PIXEL_RATIO.swap(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed) != ratio.to_bits()
+}
+
+/// Whether a picture's address is a media proxy copy sized for the pixel ratio (`scaled_image_url`).
+pub(super) fn sized_for_ratio(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.host_str() == Some("media.discordapp.net")
+            && url.query_pairs().any(|(name, _)| name == "width")
+            && url.query_pairs().any(|(name, _)| name == "height")
+    })
+}
+
+/// The sizes the CDN serves (module 776231), smallest first.
+const CDN_SIZES: [u32; 31] = [
+    16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320, 480,
+    512, 600, 640, 1024, 1280, 1536, 2048, 3072, 4096,
+];
+
+/// The size a custom emoji's copy is asked for at: `getEmojiURL` (486020) asks for the drawn size times
+/// `devicePixelRatio`, the first CDN size that holds it. Every place shares one copy of an emoji (`custom:<id>`), so
+/// it is the picker's and a jumbo emoji's 48px, which also holds a message's 22px.
+const EMOJI_DRAWN: f32 = 48.;
+
+/// A custom emoji's CDN address with its `size` for the screen's pixel ratio, preserving any larger explicit `size`
+/// already requested on the URL and keeping other parameters; `None` for any other address.
+pub(super) fn emoji_url_at_ratio(url: &str, ratio: f32) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.host_str() != Some("cdn.discordapp.com") || !parsed.path().starts_with("/emojis/") {
+        return None;
+    }
+    let existing = parsed
+        .query_pairs()
+        .find(|(name, _)| name == "size")
+        .and_then(|(_, value)| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let wanted = EMOJI_DRAWN * ratio.max(1.);
+    let size = CDN_SIZES
+        .iter()
+        .copied()
+        .find(|size| wanted <= *size as f32)
+        .unwrap_or(4096)
+        .max(existing);
+    let others: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(name, _)| name != "size")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .append_pair("size", &size.to_string())
+        .extend_pairs(others);
+    Some(parsed.to_string())
 }
 
 pub(super) fn pixel_ratio() -> f32 {
@@ -342,6 +405,14 @@ fn scaled_image_url_at(base: &str, animated: bool, width: u32, height: u32, rati
     image_url(base, animated, target_w as u32, target_h as u32)
 }
 
+/// `LazyImage.getFormatQuality` (module 619517): still images convert to WebP (`format=webp`),
+/// requesting `quality=lossless` only for PNG and AVIF sources so JPEG photos don't inflate into
+/// multi-megabyte lossless WebPs.
+fn wants_lossless_webp(url: &reqwest::Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    path.ends_with(".png") || path.ends_with(".avif")
+}
+
 /// The proxy address with exactly these pixel dimensions (the viewer asks for the original size).
 pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> String {
     let Ok(mut url) = reqwest::Url::parse(base) else {
@@ -352,6 +423,7 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
     if url.host_str() == Some("cdn.discordapp.com") {
         return base.trim_end_matches(['?', '&']).to_owned();
     }
+    let lossless = !animated && wants_lossless_webp(&url);
     // A proxy URL may already describe a thumbnail. Replace its sizing parameters instead of sending two
     // widths (the proxy can keep the first), while retaining the attachment's signed query.
     let retained: Vec<(String, String)> = url
@@ -369,9 +441,10 @@ pub(super) fn image_url(base: &str, animated: bool, width: u32, height: u32) -> 
         let mut query = url.query_pairs_mut();
         query.extend_pairs(retained);
         if !animated {
-            query
-                .append_pair("format", "webp")
-                .append_pair("quality", "lossless");
+            query.append_pair("format", "webp");
+            if lossless {
+                query.append_pair("quality", "lossless");
+            }
         }
         query
             .append_pair("width", &width.to_string())
@@ -838,6 +911,8 @@ impl Root {
             .child(inner_media)
             .when(!hidden, |this| {
                 let open_key = key.clone();
+                let (hover_msg, press_msg, press_key) =
+                    (clicked.clone(), clicked.clone(), key.clone());
                 // Not in the pinned client: where the viewer opens from (`motion/media_open.rs`).
                 this.child(self.anchor_probe(super::lightbox::source_key(&key)))
                     .children(self.alt_text_overlay(attachment, cx))
@@ -856,8 +931,17 @@ impl Root {
                         )
                     }))
                     .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                        this.media_hover(&hovered, *inside, cx)
+                        this.media_hover(&hovered, *inside, cx);
+                        if *inside {
+                            this.preload_lightbox_item(&hover_msg, &hovered);
+                        }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            this.preload_lightbox_item(&press_msg, &press_key);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_lightbox(&clicked, &open_key, cx);
                     }))
@@ -1541,6 +1625,65 @@ mod tests {
     }
 
     #[test]
+    fn only_media_proxy_copies_sized_for_the_ratio_are_asked_for_again() {
+        let proxy = "https://media.discordapp.net/attachments/1/2/a.png";
+        let sized = scaled_image_url_at(proxy, false, 280, 350, 2.0);
+        assert!(sized_for_ratio(&sized));
+        assert!(!sized_for_ratio(
+            "https://cdn.discordapp.com/attachments/1/2/a.png"
+        ));
+        assert!(!sized_for_ratio(
+            "https://cdn.discordapp.com/avatars/1/a.webp?size=80"
+        ));
+        assert!(!set_pixel_ratio(f32::NAN));
+    }
+
+    #[test]
+    fn custom_emoji_are_asked_for_at_the_screen_s_ratio_and_nothing_else_changes() {
+        let at = |url: &str, ratio| emoji_url_at_ratio(url, ratio);
+        assert_eq!(
+            at("https://cdn.discordapp.com/emojis/7.webp?size=48", 1.).as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=48")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=32&animated=true",
+                2.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=96&animated=true")
+        );
+        assert_eq!(
+            at("https://cdn.discordapp.com/emojis/7.gif?size=48", 1.25).as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.gif?size=60")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless",
+                1.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless")
+        );
+        assert_eq!(
+            at(
+                "https://cdn.discordapp.com/emojis/7.webp?size=96&quality=lossless",
+                3.
+            )
+            .as_deref(),
+            Some("https://cdn.discordapp.com/emojis/7.webp?size=160&quality=lossless")
+        );
+        assert_eq!(
+            at("https://cdn.discordapp.com/avatars/1/a.webp?size=48", 2.),
+            None
+        );
+        assert_eq!(
+            at("https://media.discordapp.net/emojis/7.webp?size=48", 2.),
+            None
+        );
+    }
+
+    #[test]
     fn viewer_size_replaces_thumbnail_parameters_without_losing_signatures() {
         let result = image_url(
             "https://media.discordapp.net/attachments/a/b.png?ex=abc&hm=def&width=240&height=120&format=webp&quality=low",
@@ -1629,7 +1772,27 @@ mod tests {
         assert!(!attachment.is_animated());
         attachment.proxy_url = "https://example.com/static.webp".into();
         let url = attachment_url(&attachment, 160, 96);
-        assert!(url.contains("?format=webp&quality=lossless&width=160&height=96"));
+        assert!(url.contains("?format=webp&width=160&height=96"));
+        assert!(!url.contains("quality=lossless"));
+
+        for photo in [
+            "https://example.com/photo.jpg",
+            "https://example.com/photo.JPEG",
+        ] {
+            attachment.proxy_url = photo.into();
+            let u = attachment_url(&attachment, 320, 240);
+            assert!(u.contains("?format=webp&width=320&height=240"));
+            assert!(!u.contains("quality=lossless"));
+        }
+
+        for lossless in [
+            "https://example.com/shot.png",
+            "https://example.com/shot.AVIF",
+        ] {
+            attachment.proxy_url = lossless.into();
+            let u = attachment_url(&attachment, 320, 240);
+            assert!(u.contains("?format=webp&quality=lossless&width=320&height=240"));
+        }
     }
 
     #[test]

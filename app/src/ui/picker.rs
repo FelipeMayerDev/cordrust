@@ -72,8 +72,12 @@ pub(crate) enum Target {
     OnboardingEmoji,
     /// Server Web Page's reason to join, by position.
     ReasonEmoji(u8),
+    /// Poll creation modal answer emoji, by answer row index.
+    PollAnswer(usize),
     /// "Add emoji confetti" of Gift Nitro (module 354972, `EmojiIntention.GIFT`).
     GiftConfetti,
+    /// Forum Tag Editor modal (`950989`, `EmojiIntention.COMMUNITY_CONTENT`).
+    ForumTagEmoji,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,7 +503,7 @@ impl Root {
         cx.notify();
     }
 
-    fn emoji_lookup(&self, key: &str) -> Option<Item> {
+    pub(super) fn emoji_lookup(&self, key: &str) -> Option<Item> {
         if let Ok(id) = key.parse::<u64>() {
             if let Some(emoji) = self
                 .stores
@@ -799,7 +803,9 @@ impl Root {
                     | Target::StickerEmoji
                     | Target::OnboardingEmoji
                     | Target::GiftConfetti
-                    | Target::ReasonEmoji(_) => "Find the perfect emoji",
+                    | Target::ForumTagEmoji
+                    | Target::ReasonEmoji(_)
+                    | Target::PollAnswer(_) => "Find the perfect emoji",
                     Target::Reaction { .. } | Target::InventoryReply(_) => {
                         "Find the perfect reaction"
                     }
@@ -1042,13 +1048,19 @@ impl Root {
         // inline bottom-anchored Nitro pink-gradient overlay inside the picker instead of closing it.
         if matches!(
             target,
-            Target::Composer | Target::ForwardNote | Target::Field | Target::InventoryReply(_)
+            Target::Composer
+                | Target::ForwardNote
+                | Target::Field
+                | Target::InventoryReply(_)
+                | Target::Reaction { .. }
+                | Target::StatusEmoji
         ) && let Item::Custom { id, animated, .. } = &item
             && self.picker_item_locked(*id, *animated)
         {
+            let is_reaction = matches!(target, Target::Reaction { .. });
             if let Some(p) = self.picker.as_mut() {
                 p.inline_nitro_upsell =
-                    Some(classify_emoji_picker_upsell(false, true, false, false));
+                    Some(classify_emoji_picker_upsell(is_reaction, true, false, false));
             }
             cx.notify();
             return;
@@ -1118,12 +1130,37 @@ impl Root {
                     ),
                 }
             }
+            Target::ForumTagEmoji => {
+                self.emoji_used.push((usage_key, now_ms()));
+                match &item {
+                    Item::Unicode(_) => self.set_forum_tag_emoji(None, Some(reaction.clone()), cx),
+                    Item::Custom { id, name, .. } => {
+                        self.set_forum_tag_emoji(Some(id.to_string()), Some(name.clone()), cx)
+                    }
+                }
+            }
             Target::ReasonEmoji(index) => {
                 self.emoji_used.push((usage_key, now_ms()));
                 // The listing keeps a reason's emoji by its characters; a custom emoji cannot be one.
                 if let Item::Unicode(_) = &item {
                     self.landing_set_reason_emoji(usize::from(index), Some(reaction.clone()), cx);
                 }
+            }
+            Target::PollAnswer(index) => {
+                self.emoji_used.push((usage_key, now_ms()));
+                let emoji = match &item {
+                    Item::Unicode(_) => super::composer_plus::PollEmoji {
+                        id: None,
+                        name: reaction.clone(),
+                        animated: false,
+                    },
+                    Item::Custom { id, name, animated } => super::composer_plus::PollEmoji {
+                        id: Some(*id),
+                        name: name.clone(),
+                        animated: *animated,
+                    },
+                };
+                self.set_poll_answer_emoji(index, Some(emoji), cx);
             }
             Target::StickerEmoji => {
                 self.emoji_used.push((usage_key, now_ms()));
@@ -1334,8 +1371,24 @@ impl Root {
                         let chosen = item.clone();
                         let menu_item = item.clone();
                         let fav_key = drag_favorites.then(|| item_favorite_key(item));
+                        let lock_target = matches!(
+                            picker.target,
+                            Target::Composer
+                                | Target::ForwardNote
+                                | Target::Field
+                                | Target::InventoryReply(_)
+                                | Target::Reaction { .. }
+                                | Target::StatusEmoji
+                        );
+                        let locked = lock_target
+                            && matches!(
+                                item,
+                                Item::Custom { id, animated, .. }
+                                    if self.picker_item_locked(*id, *animated)
+                            );
                         div()
                             .id(SharedString::from(format!("picker-cell-{index}-{offset}")))
+                            .relative()
                             .size(px(CELL))
                             .p(px(4.))
                             .rounded(px(4.))
@@ -1393,7 +1446,9 @@ impl Root {
                                 }),
                             )
                             .children(picture.map(|picture| {
-                                let art = img(picture).size(px(40.));
+                                let art = img(picture)
+                                    .size(px(40.))
+                                    .when(locked, |img| img.opacity(0.45));
                                 // An animated emoji plays under the pointer only (module 565645: hover or
                                 // interaction); the renderer advances the frames of an identified image.
                                 if selected {
@@ -1405,6 +1460,26 @@ impl Root {
                                     art.into_any_element()
                                 }
                             }))
+                            .when(locked, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(2.))
+                                        .bottom(px(2.))
+                                        .size(px(16.))
+                                        .rounded_full()
+                                        .bg(color("--background-base-lowest"))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path("icons/sticker_tier_lock.svg")
+                                                .size(px(10.))
+                                                .text_color(color("--text-muted")),
+                                        ),
+                                )
+                            })
                     }))
                     .into_any_element()
             }
@@ -1837,7 +1912,9 @@ impl Root {
                 | Target::StickerEmoji
                 | Target::OnboardingEmoji
                 | Target::GiftConfetti
+                | Target::ForumTagEmoji
                 | Target::ReasonEmoji(_)
+                | Target::PollAnswer(_)
         );
         // Gift Nitro's confetti picker: a title block over the search field, 117 down to the list, 392 of list and
         // the 48px inspector (design/dom/dm/gift-step2-confetti-picker-darker-cozy.json: 408 to 908, 0 to 557).
@@ -2628,14 +2705,17 @@ impl Root {
                             )
                     })),
             )
-            // Over the "Set your status" modal (5) and over Shop gift checkout modal (priority 3).
-            .with_priority(
-                if status_target || (self.shop.fiat_checkout.is_some() && gift_confetti) {
-                    5
-                } else {
-                    1
-                },
-            )
+            // Over Forum Tag Editor (6), "Set your status" (5), and Shop gift checkout / Create Poll modals (3).
+            .with_priority(if matches!(picker.target, Target::ForumTagEmoji) {
+                7
+            } else if status_target
+                || matches!(picker.target, Target::PollAnswer(_))
+                || (self.shop.fiat_checkout.is_some() && gift_confetti)
+            {
+                5
+            } else {
+                1
+            })
             .into_any_element(),
         )
     }

@@ -20,15 +20,20 @@ use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Keystroke, Window};
 /// Whether a key press with nothing focused starts typing in the composer (module 82038).
 pub(super) fn starts_typing(keystroke: &Keystroke) -> bool {
     let held = &keystroke.modifiers;
-    if held.control || held.platform || held.function {
+    let altgr = held.control && held.alt && keystroke.key_char.is_some();
+    if (held.control && !altgr) || held.platform || held.function {
         return false;
     }
     match keystroke.key.as_str() {
         "space" | "enter" | "backspace" | "delete" => true,
         // Tab from nowhere focuses the composer without typing anything.
         "tab" => !held.shift && !held.alt,
-        key if key.chars().count() == 1 => !held.alt || keystroke.key_char.is_some(),
-        _ => false,
+        key if key.chars().count() == 1 => !held.alt || altgr || keystroke.key_char.is_some(),
+        _ => (!held.alt || altgr)
+            && keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && s.chars().any(|c| !c.is_control())),
     }
 }
 
@@ -46,7 +51,11 @@ pub(super) fn type_to_focus_allowed(
     if matches!(key, "enter" | "space") {
         return false;
     }
-    !keyboard_mode || (key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()))
+    if !keyboard_mode {
+        return true;
+    }
+    let text = keystroke.key_char.as_deref().unwrap_or(key);
+    !text.is_empty() && text.chars().all(char::is_alphanumeric)
 }
 
 /// The text a press types: the platform's own character when it has one, else the key itself.
@@ -218,6 +227,30 @@ pub(super) fn field_is_undrawn(still_focused: bool, drawn_in_window: bool) -> bo
     still_focused && !drawn_in_window
 }
 
+/// Whether the composer is still focused on an undrawn frame during a transient channel switch and
+/// should refresh for one frame rather than losing focus or overriding a deliberate focus change.
+pub(super) fn keep_undrawn_composer_focus(
+    still_focused: bool,
+    drawn_in_window: bool,
+    is_composer: bool,
+    composer_reachable: bool,
+    layer_count: usize,
+) -> bool {
+    field_is_undrawn(still_focused, drawn_in_window)
+        && is_composer
+        && composer_reachable
+        && layer_count == 0
+}
+
+/// Fullscreen call or inline video overlays occlude and/or unmount the chat column, so the composer cannot be reached.
+pub(super) fn composer_blocked_by_fullscreen(
+    call_fullscreen: bool,
+    in_call: bool,
+    video_fullscreen: bool,
+) -> bool {
+    (call_fullscreen && in_call) || video_fullscreen
+}
+
 /// Where a field that just took focus gives it back: what had focus before it (the focus lock of module 315710
 /// keeps `document.activeElement` from when it mounted). `None` when nothing new is to be kept: the field is not a
 /// newcomer, or focus came from the field itself.
@@ -293,6 +326,8 @@ pub(in crate::ui) struct State {
     pub(super) explainer: super::explainer::Explainer,
     /// The focus stops of lists and controls, and the groups the arrow keys move in.
     pub(in crate::ui) stops: super::Stops,
+    /// Set when switching into a channel/DM so the composer receives focus on sync even for fast A -> B -> A switches.
+    pub(in crate::ui) pending_composer_focus: bool,
     /// The last text field that took focus, with what had focus before it: where focus goes back when the field's
     /// popout or dialog closes without giving it back itself.
     field_return: Option<(FocusHandle, Anchor)>,
@@ -322,30 +357,6 @@ impl Root {
                 self.invite_accept_open(),
                 self.monetization_modal_open(),
                 self.command_permissions_open(),
-                self.billing_address_modal.is_some(),
-                self.nitro_upsell_modal.is_some(),
-                self.gift_ready_modal.is_some(),
-                self.boost_cancel_modal.is_some(),
-                self.channel_link_modal.is_some(),
-                self.hub_add_server_modal.is_some(),
-                self.role_subscription_modal.is_some(),
-                self.search_feedback_modal.is_some(),
-                self.payment_source_picker.is_some(),
-                self.notification_center_modal.is_some(),
-                self.shop_gift_cta_modal.is_some(),
-                self.soundmoji_popout.is_some(),
-                self.server_shop_modal.is_some(),
-                self.onboarding_flow_modal.is_some(),
-                self.nitro_referral_modal.is_some(),
-                self.shop_checkout_review_modal.is_some(),
-                self.join_request_modal.is_some(),
-                self.app_sub_cancel_modal.is_some(),
-                self.violation_detail_modal.is_some(),
-                self.purchase_waivers_modal.is_some(),
-                self.game_gift_redeem_modal.is_some(),
-                self.subscription_pause_modal.is_some(),
-                self.library.game_menu.is_some(),
-                self.library.hide_confirm.is_some(),
                 self.menu.is_some(),
                 self.context.open.is_some(),
                 self.plus_menu,
@@ -400,8 +411,6 @@ impl Root {
                 self.frames_announcement,
                 self.spotify_actions.premium_dialog,
                 self.polls.modal_open(),
-                // Send a Gift and Select Plan: the page behind is out of the tab order.
-                self.nitro.purchase.is_some(),
                 self.search_filters.is_some(),
                 self.lightbox.is_some(),
                 self.clips_modal_open(),
@@ -431,6 +440,7 @@ impl Root {
             .into_iter()
             .filter(|open| *open)
             .count()
+            + self.overlay_modal_count()
     }
 
     /// Everything that sits over the page and gives focus back when it closes: dialogs and menus plus popouts.
@@ -463,13 +473,18 @@ impl Root {
         let Some(channel) = self.channel else {
             return false;
         };
-        if self.discover_active()
+        if composer_blocked_by_fullscreen(
+            self.vv.fullscreen,
+            self.call.is_some(),
+            self.video_hub.borrow().fullscreen.is_some(),
+        ) || self.discover_active()
             || self.nitro_open
             || self.quests_active()
             || self.shop_active()
             || self.guild_guide_open
             || self.channel_browser_open
             || self.screening_pending()
+            || self.is_lurking_current_guild()
             || self.member_view.is_some()
             || self.voice_view_open()
         {
@@ -559,10 +574,11 @@ impl Root {
             channel: self.channel,
         };
         let before = self.keys.seen;
+        let pending_composer = std::mem::take(&mut self.keys.pending_composer_focus);
         let anchor_before = self.keys.anchor.clone();
         let restore = self.keys.stack.observe(layers, &anchor_before);
         let mut target = restore;
-        if composer_returns(before, now) && self.composer_reachable() {
+        if (composer_returns(before, now) || pending_composer) && self.composer_reachable() {
             target = Some(Anchor::Composer);
         } else if layers == 0 && edit_starts(before, now) {
             target = Some(Anchor::Edit);
@@ -666,7 +682,18 @@ impl Root {
         }
         cx.on_next_frame(window, move |this, window, cx| {
             let still = window.focused(cx).as_ref() == Some(&focused);
-            if !field_is_undrawn(still, this.focus.contains_focused(window, cx)) {
+            let drawn = this.focus.contains_focused(window, cx);
+            if !field_is_undrawn(still, drawn) {
+                return;
+            }
+            if keep_undrawn_composer_focus(
+                still,
+                drawn,
+                focused == this.composer.read(cx).focus_handle(cx),
+                this.composer_reachable(),
+                this.layer_count(),
+            ) {
+                window.refresh();
                 return;
             }
             let back = this
@@ -814,6 +841,8 @@ impl Root {
                 composer.insert(&text, cx);
             }
         });
+        cx.notify();
+        window.refresh();
         true
     }
 
@@ -1301,5 +1330,51 @@ mod tests {
         assert!(edit_starts(same_now, switched_now));
 
         assert!(!edit_starts(same_now, same_now));
+    }
+
+    #[test]
+    fn starts_typing_and_focus_allow_unicode_turkish_and_windows_altgr() {
+        let mut turkish = Keystroke::parse("ğ").unwrap();
+        turkish.key_char = Some("ğ".to_owned());
+        assert!(starts_typing(&turkish));
+        assert!(type_to_focus_allowed(&turkish, true, true));
+
+        let mut altgr = Keystroke::parse("ctrl-alt-q").unwrap();
+        altgr.key_char = Some("@".to_owned());
+        assert!(starts_typing(&altgr));
+
+        let ctrl_only = Keystroke::parse("ctrl-a").unwrap();
+        assert!(!starts_typing(&ctrl_only));
+    }
+
+    #[test]
+    fn undrawn_composer_focus_does_not_steal_intentional_focus_or_loop_when_drawn() {
+        // Focus moved deliberately to another control (e.g. top-right search bar): never steal back.
+        assert!(!keep_undrawn_composer_focus(false, false, true, true, 0));
+        assert!(!field_is_undrawn(false, false));
+
+        // Composer is focused and drawn in the window: no refresh loop.
+        assert!(!keep_undrawn_composer_focus(true, true, true, true, 0));
+        assert!(!field_is_undrawn(true, true));
+
+        // Composer is still focused across a transient channel-switch undrawn frame: keep it.
+        assert!(keep_undrawn_composer_focus(true, false, true, true, 0));
+
+        // Overlay open or composer unreachable (e.g. forum view): let normal fallback run.
+        assert!(!keep_undrawn_composer_focus(true, false, true, true, 1));
+        assert!(!keep_undrawn_composer_focus(true, false, true, false, 0));
+    }
+
+    #[test]
+    fn call_and_video_fullscreen_block_composer_reachability_for_escape_routing() {
+        assert!(composer_blocked_by_fullscreen(true, true, false));
+        assert!(!composer_blocked_by_fullscreen(true, false, false));
+        assert!(composer_blocked_by_fullscreen(false, false, true));
+        assert!(!composer_blocked_by_fullscreen(false, true, false));
+
+        // While fullscreen makes composer_reachable() == false, focus blurs back to Root so Escape works
+        // and watch_undrawn_focus does not spin window.refresh().
+        assert!(blurs_composer(&Anchor::Composer, false, false));
+        assert!(!keep_undrawn_composer_focus(true, false, true, false, 0));
     }
 }

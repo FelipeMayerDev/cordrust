@@ -10,7 +10,7 @@ use super::video_tiles::{self, Candidate, TileKind};
 use super::{Root, color, icon};
 use crate::parity::Parity;
 use crate::storage;
-use dc_state::{Id, User};
+use dc_state::{Channel, Id, User};
 use dc_tokens::Theme;
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, Hsla, IntoElement, MouseMoveEvent, PathBuilder,
@@ -69,7 +69,8 @@ pub(super) fn activity_participants_subtitle(
         )
     }
 }
-const CHAT_WIDTH: f32 = 450.;
+/// Width of the docked voice/stage chat panel (`518530`).
+pub(super) const CHAT_WIDTH: f32 = 450.;
 const MORE_WIDTH: f32 = 239.6;
 
 /// The four checkboxes of the More Options menu; all on until the person changes them.
@@ -539,6 +540,7 @@ struct Participant {
     /// The mute and deafen marks of the person's voice state (module 175203 reads them for its name pill).
     marks: super::voice_marks::Marks,
     speaking: bool,
+    playing_soundboard: bool,
     tile: Candidate,
     /// Our own stream with Show My Screen Share off: `HIDDEN_STREAM` (module 568598), drawn as module 256195.
     hidden: bool,
@@ -852,6 +854,13 @@ impl Root {
         ))
     }
 
+    fn call_member_name(&self, guild: Option<Id>, user: &User) -> String {
+        guild
+            .and_then(|g| self.stores.members.get(g, user.id))
+            .and_then(|member| member.nick.clone())
+            .unwrap_or_else(|| user.display_name().to_owned())
+    }
+
     /// The candidates of the grid before the filter: a user tile for everyone in the channel, and a stream tile for
     /// everyone going live (`self_stream`) or whose stream this client sends or watches.
     fn participants(&self, guild: Id, channel: Id) -> Vec<Participant> {
@@ -871,12 +880,12 @@ impl Root {
                 .get(&state.user_id)
                 .is_some_and(|mix| mix.1);
             let marks = super::voice_marks::Marks::of(state, local_mute);
-            let speaking = self.speaking.contains(&state.user_id)
-                || self.soundboard.user_playing(state.user_id);
+            let speaking = self.speaking.contains(&state.user_id);
+            let playing_soundboard = self.soundboard.user_playing(state.user_id);
             let tile = Candidate {
                 user: state.user_id,
                 kind: TileKind::User,
-                name: user.display_name().to_owned(),
+                name: self.call_member_name(Some(guild), &user),
                 video,
                 going_live,
                 // Show My Own Camera off, or Disable Video of the person's menu (`isLocalVideoDisabled`).
@@ -892,6 +901,7 @@ impl Root {
                     user: user.clone(),
                     marks,
                     speaking: false,
+                    playing_soundboard: false,
                     tile: Candidate {
                         kind: TileKind::Stream,
                         connected: stream.is_some(),
@@ -905,6 +915,7 @@ impl Root {
                 user,
                 marks,
                 speaking,
+                playing_soundboard,
                 tile,
                 hidden: false,
                 ended: false,
@@ -935,6 +946,7 @@ impl Root {
                 user: owner.user.clone(),
                 marks: owner.marks,
                 speaking: false,
+                playing_soundboard: false,
                 tile: Candidate {
                     kind: TileKind::Stream,
                     going_live: true,
@@ -1031,7 +1043,7 @@ impl Root {
 
     /// The header crumb of a focused tile: the name with Screen for a stream, the name for a camera.
     fn focus_crumb(&self, person: &Participant) -> FocusCrumb {
-        let name = person.user.display_name().to_owned();
+        let name = person.tile.name.clone();
         let stream = person.tile.kind == TileKind::Stream;
         FocusCrumb {
             title: if stream {
@@ -1301,6 +1313,9 @@ impl Root {
         if window.is_fullscreen() != self.vv.fullscreen {
             window.toggle_fullscreen();
         }
+        if self.vv.fullscreen {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -1330,7 +1345,9 @@ impl Root {
                 .any(|person| person.video)
                 || self.call.as_ref().is_some_and(|call| call.camera);
         }
-        let body = self.call_view(guild, channel, width, height, cx);
+        let body = self
+            .stage_fullscreen_body(guild, channel, width, cx)
+            .unwrap_or_else(|| self.call_view(guild, channel, width, height, cx));
         Some(
             gpui::deferred(
                 div()
@@ -1367,7 +1384,7 @@ impl Root {
             .call
             .as_ref()
             .is_some_and(|call| call.channel == channel);
-        let chat = in_call && self.vv.chat_open.contains(&channel);
+        let chat = (!in_call || !self.call_popped_out()) && self.vv.chat_open.contains(&channel);
         // The docked chat sits beside the call, not over it: the call (its grid, the focused tile of module 699707
         // and the bar) has the width that is left (`width` of `ChannelCall`).
         let chat_room = if chat { CHAT_WIDTH } else { 0. };
@@ -1924,7 +1941,7 @@ impl Root {
                     // while idle too.
                     .children(mark.map(|mark| icon(mark, 16., "--white")))
                     .when(!idle, |this| {
-                        this.child(person.user.display_name().to_owned())
+                        this.child(person.tile.name.clone())
                     }),
             );
         let options = div()
@@ -2294,16 +2311,34 @@ impl Root {
                         this.child(options)
                     }),
             )
-            .when(person.speaking && !stream_tile, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(8.))
-                        .border_2()
-                        .border_color(color("--status-positive")),
-                )
-            })
+            .when(
+                (person.speaking || person.playing_soundboard)
+                    && !stream_tile
+                    && !is_focus
+                    && !outside,
+                |this| {
+                    let ring = if person.playing_soundboard {
+                        mid("--brand-500")
+                    } else {
+                        mid("--status-speaking")
+                    };
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.))
+                            .border_2()
+                            .border_color(ring)
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded(px(6.))
+                                    .border_2()
+                                    .border_color(mid("--background-base-lower")),
+                            ),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -2729,7 +2764,7 @@ impl Root {
             .when(self.in_a_stream(), |this| {
                 this.gap(px(8.)).child(
                     self.with_tip(
-                        "vstream-watch-multiple-tip",
+                        format!("vstream-watch-multiple-tip-{owner}"),
                         Tip::text(dc_intl::tr("Start watching multiple streams"), Side::Top),
                         div()
                             .id(SharedString::from(format!(
@@ -3493,152 +3528,164 @@ impl Root {
                 mic.into_any_element(),
                 camera.into_any_element(),
             ]))
-            .child(section(vec![
-                if streaming {
-                    div()
-                        .relative()
-                        .flex()
-                        .gap(px(1.))
-                        .child(self.anchor_probe("call-screen-group"))
-                        .child(
-                            self.with_tip(
-                                "call-screen-tip",
-                                Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
-                                // Module 958449: `useScreenshareLottie(streamActive ? "disable" : "enable")`.
-                                animated(
-                                    "call-screen",
-                                    &screen_id,
-                                    Anim::ScreenShare,
-                                    Some("disable"),
-                                    "--green-300",
-                                )
-                                .on_hover(lottie_hover(screen_id.clone(), cx))
-                                .rounded_l(px(8.))
-                                .bg(active_fill)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
+            .child(section(
+                [
+                    Some(if streaming {
+                        div()
+                            .relative()
+                            .flex()
+                            .gap(px(1.))
+                            .child(self.anchor_probe("call-screen-group"))
+                            .child(
+                                self.with_tip(
+                                    "call-screen-tip",
+                                    Tip::text(dc_intl::tr("Stop Streaming"), Side::Top),
+                                    // Module 958449: `useScreenshareLottie(streamActive ? "disable" : "enable")`.
+                                    animated(
+                                        "call-screen",
+                                        &screen_id,
+                                        Anim::ScreenShare,
+                                        Some("disable"),
+                                        "--green-300",
+                                    )
+                                    .on_hover(lottie_hover(screen_id.clone(), cx))
+                                    .rounded_l(px(8.))
+                                    .bg(active_fill)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx)),
+                                    ),
+                                    cx,
                                 ),
-                                cx,
-                            ),
-                        )
-                        .child({
-                            let open = self.vv.menu == Some(Menu::Share);
-                            self.bar_tip(
-                                "call-screen-chevron-tip",
-                                Tip::text(dc_intl::t("PdRCRg"), Side::Top),
-                                self.bar_opener(
-                                    nub("call-screen-chevron", "--icon-voice-connected", open),
-                                    "call-screen-chevron",
+                            )
+                            .child({
+                                let open = self.vv.menu == Some(Menu::Share);
+                                self.bar_tip(
+                                    "call-screen-chevron-tip",
+                                    Tip::text(dc_intl::t("PdRCRg"), Side::Top),
+                                    self.bar_opener(
+                                        nub("call-screen-chevron", "--icon-voice-connected", open),
+                                        "call-screen-chevron",
+                                        open,
+                                        cx,
+                                    )
+                                    .bg(active_fill)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.vv.quality_open = false;
+                                            this.toggle_bar_menu(
+                                                "call-screen-chevron",
+                                                Menu::Share,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                     open,
                                     cx,
                                 )
-                                .bg(active_fill)
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.vv.quality_open = false;
-                                        this.toggle_bar_menu(
-                                            "call-screen-chevron",
-                                            Menu::Share,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                                open,
-                                cx,
-                            )
-                        })
-                        .into_any_element()
-                } else {
-                    self.with_tip(
-                        "call-screen-tip",
-                        Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
-                        animated(
-                            "call-screen",
-                            &screen_id,
-                            Anim::ScreenShare,
-                            Some("enable"),
-                            "--white",
-                        )
-                        .on_hover(lottie_hover(screen_id.clone(), cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
-                        cx,
-                    )
-                    .into_any_element()
-                },
-                div()
-                    .id("call-activity-hover")
-                    .on_hover({
-                        let id = activity_id.clone();
-                        cx.listener(move |this, inside: &bool, _, cx| {
-                            lottie_icon::hover(&id, *inside);
-                            this.activity_mini_hover(*inside, cx);
-                        })
-                    })
-                    .child(
+                            })
+                            .into_any_element()
+                    } else {
                         self.with_tip(
-                            "call-activity-tip",
-                            Tip::text(dc_intl::tr("Start An Activity"), Side::Top),
-                            // Module 168754: the hover events, and `play()` (the `click` marker) on click.
+                            "call-screen-tip",
+                            Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
                             animated(
-                                "call-activity",
-                                &activity_id,
-                                Anim::Activity,
-                                None,
+                                "call-screen",
+                                &screen_id,
+                                Anim::ScreenShare,
+                                Some("enable"),
                                 "--white",
                             )
-                            .on_click({
+                            .on_hover(lottie_hover(screen_id.clone(), cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
+                            cx,
+                        )
+                        .into_any_element()
+                    }),
+                    Some(
+                        div()
+                            .id("call-activity-hover")
+                            .on_hover({
                                 let id = activity_id.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    lottie_icon::click(&id);
-                                    this.vv.activity_mini = false;
-                                    this.voice_activity_clicked(window, cx);
+                                cx.listener(move |this, inside: &bool, _, cx| {
+                                    lottie_icon::hover(&id, *inside);
+                                    this.activity_mini_hover(*inside, cx);
                                 })
-                            }),
+                            })
+                            .child(
+                                self.with_tip(
+                                    "call-activity-tip",
+                                    Tip::text(dc_intl::tr("Start An Activity"), Side::Top),
+                                    // Module 168754: the hover events, and `play()` (the `click` marker) on click.
+                                    animated(
+                                        "call-activity",
+                                        &activity_id,
+                                        Anim::Activity,
+                                        None,
+                                        "--white",
+                                    )
+                                    .on_click({
+                                        let id = activity_id.clone();
+                                        cx.listener(move |this, _, window, cx| {
+                                            lottie_icon::click(&id);
+                                            this.vv.activity_mini = false;
+                                            this.voice_activity_clicked(window, cx);
+                                        })
+                                    }),
+                                    cx,
+                                ),
+                            )
+                            .into_any_element(),
+                    ),
+                    self.can_use_soundboard().then(|| {
+                        div()
+                            .id("call-soundboard-hover")
+                            .relative()
+                            .on_hover({
+                                let id = soundboard_id.clone();
+                                cx.listener(move |this, inside: &bool, _, cx| {
+                                    if *inside
+                                        || this.panel.popout
+                                            != Some(super::voice_panel::Popout::Soundboard)
+                                    {
+                                        lottie_icon::hover(&id, *inside);
+                                    }
+                                    this.soundboard_hover(*inside, cx);
+                                })
+                            })
+                            .child(self.anchor_probe(super::soundboard::CALL_BUTTON))
+                            .children(self.soundboard_desktop_nux_popover(
+                                soundboard_open || self.vv.activity_mini,
+                                soundboard_reason.is_none(),
+                                self.stores.voice_members(guild, channel).len(),
+                                shown,
+                                cx,
+                            ))
+                            .child(self.bar_tip(
+                                "call-soundboard-tip",
+                                Tip::text(
+                                    dc_intl::tr(soundboard_reason.unwrap_or("Open Soundboard")),
+                                    Side::Top,
+                                ),
+                                soundboard,
+                                soundboard_open,
+                                cx,
+                            ))
+                            .into_any_element()
+                    }),
+                    Some(
+                        self.bar_tip(
+                            "call-more-tip",
+                            Tip::text(dc_intl::tr("More Options"), Side::Top),
+                            more,
+                            more_open,
                             cx,
                         ),
-                    )
-                    .into_any_element(),
-                div()
-                    .id("call-soundboard-hover")
-                    .relative()
-                    .on_hover({
-                        let id = soundboard_id.clone();
-                        cx.listener(move |this, inside: &bool, _, cx| {
-                            if *inside
-                                || this.panel.popout != Some(super::voice_panel::Popout::Soundboard)
-                            {
-                                lottie_icon::hover(&id, *inside);
-                            }
-                            this.soundboard_hover(*inside, cx);
-                        })
-                    })
-                    .child(self.anchor_probe(super::soundboard::CALL_BUTTON))
-                    .children(self.soundboard_desktop_nux_popover(
-                        soundboard_open || self.vv.activity_mini,
-                        soundboard_reason.is_none(),
-                        self.stores.voice_members(guild, channel).len(),
-                        shown,
-                        cx,
-                    ))
-                    .child(self.bar_tip(
-                        "call-soundboard-tip",
-                        Tip::text(
-                            dc_intl::tr(soundboard_reason.unwrap_or("Open Soundboard")),
-                            Side::Top,
-                        ),
-                        soundboard,
-                        soundboard_open,
-                        cx,
-                    ))
-                    .into_any_element(),
-                self.bar_tip(
-                    "call-more-tip",
-                    Tip::text(dc_intl::tr("More Options"), Side::Top),
-                    more,
-                    more_open,
-                    cx,
-                ),
-            ]))
+                    ),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ))
             .child({
                 // `eT` of module 105225: Stop Watching while the focused tile is a stream of someone else that this
                 // client watches, else Disconnect. On a change the button shrinks to 0.7 and fades to 0.2 (spring:
@@ -4651,7 +4698,7 @@ impl Root {
             .map(|uid| {
                 let user = self.stores.users.get(&uid);
                 let name = user
-                    .map(|u| u.display_name().to_owned())
+                    .map(|u| self.call_member_name(Some(guild), u))
                     .unwrap_or_else(|| format!("User {uid}"));
                 let avatar =
                     user.and_then(|u| self.images.get(&super::avatar_source(u).0).cloned());
@@ -4845,6 +4892,36 @@ impl Root {
 
     // ---- not in the call ----
 
+    pub(in crate::ui) fn locked_voice_channel_notice(&self, channel: &Channel) -> AnyElement {
+        div()
+            .id("locked-voice-channel-notice")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .child(icon("access_lock", 72., "--text-brand"))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight(700.))
+                    .text_color(color("--white"))
+                    .child("This is a locked voice channel"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(color("--white"))
+                    .child(format!(
+                        "You do not have permission to join {}.",
+                        channel.name
+                    )),
+            )
+            .into_any_element()
+    }
+
     /// `484191.js`: the channel's name and who is in it, over the blue gradient, with Join Voice.
     fn disconnected_view(
         &self,
@@ -4854,6 +4931,17 @@ impl Root {
         _height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(locked) = self.current_channel()
+            && !self.can_in_channel(locked, CONNECT)
+        {
+            return div()
+                .absolute()
+                .inset_0()
+                .bg(color("--black"))
+                .child(self.locked_voice_channel_notice(locked))
+                .child(self.call_header(channel, true, None, None, cx))
+                .into_any_element();
+        }
         let name = self
             .current_channel()
             .map(|channel| channel.name.clone())
@@ -4864,9 +4952,6 @@ impl Root {
             .into_iter()
             .map(|state| self.user_of(state.user_id))
             .collect();
-        let allowed = self
-            .current_channel()
-            .is_none_or(|channel| self.can_in_channel(channel, CONNECT));
         let avatars = people.iter().take(5).map(|user| {
             let picture = self.images.get(&super::avatar_source(user).0).cloned();
             div()
@@ -4932,14 +5017,10 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .bg(mid("--control-overlay-primary-background-default"))
                             .text_color(mid("--control-overlay-primary-text-default"))
-                            .when(!allowed, |this| this.opacity(0.5))
-                            .when(allowed, |this| {
-                                this.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.request_join_voice(guild, channel, cx)
-                                    },
-                                ))
-                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_join_voice(guild, channel, cx)
+                            }))
                             .child(dc_intl::tr("Join Voice")),
                     ),
             )
@@ -5005,7 +5086,7 @@ impl Root {
 
     /// The channel's own messages and composer, docked over the call's right edge (module 518530): 450px with a
     /// pixel of border, a 49px header with the chat icon, the name and a close button.
-    fn voice_chat_panel(&self, _guild: Id, channel: Id, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn voice_chat_panel(&self, _guild: Id, channel: Id, cx: &mut Context<Self>) -> AnyElement {
         let name = self
             .current_channel()
             .map(|channel| channel.name.clone())
@@ -5067,18 +5148,33 @@ impl Root {
     }
 
     /// The first row of a voice channel's chat: "Welcome to General!".
-    /// Whether the call view currently shows the docked chat.
+    /// Whether the call view or Stage view currently shows the docked chat.
     pub(super) fn voice_chat_docked(&self) -> bool {
-        self.voice_view_open()
-            && self.call.as_ref().is_some_and(|call| {
-                self.current_channel().is_some_and(|c| c.id == call.channel)
-                    && self.vv.chat_open.contains(&call.channel)
-            })
+        if self.vv.fullscreen && self.call.is_some() {
+            return false;
+        }
+        let in_voice = self.voice_view_open()
+            && self.channel.is_some_and(|ch| {
+                let popped_here = self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.channel == ch)
+                    && self.call_popped_out();
+                !popped_here && self.vv.chat_open.contains(&ch)
+            });
+        let in_stage = self.stage_view_open()
+            && self
+                .channel
+                .is_some_and(|ch| self.vv.chat_open.contains(&ch));
+        in_voice || in_stage
     }
 
-    pub(super) fn voice_welcome(&self) -> Option<AnyElement> {
+    pub(super) fn voice_welcome(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let channel = self.current_channel()?;
+        let target = channel.id;
         let name = channel.name.clone();
+        let can_edit = self.can_in_channel(channel, dc_state::permissions::MANAGE_CHANNELS)
+            || self.can_in_channel(channel, dc_state::permissions::MANAGE_ROLES);
         Some(
             div()
                 .pt(px(12.))
@@ -5118,26 +5214,32 @@ impl Root {
                                 .text_color(color("--text-default"))
                                 .child(dc_intl::format("JHKUGB", &[("channelName", name.into())])),
                         )
-                        .child(
-                            div().mt(px(12.)).flex().child(
-                                div()
-                                    .id("voice-edit-channel")
-                                    .h(px(32.))
-                                    .px(px(11.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(0x97979f1f))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .cursor_pointer()
-                                    .text_size(px(14.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(icon("settings_edit_pencil", 16., "--text-strong"))
-                                    .child("Edit Channel"),
-                            ),
-                        ),
+                        .when(can_edit, |col| {
+                            col.child(
+                                div().mt(px(12.)).flex().child(
+                                    div()
+                                        .id("voice-edit-channel")
+                                        .h(px(32.))
+                                        .px(px(11.))
+                                        .rounded(px(8.))
+                                        .bg(rgba(0x97979f1f))
+                                        .hover(|style| style.bg(color("--background-mod-normal")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
+                                        .font_weight(FontWeight(500.))
+                                        .text_color(color("--text-strong"))
+                                        .child(icon("settings_edit_pencil", 16., "--text-strong"))
+                                        .child(dc_intl::tr("Edit Channel"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_channel_settings(target, window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )

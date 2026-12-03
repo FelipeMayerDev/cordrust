@@ -751,6 +751,34 @@ fn parse_id(value: &Value) -> Option<Id> {
 impl Root {
     // ---- panel button ----
 
+    /// Module 123973 `Ay`: whether this voice channel permits opening and triggering the soundboard.
+    pub(super) fn can_use_soundboard(&self) -> bool {
+        let Some(call) = self.call.as_ref() else {
+            return false;
+        };
+        let Some(guild) = self.stores.guild(call.guild) else {
+            return true;
+        };
+        let Some(channel) = guild
+            .channels
+            .iter()
+            .find(|channel| channel.id == call.channel)
+        else {
+            return false;
+        };
+        if channel.kind != dc_state::ChannelKind::Voice {
+            return false;
+        }
+        self.stores.me().is_some_and(|me| {
+            permissions::can_in_channel(
+                guild,
+                channel,
+                me,
+                permissions::USE_SOUNDBOARD | permissions::SPEAK,
+            )
+        })
+    }
+
     /// Why the panel's soundboard button is dead, in the tooltip's words.
     pub(super) fn soundboard_disabled(&self) -> Option<&'static str> {
         let call = self.call.as_ref()?;
@@ -765,7 +793,10 @@ impl Root {
     }
 
     pub(super) fn toggle_soundboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.soundboard_disabled().is_some() || self.call.is_none() {
+        if !self.can_use_soundboard()
+            || self.soundboard_disabled().is_some()
+            || self.call.is_none()
+        {
             return;
         }
         self.toggle_panel_popout(Popout::Soundboard, cx);
@@ -1104,7 +1135,8 @@ impl Root {
         let Some(channel) = self.call.as_ref().map(|call| call.channel) else {
             return;
         };
-        if self.soundboard_disabled().is_some()
+        if !self.can_use_soundboard()
+            || self.soundboard_disabled().is_some()
             || access(sound, &self.soundboard_ctx()) != Access::Open
         {
             return;
@@ -2134,8 +2166,9 @@ impl Root {
             let viewport = f32::from(window.viewport_size().height);
             let top = (f32::from(at.y) - 8. - PICKER_HEIGHT)
                 .clamp(0., (viewport - PICKER_HEIGHT).max(0.));
-            // Layout snaps to whole pixels: the button's 224.5 is 225 in the capture.
-            let left = f32::from(at.x).round();
+            // Layout snaps to whole pixels, clamped inside the viewport so the 531px picker never clips off the right edge.
+            let max_left = (f32::from(window.viewport_size().width) - PICKER_WIDTH - 16.).max(16.);
+            let left = f32::from(at.x).round().clamp(16., max_left);
             div()
                 .id("soundboard-gift-popout")
                 .popout("soundboard-gift-popout", PopKind::Translate, PopSide::Top)
@@ -2497,7 +2530,8 @@ impl Root {
                                                     this.close_panel_popout(cx);
                                                     this.open_settings_page("voice-video", cx);
                                                 } else {
-                                                    cx.open_url("https://discord.com/nitro");
+                                                    this.close_panel_popout(cx);
+                                                    this.open_nitro(cx);
                                                 }
                                             }))
                                             .when(!nitro, |this| {

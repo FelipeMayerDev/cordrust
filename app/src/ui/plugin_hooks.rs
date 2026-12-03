@@ -134,7 +134,6 @@ pub(in crate::ui) mod scheduled_messages;
 pub(in crate::ui) mod sekai_stickers;
 pub(in crate::ui) mod shiki_codeblocks;
 mod show_badges_in_chat;
-pub(in crate::ui) mod show_hidden_channels;
 pub(in crate::ui) mod show_me_your_name;
 pub(in crate::ui) mod show_message_embeds;
 pub(in crate::ui) mod show_timeout_duration;
@@ -447,6 +446,11 @@ pub(super) fn hide_friend_request_count() -> bool {
 /// NoPendingCount's `hideMessageRequestsCount`: the Message Requests badge is hidden, the row stays.
 pub(super) fn hide_message_request_count() -> bool {
     hide_count("hideMessageRequestsCount")
+}
+
+/// NoPendingCount's `hidePremiumOffersCount`: hides unseen Nitro trial/discount offer badges.
+pub(super) fn hide_premium_offers_count() -> bool {
+    hide_count("hidePremiumOffersCount")
 }
 
 fn hide_count(setting: &str) -> bool {
@@ -1113,6 +1117,16 @@ pub(super) fn fixed_image_url(
 /// Friend Request", and the profile's More menu ends with that row.
 pub(super) fn cancel_friend_request() -> bool {
     !crate::plugins::bypassed() && crate::plugin_on!("CancelFriendRequest")
+}
+
+/// MutedServersActivityBadge (Equicord `src/plugins/mutedServersActivityBadge/index.ts`):
+/// keeps the server rail activity badge visible on muted servers instead of hiding it.
+pub(super) fn show_muted_server_activity_badges_in(state: &State) -> bool {
+    state.is_on("MutedServersActivityBadge")
+}
+
+pub(super) fn show_muted_server_activity_badges() -> bool {
+    !crate::plugins::bypassed() && crate::plugins::with(show_muted_server_activity_badges_in)
 }
 
 /// The label of all three.
@@ -1785,6 +1799,7 @@ mod tests {
             );
             assert!(split_large_messages::read(&state).is_none());
             assert!(!hide_count_in(&state, "hideMessageRequestsCount"));
+            assert!(!hide_count_in(&state, "hidePremiumOffersCount"));
             for def in crate::plugins::DEFS {
                 assert!(!state.is_on(def.id), "{} is off", def.id);
             }
@@ -1956,11 +1971,17 @@ mod tests {
     #[test]
     fn no_pending_count_hides_each_badge_by_its_setting() {
         assert!(!hide_count_in(&State::default(), "hideFriendRequestsCount"));
+        assert!(!hide_count_in(&State::default(), "hidePremiumOffersCount"));
         let mut state = with_on("NoPendingCount");
         assert!(hide_count_in(&state, "hideFriendRequestsCount"));
         assert!(hide_count_in(&state, "hideMessageRequestsCount"));
+        assert!(hide_count_in(&state, "hidePremiumOffersCount"));
         state.set_value("NoPendingCount", "hideMessageRequestsCount", &json!(false));
         assert!(!hide_count_in(&state, "hideMessageRequestsCount"));
+        assert!(hide_count_in(&state, "hideFriendRequestsCount"));
+        assert!(hide_count_in(&state, "hidePremiumOffersCount"));
+        state.set_value("NoPendingCount", "hidePremiumOffersCount", &json!(false));
+        assert!(!hide_count_in(&state, "hidePremiumOffersCount"));
         assert!(hide_count_in(&state, "hideFriendRequestsCount"));
     }
 
@@ -2321,6 +2342,15 @@ mod tests {
         assert!(fix_codeblock_gap_on_in(&with_on("FixCodeblockGap")));
         assert!(frequent_quick_switcher_on_in(&with_on(
             "FrequentQuickSwitcher"
+        )));
+    }
+
+    #[test]
+    fn muted_servers_activity_badge_is_registered_and_follows_switch() {
+        assert!(crate::plugins::registry_has("MutedServersActivityBadge"));
+        assert!(!show_muted_server_activity_badges_in(&State::default()));
+        assert!(show_muted_server_activity_badges_in(&with_on(
+            "MutedServersActivityBadge"
         )));
     }
 }

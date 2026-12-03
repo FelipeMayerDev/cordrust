@@ -12,7 +12,7 @@ use super::voice::{
     KEYBOARD_KEY, MOUSE_BUTTON, WINDOWS, modifier_codes, shortcut_down, shortcut_text, windows_code,
 };
 use super::{Page, Root, color, mask_icon};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::net::Update;
 use crate::storage;
 use crate::ui::keyboard::help::{Section, combo, sections};
@@ -113,6 +113,28 @@ const ACTIONS: &[(&str, &str, &str)] = &[
 ];
 
 const INSTANT_SCREEN_SHARE: &str = "INSTANT_SCREEN_SHARE";
+
+/// The label an action's row shows, `Keybind` for one this build does not list.
+fn action_label(action: &str) -> &'static str {
+    match action {
+        SOUNDBOARD_HOLD => return dc_intl::tr("Open Soundboard (Hold)"),
+        SOUNDBOARD_TOGGLE => return dc_intl::tr("Open Soundboard"),
+        _ => {}
+    }
+    ACTIONS
+        .iter()
+        .copied()
+        .chain(plugin_action())
+        .find(|(id, ..)| *id == action)
+        .map_or(dc_intl::tr("Keybind"), |(_, label, _)| dc_intl::tr(label))
+}
+
+/// Whether a keybind is bound system-wide here. Linux has no overlay, so its keybinds would only take keys from other
+/// apps (the desktop's portal grabs what it binds).
+fn bound_system_wide(keybind: &Keybind) -> bool {
+    !(cfg!(target_os = "linux")
+        && (keybind.action == OVERLAY_LOCK || keybind.action == OVERLAY_CHAT))
+}
 
 fn plugin_action() -> Option<(&'static str, &'static str, &'static str)> {
     instant_screenshare_keybind_on().then_some((
@@ -321,6 +343,7 @@ pub(in crate::ui) enum Effect {
     ToggleVoiceMode,
     ToggleStreamerMode,
     ToggleVoiceChat,
+    ToggleCamera,
     /// `PUSH_TO_TALK` and its priority form: the microphone is open while held.
     Talk(bool),
     /// `PUSH_TO_MUTE`: the microphone is closed while held.
@@ -345,6 +368,7 @@ pub(in crate::ui) fn effect(action: &str, down: bool, push_to_talk: bool) -> Opt
         "TOGGLE_VOICE_MODE" => down.then_some(Effect::ToggleVoiceMode),
         "TOGGLE_STREAMER_MODE" => down.then_some(Effect::ToggleStreamerMode),
         "TOGGLE_VOICE_CHANNEL_CHAT" => down.then_some(Effect::ToggleVoiceChat),
+        "TOGGLE_CAMERA" => down.then_some(Effect::ToggleCamera),
         "PUSH_TO_TALK" | "PUSH_TO_TALK_PRIORITY" => push_to_talk.then_some(Effect::Talk(down)),
         "PUSH_TO_MUTE" => (!push_to_talk).then_some(Effect::PushToMute(down)),
         OVERLAY_LOCK => (!down).then_some(Effect::ToggleOverlayLock),
@@ -383,7 +407,6 @@ pub(in crate::ui) struct State {
     select_for: String,
     /// The keybinds whose keys are down in the window right now.
     active: HashSet<String>,
-    #[cfg(windows)]
     hooks: Vec<(String, dc_hotkey::Hook)>,
     /// `PUSH_TO_MUTE` is held.
     pub temp_mute: bool,
@@ -440,11 +463,7 @@ impl Root {
     /// The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
     /// real keyboard) and none while a shortcut is being recorded.
     pub(in crate::ui) fn kb_sync_hooks(&mut self) {
-        // The hooks follow the list: one per registered keybind, none in a harness run (nothing there may read the
-        // real keyboard) and none while a shortcut is being recorded.
-        #[cfg(windows)]
-        {
-        let wanted: Vec<(String, Vec<[u32; 3]>)> = if storage::is_capture_run()
+        let wanted: Vec<(String, String, Vec<[u32; 3]>)> = if storage::is_capture_run()
             || self.settings_extra.kb.recording.is_some()
             || self.voice_is_recording()
         {
@@ -452,15 +471,15 @@ impl Root {
         } else {
             load()
                 .into_iter()
-                .filter(registered)
-                .map(|keybind| (keybind.id, keybind.shortcut))
+                .filter(|keybind| registered(keybind) && bound_system_wide(keybind))
+                .map(|keybind| (keybind.id, keybind.action, keybind.shortcut))
                 .collect()
         };
         let old = std::mem::take(&mut self.settings_extra.kb.hooks);
         let mut kept: Vec<(String, dc_hotkey::Hook)> = Vec::new();
         for (id, hook) in old {
-            match wanted.iter().find(|(wanted_id, _)| *wanted_id == id) {
-                Some((_, shortcut)) => {
+            match wanted.iter().find(|(wanted_id, ..)| *wanted_id == id) {
+                Some((_, _, shortcut)) => {
                     hook.set_shortcut(shortcut.clone());
                     kept.push((id, hook));
                 }
@@ -468,25 +487,33 @@ impl Root {
                 None => hook.stop(),
             }
         }
-        #[cfg(windows)]
-        for (id, shortcut) in &wanted {
+        #[cfg(any(windows, target_os = "linux"))]
+        for (id, action, shortcut) in &wanted {
             if kept.iter().any(|(kept_id, _)| kept_id == id) {
                 continue;
             }
             let updates = self.updates.clone();
             let keybind = id.clone();
-            match dc_hotkey::start(shortcut.clone(), move |down| {
-                let _ = updates.send(Update::Keybind {
-                    id: keybind.clone(),
-                    down,
-                });
-            }) {
+            // The Linux portal lists the keybind under its action's label and remembers its trigger by name.
+            let label = action_label(action);
+            match dc_hotkey::start_named(
+                &format!("keybind-{id}"),
+                label,
+                shortcut.clone(),
+                move |down| {
+                    let _ = updates.send(Update::Keybind {
+                        id: keybind.clone(),
+                        down,
+                    });
+                },
+            ) {
                 Ok(hook) => kept.push((id.clone(), hook)),
                 Err(error) => tracing::warn!("keybind hook not started: {error}"),
             }
         }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = &wanted;
         self.settings_extra.kb.hooks = kept;
-        }
     }
 
     /// The Soundboard Keybind modal (module 29681), from the soundboard's TIP line: the keybinds are off while it is
@@ -642,12 +669,18 @@ impl Root {
                 let key = "streaming_enable_streamer_mode";
                 let on = crate::notifications::switch_value(key, user).unwrap_or(false);
                 crate::notifications::set_switch(key, !on, user);
+                self.vv.notices.streamer_dismissed = false;
             }
             Effect::ToggleVoiceChat => {
                 if let Some(channel) = self.call.as_ref().map(|call| call.channel)
                     && !self.vv.chat_open.remove(&channel)
                 {
                     self.vv.chat_open.insert(channel);
+                }
+            }
+            Effect::ToggleCamera => {
+                if self.call.is_some() {
+                    self.voice_camera_clicked(cx);
                 }
             }
             Effect::Talk(held) => {
@@ -685,18 +718,14 @@ impl Root {
             } else {
                 self.settings_extra.kb.active.remove(&keybind.id);
             }
-            // With a hook running the hook reports it, with the window's keys included. The system hook is
-            // Windows-only; elsewhere the window's keys are the whole story.
-            #[cfg(windows)]
-            let hooked = self
+            // With a hook running the hook reports it, with the window's keys included.
+            if !self
                 .settings_extra
                 .kb
                 .hooks
                 .iter()
-                .any(|(hooked, _)| *hooked == keybind.id);
-            #[cfg(not(windows))]
-            let hooked = false;
-            if !hooked {
+                .any(|(hooked, _)| *hooked == keybind.id)
+            {
                 edges.push((keybind.id.clone(), down));
             }
         }
@@ -800,6 +829,7 @@ impl Root {
             Some(id.to_owned())
         };
         self.kb_sync_hooks();
+        self.sync_mouse_record_tap();
         cx.notify();
     }
 
@@ -807,6 +837,7 @@ impl Root {
         self.settings_extra.kb.recording = None;
         self.settings_extra.kb.held.clear();
         self.kb_sync_hooks();
+        self.sync_mouse_record_tap();
     }
 
     /// The desktop recorder takes one combo: it ends when the last of its keys is let go.
@@ -1242,6 +1273,7 @@ impl Root {
                     Some(id.clone())
                 };
                 this.kb_sync_hooks();
+                this.sync_mouse_record_tap();
                 cx.notify();
             }))
             .child(
@@ -1468,6 +1500,8 @@ mod tests {
             Some(Effect::PushToMute(true))
         );
         assert_eq!(effect("PUSH_TO_MUTE", true, true), None);
+        assert_eq!(effect("TOGGLE_CAMERA", true, false), Some(Effect::ToggleCamera));
+        assert_eq!(effect("TOGGLE_CAMERA", false, false), None);
         assert_eq!(effect("UNASSIGNED", true, false), None);
     }
 

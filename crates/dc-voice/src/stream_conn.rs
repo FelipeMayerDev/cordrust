@@ -262,6 +262,10 @@ impl Capture {
                 if worker.backend() == Some(dc_media::Backend::Hardware) {
                     return "MediaFoundation";
                 }
+                #[cfg(target_os = "linux")]
+                if worker.backend() == Some(dc_media::Backend::Hardware) {
+                    return "GStreamer";
+                }
                 let _ = worker;
                 "OpenH264"
             }
@@ -423,9 +427,9 @@ fn start_capture(
                     },
                 )
             };
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let worker = screen::Worker::start_at(settings, start, video, sound);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let worker = screen::Worker::start(settings, video, sound);
             worker
                 .map(|worker| {

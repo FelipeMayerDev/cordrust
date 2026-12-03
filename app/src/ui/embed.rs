@@ -96,21 +96,18 @@ fn toggle_embed_revealed(message_id: Id, index: usize) -> bool {
     }
 }
 
-/// `d` in module 354777 (`hasSpoilerEmbeds`): true when the message's paragraph content wraps a link inside `||...||`.
+/// `d` in module 354777 (`hasSpoilerEmbeds`): true when a paragraph-rooted message wraps a link inside `||...||`.
 pub(super) fn message_has_spoiler_link(content: &str) -> bool {
     let blocks = parse(content);
-    !blocks.is_empty()
-        && blocks
-            .iter()
-            .all(|block| matches!(block, Block::Paragraph(_)))
-        && blocks.iter().any(|block| {
-            matches!(
-                block,
-                Block::Paragraph(spans)
-                    if spans
-                        .iter()
-                        .any(|span| span.style.spoiler && matches!(span.kind, Kind::Link(_)))
-            )
+    matches!(blocks.first(), Some(Block::Paragraph(_)))
+        && blocks.iter().any(|block| match block {
+            Block::Paragraph(spans)
+            | Block::Heading { spans, .. }
+            | Block::Subtext(spans)
+            | Block::ListItem { spans, .. } => spans.iter().any(|span| {
+                span.style.spoiler && matches!(span.kind, Kind::Link(_) | Kind::AttachmentLink(_))
+            }),
+            Block::Quote(_) | Block::Code { .. } => false,
         })
 }
 
@@ -430,6 +427,23 @@ fn shrink(size: (f64, f64), available: f32) -> (f32, f32) {
     (shown, height * shown / width.max(1.))
 }
 
+/// Heading font size and line height for rich embeds (14px base) vs Components V2 TextDisplay (16px base).
+pub(super) fn embed_heading_metrics(base_size: f32, level: u8) -> (f32, f32) {
+    if base_size <= 14.5 {
+        match level {
+            1 => (20., 26.),
+            2 => (17., 22.),
+            _ => (15., 20.),
+        }
+    } else {
+        match level {
+            1 => (24., 33.),
+            2 => (20., 27.5),
+            _ => (16., 22.),
+        }
+    }
+}
+
 impl Root {
     /// Description and field text: markdown at 14/18 in the default text color, line breaks kept (`pre-line`).
     pub(super) fn embed_text(&self, text: &str, key: (u64, u32)) -> AnyElement {
@@ -439,6 +453,46 @@ impl Root {
     /// `embed_text` with another line height (a component's reduced text is 14/19.25).
     pub(super) fn embed_text_lined(&self, text: &str, key: (u64, u32), line: f32) -> AnyElement {
         self.embed_text_sized(text, key, 14., line)
+    }
+
+    fn embed_inline_block(
+        &self,
+        spans: &[Span],
+        text_color: gpui::Hsla,
+        size: f32,
+        weight: f32,
+        line: f32,
+        block_key: (u64, u32),
+    ) -> AnyElement {
+        let spoilers = Self::spoiler_run_starts(spans);
+        let pieces = super::plugin_hooks::url_highlighter::with_embed(|| {
+            spans
+                .iter()
+                .zip(&spoilers)
+                .map(|(span, start)| {
+                    let mut piece = self.piece_with_spoiler(
+                        span,
+                        *start,
+                        block_key,
+                        text_color,
+                        (size, weight, line),
+                    );
+                    if weight >= 700. {
+                        piece.font.weight = FontWeight(weight);
+                    }
+                    piece
+                })
+                .collect()
+        });
+        let element = crate::inline::inline(pieces, px(line))
+            .selectable(
+                block_key,
+                self.selection.clone(),
+                super::hsla_from(super::SELECTION),
+            )
+            .direction(crate::inline::Direction::AutoStart);
+        self.wire_inline_spans(element, spans, &spoilers, block_key, &[], &[])
+            .into_any_element()
     }
 
     /// `embed_text_lined` with another font size (a component's plain text outside a container is 16/22).
@@ -455,43 +509,126 @@ impl Root {
             .flex()
             .flex_col()
             .children(blocks.into_iter().enumerate().map(|(index, block)| {
-                let spans: Vec<Span> = match block {
-                    Block::Paragraph(spans)
-                    | Block::Quote(spans)
-                    | Block::Subtext(spans)
-                    | Block::Heading { spans, .. }
-                    | Block::ListItem { spans, .. } => spans,
-                    Block::Code { text, .. } => vec![Span {
-                        text,
-                        style: dc_markdown::Style::default(),
-                        kind: Kind::Text,
-                    }],
-                };
                 let block_key = (key.0, key.1 + index as u32);
-                let spoilers = Self::spoiler_run_starts(&spans);
-                let pieces = super::plugin_hooks::url_highlighter::with_embed(|| {
-                    spans
-                        .iter()
-                        .zip(&spoilers)
-                        .map(|(span, start)| {
-                            self.piece_with_spoiler(
-                                span,
-                                *start,
-                                block_key,
-                                base,
-                                (size, 400., line),
+                match block {
+                    Block::Paragraph(spans) => div()
+                        .min_h(px(line))
+                        .child(self.embed_inline_block(&spans, base, size, 400., line, block_key))
+                        .into_any_element(),
+                    Block::Heading { level, spans } => {
+                        let strong = self
+                            .official_text
+                            .get()
+                            .map_or_else(|| hsla("--text-strong"), gpui::Hsla::from);
+                        let (h_size, h_line) = embed_heading_metrics(size, level);
+                        let mt = if index == 0 { 2. } else { 8. };
+                        div()
+                            .mt(px(mt))
+                            .mb(px(4.))
+                            .child(self.embed_inline_block(
+                                &spans, strong, h_size, 700., h_line, block_key,
+                            ))
+                            .into_any_element()
+                    }
+                    Block::Subtext(spans) => {
+                        let muted = hsla("--interactive-text-default");
+                        let sub_size = (size - 2.).max(12.);
+                        let sub_line = (line - 2.).max(16.);
+                        let mt = if index == 0 { 0. } else { 2. };
+                        div()
+                            .mt(px(mt))
+                            .child(self.embed_inline_block(
+                                &spans, muted, sub_size, 400., sub_line, block_key,
+                            ))
+                            .into_any_element()
+                    }
+                    Block::ListItem {
+                        depth,
+                        number,
+                        spans,
+                    } => {
+                        let no_bullets = super::plugin_hooks::equi_tweaks::no_bullet_points();
+                        let indent = if no_bullets {
+                            0.
+                        } else {
+                            16. * (f32::from(depth) + 1.)
+                        };
+                        let mt = if index == 0 { 0. } else { 4. };
+                        let marker_color = color("--channels-default");
+                        let marker = match number {
+                            Some(number) => div()
+                                .absolute()
+                                .left(px(-18.))
+                                .top(px(0.))
+                                .text_size(px(size))
+                                .line_height(px(line))
+                                .text_color(marker_color)
+                                .child(format!("{number}."))
+                                .into_any_element(),
+                            None => {
+                                let disc = div()
+                                    .absolute()
+                                    .left(px(-15.))
+                                    .top(px((line * 0.5 - 2.5).max(5.)))
+                                    .size(px(5.))
+                                    .rounded_full();
+                                if depth == 0 {
+                                    disc.bg(marker_color).into_any_element()
+                                } else {
+                                    disc.border_1().border_color(marker_color).into_any_element()
+                                }
+                            }
+                        };
+                        div()
+                            .relative()
+                            .mt(px(mt))
+                            .ml(px(indent))
+                            .min_h(px(line))
+                            .when(!no_bullets, |d| d.child(marker))
+                            .child(
+                                self.embed_inline_block(&spans, base, size, 400., line, block_key),
                             )
-                        })
-                        .collect()
-                });
-                let element = crate::inline::inline(pieces, px(line))
-                    .selectable(
-                        block_key,
-                        self.selection.clone(),
-                        super::hsla_from(super::SELECTION),
-                    )
-                    .direction(crate::inline::Direction::AutoStart);
-                self.wire_inline_spans(element, &spans, &spoilers, block_key, &[], &[])
+                            .into_any_element()
+                    }
+                    Block::Quote(spans) => {
+                        let mt = if index == 0 { 0. } else { 4. };
+                        div()
+                            .mt(px(mt))
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(4.))
+                                    .rounded(px(4.))
+                                    .bg(color("--spine-default")),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .max_w(gpui::relative(0.95))
+                                    .pl(px(10.))
+                                    .pr(px(4.))
+                                    .child(self.embed_inline_block(
+                                        &spans,
+                                        hsla("--text-subtle"),
+                                        size,
+                                        400.,
+                                        line,
+                                        block_key,
+                                    )),
+                            )
+                            .into_any_element()
+                    }
+                    Block::Code { language, text } => {
+                        let gap = if index == 0 { 2. } else { 6. };
+                        let text = if crate::plugin_on!("Unindent") {
+                            crate::plugins::outgoing_text::unindent(&text)
+                        } else {
+                            text
+                        };
+                        self.code_block(block_key, gap, language.as_deref(), &text)
+                    }
+                }
             }))
             .into_any_element()
     }
@@ -558,13 +695,26 @@ impl Root {
         }
         let suppress = self.can_suppress_embeds(message);
         // A `/quests/{id}` link's card is a coded link (`QUESTS_EMBED`, `coded_link_cards.rs`).
-        let cards: Vec<AnyElement> = message
+        let mut cards: Vec<AnyElement> = message
             .embeds
             .iter()
             .enumerate()
             .filter(|(_, embed)| !embed_layout::left_out(embed))
             .filter_map(|(index, embed)| self.embed(message, index, embed, suppress, cx))
             .collect();
+        if message.flags & SUPPRESS_EMBEDS == 0 {
+            for (index, (url, height)) in
+                super::web_frames::spotify_fallback_frames(&message.content, &message.embeds)
+                    .into_iter()
+                    .enumerate()
+            {
+                cards.push(self.web_frame_box(
+                    format!("{}:spotify:{index}", message.id),
+                    url,
+                    height,
+                ));
+            }
+        }
         (!cards.is_empty()).then(|| {
             div()
                 .parity("embeds")
@@ -858,12 +1008,23 @@ impl Root {
                 }),
             )
             .when(playable, |this| {
+                let (hover_msg, press_msg, press_key) =
+                    (clicked.clone(), clicked.clone(), open.clone());
                 // Not in the pinned client: where the viewer opens from (`motion/media_open.rs`).
                 this.child(self.anchor_probe(super::lightbox::source_key(&open)))
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                         this.media_hover(&hovered, *inside, cx);
+                        if *inside {
+                            this.preload_lightbox_item(&hover_msg, &hovered);
+                        }
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            this.preload_lightbox_item(&press_msg, &press_key);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_lightbox(&clicked, &open, cx);
                     }))
@@ -1330,7 +1491,7 @@ impl Root {
         let limit = embed
             .inline_max_width()
             .map_or(520., |width| width.min(520.) as f32)
-            .min(self.content_width.max(1.));
+            .min(self.effective_content_width());
         let visible = reason.is_none_or(|_| is_embed_revealed(message.id, index));
         let media = self.embed_media(message, index, embed, (slot, limit, visible), cx)?;
         let Some(reason) = reason else {
@@ -1472,15 +1633,18 @@ impl Root {
             && !super::voice_video::client_unfocused(cx);
         let max_width = embed.max_width().map(|width| width as f32);
         let fixed = embed_layout::fixed_width(embed)
-            .map(|width| (width as f32).min(self.content_width.max(1.)));
+            .map(|width| (width as f32).min(self.effective_content_width()));
         let outer = fixed
             .or(max_width)
             .unwrap_or(GRID_MAX + BORDERS)
             .min(GRID_MAX + BORDERS)
-            .min(self.content_width.max(1.));
+            .min(self.effective_content_width());
         let content_width = (outer - BORDERS - PADDING_X).max(1.);
         // Text keys start past the message's own blocks so selections never collide.
-        let text_key = (message_id, 1000 + index as u32 * 100);
+        let text_key = (
+            message_id,
+            self.block_offset_override.get() + 1000 + (index as u32).min(140) * 100,
+        );
         let edge = match embed.color {
             Some(value) if value != 0x00ff_ffff => rgba((value << 8) | 0xff),
             _ => color("--border-normal"),
@@ -2068,6 +2232,15 @@ mod tests {
             "||just text|| https://example.com"
         ));
         assert!(!message_has_spoiler_link("> ||https://example.com||"));
+        assert!(message_has_spoiler_link(
+            "check ||https://example.com||\n```rust\nlet x = 1;\n```"
+        ));
+        assert!(message_has_spoiler_link(
+            "intro\n# ||https://example.com||"
+        ));
+        assert!(message_has_spoiler_link(
+            "intro\n- ||https://example.com||"
+        ));
 
         set_embed_revealed(987_654, 2, false);
         assert!(!is_embed_revealed(987_654, 2));
@@ -2210,5 +2383,23 @@ mod tests {
             sensitive_harm_flags(&stores, &make_msg("11", "3")),
             HARM_EXPLICIT | HARM_GORE
         );
+    }
+
+    #[test]
+    fn embed_block_markdown_metrics_and_block_variants() {
+        assert_eq!(embed_heading_metrics(14., 1), (20., 26.));
+        assert_eq!(embed_heading_metrics(14., 2), (17., 22.));
+        assert_eq!(embed_heading_metrics(14., 3), (15., 20.));
+        assert_eq!(embed_heading_metrics(16., 1), (24., 33.));
+        assert_eq!(embed_heading_metrics(16., 2), (20., 27.5));
+        assert_eq!(embed_heading_metrics(16., 3), (16., 22.));
+
+        let blocks = parse("# Title\n-# sub\n- item\n> quote\n```rs\nlet x = 1;\n```\nplain");
+        assert!(blocks.iter().any(|b| matches!(b, Block::Heading { level: 1, .. })));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Subtext(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::ListItem { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Quote(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Code { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Paragraph(_))));
     }
 }

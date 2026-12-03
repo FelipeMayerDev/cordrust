@@ -480,7 +480,7 @@ impl Cache {
         self.frame(key).is_some()
     }
 
-    fn decoded_used(&self) -> usize {
+    pub(super) fn decoded_used(&self) -> usize {
         self.entries.values().map(Tile::bytes).sum()
     }
 
@@ -861,6 +861,10 @@ impl Cache {
         let tile = self.entries.get(key)?;
         tile.frame.clone().or_else(|| tile.poster.clone())
     }
+
+    pub(super) fn has_frame(&self, key: &str) -> bool {
+        self.frame(key).is_some()
+    }
 }
 
 /// `wake` moved up to the next slot of `GRID` counted from `now`.
@@ -1208,7 +1212,17 @@ impl super::Root {
         key: &str,
         image: Arc<gpui::Image>,
         look: TileLook,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.media_tile_weak(key, image, look)
+    }
+
+    /// The tile itself, callable with either `&Context<Self>` or `&self` (via `self.weak`).
+    pub(super) fn media_tile_weak(
+        &self,
+        key: &str,
+        image: Arc<gpui::Image>,
+        look: TileLook,
     ) -> AnyElement {
         let TileLook {
             pixels,
@@ -1231,7 +1245,7 @@ impl super::Root {
             .register(key, &image, pixels, cover_fit, post, wanted);
         let cache = self.gif_tiles.clone();
         let key = key.to_owned();
-        let root = cx.entity().downgrade();
+        let root = self.weak.clone();
         div()
             .absolute()
             .top(px(0.))

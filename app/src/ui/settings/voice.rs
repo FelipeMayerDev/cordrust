@@ -1005,6 +1005,9 @@ impl Root {
             on,
             self.stores.current_user.as_ref().map(|user| user.id),
         ) {
+            if key == "streaming_enable_streamer_mode" {
+                self.vv.notices.streamer_dismissed = false;
+            }
             // NotificationSettingsStore feeds the badge and tray at once (596339 `Ni`, `NV`).
             self.refresh_notification_badge();
             return;
@@ -1284,6 +1287,7 @@ impl Root {
             silent_since: None,
             detecting: true,
         });
+        self.sync_ptt_hook();
         if let Some(call) = &self.call {
             call.controls.set_loopback(true);
             self.voice.preview = None;
@@ -1301,6 +1305,7 @@ impl Root {
         let Some(test) = self.voice.mic_test.take() else {
             return;
         };
+        self.sync_ptt_hook();
         tracing::debug!(
             seconds = test.started.elapsed().as_secs(),
             "mic test stopped"
@@ -1344,6 +1349,7 @@ impl Root {
                 self.voice.recording_held.clear();
                 self.sync_ptt_hook();
                 self.kb_sync_hooks();
+                self.sync_mouse_record_tap();
             } else if let Some(code) = code {
                 self.record_part(KEYBOARD_KEY, code);
             }
@@ -1390,6 +1396,7 @@ impl Root {
         if self.voice.recording && before > 0 && self.voice.recording_held.is_empty() {
             self.voice.recording = false;
             self.kb_sync_hooks();
+            self.sync_mouse_record_tap();
         }
     }
 
@@ -1440,6 +1447,7 @@ impl Root {
     pub(in crate::ui) fn voice_stop_recording(&mut self) {
         self.voice.recording = false;
         self.voice.recording_held.clear();
+        self.sync_mouse_record_tap();
     }
 
     pub(in crate::ui) fn voice_is_recording(&self) -> bool {
@@ -1482,8 +1490,6 @@ impl Root {
             return;
         }
         // While the system-wide hook runs it reports the keybind itself, with the window's keys included.
-        // The system hook is Windows-only.
-        #[cfg(windows)]
         if self.ptt_hook.is_some() {
             self.sync_ptt_hook();
             return;
@@ -1574,12 +1580,12 @@ impl Root {
         let stored = &self.voice.stored;
         let wanted = !storage::is_capture_run()
             && !self.voice.recording
-            && self.call.as_ref().is_some_and(|call| call.connected)
+            && (self.call.as_ref().is_some_and(|call| call.connected)
+                || self.voice.mic_test.is_some())
             && stored.effective().push_to_talk
             && !stored.shortcut.is_empty();
         if !wanted {
-            // Stopping lets go of push to talk (`on_change(false)`). The system hook is Windows-only.
-            #[cfg(windows)]
+            // Stopping lets go of push to talk (`on_change(false)`).
             if let Some(hook) = self.ptt_hook.take() {
                 hook.stop();
                 self.ptt_held_changed(false);
@@ -1587,7 +1593,7 @@ impl Root {
             return;
         }
         let shortcut = stored.shortcut.clone();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let hide = stored.hide_mouse_button;
             match &self.ptt_hook {
@@ -1597,7 +1603,8 @@ impl Root {
                 }
                 None => {
                     let updates = self.updates.clone();
-                    match dc_hotkey::start(shortcut, move |held| {
+                    let label = dc_intl::tr("Push to Talk");
+                    match dc_hotkey::start_named("push-to-talk", label, shortcut, move |held| {
                         set_push_to_talk_held(held);
                         let _ = updates.send(crate::net::Update::PushToTalk(held));
                     }) {
@@ -1610,7 +1617,7 @@ impl Root {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = shortcut;
     }
 
@@ -1640,8 +1647,6 @@ impl Root {
 
     /// The window lost the focus with no hook to see the keys: nothing may stay held.
     pub(in crate::ui) fn release_push_to_talk_on_blur(&mut self) {
-        // No system hook, no held key to let go of.
-        #[cfg(windows)]
         if self.ptt_hook.is_some() {
             return;
         }
@@ -2269,9 +2274,10 @@ impl Root {
                 "voice_select_headphones",
             ),
         };
-        // "default" first (named "Windows Default", the default device's name under it), then each device.
+        // "default" first ("Windows Default", or "Default" off Windows, the default device's name under it), then each
+        // device.
         let mut options: Vec<(String, Option<String>, Option<String>)> = vec![(
-            dc_intl::tr("Windows Default").to_owned(),
+            audio_menu::default_device_label(),
             default
                 .as_ref()
                 .map(|name| audio_menu::split_device(name).0),
@@ -2721,6 +2727,7 @@ impl Root {
                 this.ptt_down = false;
                 this.sync_ptt_hook();
                 this.kb_sync_hooks();
+                this.sync_mouse_record_tap();
                 cx.notify();
             }))
             .child(

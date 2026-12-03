@@ -410,7 +410,10 @@ impl Def {
 }
 
 pub(crate) fn def(id: &str) -> Option<&'static Def> {
-    DEFS.iter().find(|def| def.id == id)
+    static BY_ID: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static Def>> =
+        std::sync::OnceLock::new();
+    let map = BY_ID.get_or_init(|| DEFS.iter().map(|def| (def.id, def)).collect());
+    map.get(id).copied()
 }
 
 const RPC_ACTIVITY_TYPES: &[(&str, Lit)] = &[
@@ -989,11 +992,6 @@ pub(crate) const IDLE_SETTINGS: &[(&str, &str, &str)] = &[
         "showGithubOrgs",
         "the original asks api.github.com for the organisations of a GitHub account; plugin code sends nothing, so \
          only the accounts Discord lists show",
-    ),
-    (
-        "NoPendingCount",
-        "hidePremiumOffersCount",
-        "the app's Home badge does not count unseen Nitro offers yet (`getUnacknowledgedOffers`), so there is no count to hide",
     ),
     (
         "ShowBadgesInChat",
@@ -8701,6 +8699,16 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
+        id: "MutedServersActivityBadge",
+        name: "MutedServersActivityBadge",
+        description: "Keeps the servers activity badge visible even when server is muted.",
+        origin: Origin::Equicord,
+        source: "src/plugins/mutedServersActivityBadge/index.ts",
+        authors: &["NiNoX"],
+        default_on: false,
+        settings: &[],
+    },
+    Def {
         id: "MutualGroupDMs",
         name: "MutualGroupDMs",
         description: "Shows mutual group DMs in profiles.",
@@ -11643,48 +11651,6 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "In the full profile",
                 description: "Show connected accounts in the full-size profile modal.",
                 kind: Kind::Switch { default: true },
-            },
-        ],
-    },
-    Def {
-        id: "ShowHiddenChannels",
-        name: "ShowHiddenChannels",
-        description: "Shows hidden channels with a lock icon and channel details screen.",
-        origin: Origin::Vencord,
-        source: "src/plugins/showHiddenChannels/index.tsx",
-        authors: &[
-            "BigDuck",
-            "AverageReactEnjoyer",
-            "D3SOX",
-            "Ven",
-            "Nuckyz",
-            "Nickyux",
-            "Rini",
-            "Oggetto",
-        ],
-        default_on: false,
-        settings: &[
-            Setting {
-                key: "channelStyle",
-                label: "Channel Style",
-                description: "The style used to display hidden channels.",
-                kind: Kind::Select {
-                    options: &[("Classic", Lit::Int(0)), ("Muted", Lit::Int(1))],
-                    default: 0,
-                },
-            },
-            Setting {
-                key: "showMode",
-                label: "Show Mode",
-                description: "The mode used to display hidden channels.",
-                kind: Kind::Select {
-                    options: &[
-                        ("Lock Icon replacing channel icon", Lit::Int(0)),
-                        ("Eye icon on the right", Lit::Int(1)),
-                        ("Lock icon on the right", Lit::Int(2)),
-                    ],
-                    default: 0,
-                },
             },
         ],
     },

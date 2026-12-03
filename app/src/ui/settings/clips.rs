@@ -625,6 +625,12 @@ impl ClipsState {
             .collect()
     }
 
+    /// Active `SAVE_CLIP` keybind label, or `None` when unbound.
+    pub(in crate::ui) fn keybind_label(&self) -> Option<String> {
+        let text = shortcut_text(&self.keybind);
+        (!text.is_empty()).then_some(text)
+    }
+
     /// `canShowReminders()`: the Reminders switch.
     pub(in crate::ui) fn reminders_enabled(&self) -> bool {
         self.store.settings.reminders_enabled
@@ -1776,6 +1782,7 @@ impl Root {
         self.clips.recording = !self.clips.recording;
         self.clips.recording_held.clear();
         self.sync_clips_hook();
+        self.sync_mouse_record_tap();
     }
 
     /// Reset to default: the keybind is `alt+c` again.
@@ -1810,6 +1817,7 @@ impl Root {
             self.clips.recording = false;
             self.clips.recording_held.clear();
             self.sync_clips_hook();
+            self.sync_mouse_record_tap();
         } else if let Some(code) = windows_code(key) {
             self.clips_record_part(KEYBOARD_KEY, code);
         }
@@ -1905,6 +1913,7 @@ impl Root {
         if before > 0 && self.clips.recording_held.is_empty() {
             self.clips.recording = false;
             self.sync_clips_hook();
+            self.sync_mouse_record_tap();
         }
     }
 

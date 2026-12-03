@@ -1,5 +1,4 @@
-//! No system-wide keybinds here: [`start`] refuses, and the caller keeps its in-window keybinds. A Linux hook needs the
-//! X server's raw input events (XInput2) or the desktop portal's GlobalShortcuts on Wayland.
+//! No system-wide keybinds here: [`start`] refuses, and the caller keeps its in-window keybinds.
 
 use crate::Part;
 
@@ -15,10 +14,33 @@ pub fn start(
     Err("System-wide keybinds are not available on this platform")
 }
 
+/// Refuses, as [`start`] does.
+pub fn start_named(
+    name: &str,
+    description: &str,
+    shortcut: Vec<Part>,
+    on_change: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<Hook, &'static str> {
+    let _ = (name, description);
+    start(shortcut, on_change)
+}
+
 impl Hook {
     /// The keybind changed on the settings page.
     pub fn set_shortcut(&self, shortcut: Vec<Part>) {
         let _ = shortcut;
+    }
+
+    pub fn set_hide_mouse_button(&self, hide: bool) {
+        let _ = hide;
+    }
+
+    pub fn set_trigger_on_main(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    pub fn trigger_description(&self) -> Option<String> {
+        None
     }
 
     /// Lets go of the keybind.
@@ -38,4 +60,8 @@ pub fn watch_mouse(
 
 impl MouseTap {
     pub fn stop(self) {}
+}
+
+pub fn raw_mouse_active() -> bool {
+    false
 }

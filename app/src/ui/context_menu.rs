@@ -12,7 +12,7 @@ use dc_state::permissions::{self, CREATE_INSTANT_INVITE, MANAGE_CHANNELS, MANAGE
 use dc_state::{Channel, ChannelKind, Id};
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, IntoElement, Pixels, Point, SharedString,
-    Window, anchored, deferred, div, prelude::*, px,
+    Window, anchored, deferred, div, img, prelude::*, px,
 };
 use serde_json::json;
 
@@ -1423,6 +1423,9 @@ pub(super) struct SubRow {
     pub caret: bool,
     /// A check box row (`MenuCheckboxItem`) without a role dot: a forum tag of Edit Tags.
     pub checkbox: bool,
+    /// Leading emoji on a forum tag row (`leftIcon`, module 565846).
+    pub emoji_id: Option<Id>,
+    pub emoji_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3070,6 +3073,8 @@ pub(super) fn edit_tag_rows(tags: &[&dc_state::ForumTag], applied: &[Id]) -> Vec
                 disabled: full && !on,
                 id: tag.id,
                 checkbox: true,
+                emoji_id: tag.emoji_id,
+                emoji_name: tag.emoji_name.clone(),
                 ..SubRow::default()
             }
         })
@@ -3261,6 +3266,7 @@ pub(super) struct GuildFacts {
     pub unread: bool,
     pub can_invite: bool,
     pub can_manage_channels: bool,
+    pub can_create_events: bool,
     pub can_manage_guild: bool,
     pub hide_muted: bool,
     pub owner: bool,
@@ -3302,15 +3308,19 @@ pub(super) fn guild_items(facts: GuildFacts, level: &str) -> Vec<Entry> {
         dc_intl::tr("Edit Per-server Profile"),
     ));
     group(&mut out, settings);
+    let mut create = Vec::new();
     if facts.can_manage_channels {
-        group(
-            &mut out,
-            vec![
-                Row::new(Act::CreateChannel, dc_intl::tr("Create Channel")),
-                Row::new(Act::CreateCategory, dc_intl::tr("Create Category")),
-                Row::new(Act::CreateEvent, dc_intl::tr("Create Event")),
-            ],
-        );
+        create.push(Row::new(Act::CreateChannel, dc_intl::tr("Create Channel")));
+        create.push(Row::new(
+            Act::CreateCategory,
+            dc_intl::tr("Create Category"),
+        ));
+    }
+    if facts.can_create_events {
+        create.push(Row::new(Act::CreateEvent, dc_intl::tr("Create Event")));
+    }
+    if !create.is_empty() {
+        group(&mut out, create);
     }
     group(
         &mut out,
@@ -4543,6 +4553,27 @@ impl Root {
         })
     }
 
+    fn member_is_admin(&self, guild: Id, user: Id) -> bool {
+        let Some(known) = self.stores.guild(guild) else {
+            return false;
+        };
+        if known.owner_id == Some(user) {
+            return true;
+        }
+        let has_admin = |role_id: &Id| {
+            known.role_permissions.get(role_id).is_some_and(|perms| {
+                *perms & permissions::ADMINISTRATOR == permissions::ADMINISTRATOR
+            })
+        };
+        if has_admin(&guild) {
+            return true;
+        }
+        self.stores
+            .members
+            .get(guild, user)
+            .is_some_and(|member| member.roles.iter().any(has_admin))
+    }
+
     /// The Roles submenu (module 180798): with Manage Roles, every role below our highest (a role above is listed
     /// only when the person holds it, and is disabled), checked when held; without it, just the roles they hold.
     fn role_sub_rows(&self, guild: Id, user: Id) -> Vec<SubRow> {
@@ -4668,6 +4699,19 @@ impl Root {
         match channel {
             Some(channel) => permissions::can_in_channel(guild, channel, me, bit),
             None => permissions::can_in_guild(guild, me, bit),
+        }
+    }
+
+    pub(super) fn my_permission_any(&self, guild: Id, channel: Option<&Channel>, bits: u64) -> bool {
+        let Some(me) = self.stores.me() else {
+            return false;
+        };
+        let Some(guild) = self.stores.guild(guild) else {
+            return false;
+        };
+        match channel {
+            Some(channel) => permissions::can_any_in_channel(guild, channel, me, bits),
+            None => permissions::can_any_in_guild(guild, me, bits),
         }
     }
 
@@ -5529,10 +5573,15 @@ impl Root {
                         can_invite: self.my_permission(guild, None, CREATE_INSTANT_INVITE)
                             || known.vanity_url_code.is_some(),
                         can_manage_channels: self.my_permission(guild, None, MANAGE_CHANNELS),
-                        can_manage_guild: self.my_permission(
+                        can_create_events: self.my_permission_any(
                             guild,
                             None,
-                            permissions::MANAGE_GUILD,
+                            permissions::ADMINISTRATOR | permissions::CREATE_EVENTS,
+                        ),
+                        can_manage_guild: self.my_permission_any(
+                            guild,
+                            None,
+                            super::guild_menu::SETTINGS_ACCESS,
                         ),
                         hide_muted: self.hide_muted(guild),
                         owner: known.owner_id == self.stores.current_user.as_ref().map(|me| me.id),
@@ -6142,6 +6191,11 @@ impl Root {
                     .current_user
                     .as_ref()
                     .is_some_and(|me| me.id == user);
+                let can_moderate = guild.is_some_and(|guild| {
+                    self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
+                        && self.outranks(guild, user)
+                        && !self.member_is_admin(guild, user)
+                });
                 let facts = UserFacts {
                     name: known.username.clone(),
                     me,
@@ -6151,23 +6205,22 @@ impl Root {
                     nickname: self.nickname_for(user).is_some(),
                     blocked: self.stores.relationships.get(&user) == Some(&2),
                     ignored: self.stores.is_ignored(user),
-                    can_moderate: guild.is_some_and(|guild| {
-                        self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
-                    }),
+                    can_moderate,
                     can_kick: guild.is_some_and(|guild| {
                         self.my_permission(guild, None, permissions::KICK_MEMBERS)
+                            && self.outranks(guild, user)
                     }),
-                    can_ban: guild.is_some_and(|guild| {
-                        self.my_permission(guild, None, permissions::BAN_MEMBERS)
-                    }),
+                    can_ban: !known.bot
+                        && guild.is_some_and(|guild| {
+                            self.my_permission(guild, None, permissions::BAN_MEMBERS)
+                                && self.outranks(guild, user)
+                        }),
                     developer,
                     invite_servers: !me && !self.invite_servers(Some(user)).is_empty(),
                     ring: self.ring_row_for(user, guild),
                     server_voice: guild.and_then(|guild| self.server_voice_of(guild, user, me)),
-                    in_timeout: guild.is_some_and(|guild| self.is_in_timeout(guild, user))
-                        && guild.is_some_and(|guild| {
-                            self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
-                        }),
+                    in_timeout: can_moderate
+                        && guild.is_some_and(|guild| self.is_in_timeout(guild, user)),
                     in_call: true,
                     self_voice: me.then(|| (self.engine_mute(), self.self_deaf)),
                     voice_muted: self.context.mix.get(&user).is_some_and(|mix| mix.1),
@@ -6195,6 +6248,11 @@ impl Root {
                     .current_user
                     .as_ref()
                     .is_some_and(|me| me.id == user);
+                let can_moderate = guild.is_some_and(|guild| {
+                    self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
+                        && self.outranks(guild, user)
+                        && !self.member_is_admin(guild, user)
+                });
                 let facts = UserFacts {
                     name: known.username.clone(),
                     me,
@@ -6208,15 +6266,16 @@ impl Root {
                         self.my_permission(guild, None, permissions::MANAGE_NICKNAMES)
                             && self.outranks(guild, user)
                     }),
-                    can_moderate: guild.is_some_and(|guild| {
-                        self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
-                    }),
+                    can_moderate,
                     can_kick: guild.is_some_and(|guild| {
                         self.my_permission(guild, None, permissions::KICK_MEMBERS)
+                            && self.outranks(guild, user)
                     }),
-                    can_ban: guild.is_some_and(|guild| {
-                        self.my_permission(guild, None, permissions::BAN_MEMBERS)
-                    }),
+                    can_ban: !known.bot
+                        && guild.is_some_and(|guild| {
+                            self.my_permission(guild, None, permissions::BAN_MEMBERS)
+                                && self.outranks(guild, user)
+                        }),
                     mod_view: guild.is_some_and(|guild| self.can_open_mod_view(guild)),
                     developer,
                     dm: None,
@@ -6229,10 +6288,8 @@ impl Root {
                         self.ring_row_for(user, guild)
                     },
                     server_voice: guild.and_then(|guild| self.server_voice_of(guild, user, me)),
-                    in_timeout: guild.is_some_and(|guild| self.is_in_timeout(guild, user))
-                        && guild.is_some_and(|guild| {
-                            self.my_permission(guild, None, permissions::MODERATE_MEMBERS)
-                        }),
+                    in_timeout: can_moderate
+                        && guild.is_some_and(|guild| self.is_in_timeout(guild, user)),
                     roles: guild.is_some_and(|guild| !self.role_sub_rows(guild, user).is_empty()),
                     verify: guild.and_then(|guild| self.verify_state(guild, user, me)),
                     in_call: from_voice_row
@@ -6617,7 +6674,10 @@ impl Root {
     }
 
     pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context.open.take().is_some() {
+        if let Some(open) = self.context.open.take() {
+            if matches!(open.target, Target::Dm(_)) {
+                self.hovered_dm = None;
+            }
             self.context.apps_active_section = None;
             self.context.apps_active_bounds = None;
             cx.notify();
@@ -7685,7 +7745,19 @@ impl Root {
             (Act::PrivacySettings, Target::Guild(_)) => {
                 self.open_settings_section(dc_intl::tr("Data & Privacy"), cx)
             }
-            (Act::EditProfile, _) => self.open_settings_section(dc_intl::tr("Account"), cx),
+            (
+                Act::EditProfile,
+                Target::Guild(guild)
+                | Target::User {
+                    guild: Some(guild),
+                    ..
+                }
+                | Target::OverlayUser {
+                    guild: Some(guild),
+                    ..
+                },
+            ) => self.open_profile_editor_for(Some(guild), None, cx),
+            (Act::EditProfile, _) => self.open_profile_editor_for(None, None, cx),
             (Act::CreateChannel | Act::CreateCategory, Target::Guild(guild)) => {
                 self.select(guild, None);
                 self.open_create_channel(act == Act::CreateCategory, window, cx);
@@ -8034,7 +8106,11 @@ impl Root {
             (Act::ReportStage, Target::Channel(channel)) => self.open_report_stage(channel, cx),
             (Act::OpenChat, Target::Channel(channel)) => {
                 if let Some(guild) = self.guild_of_channel(channel) {
+                    self.vv.chat_open.insert(channel);
                     self.select(guild, Some(channel));
+                    if !self.stores.messages.contains_key(&channel) {
+                        let _ = self.requests.send(Request::LoadMessages { channel });
+                    }
                 }
             }
             // Modules 182061 (close / open), 707792 (lock / unlock) and 41402 (pin / unpin), as module 7909 sends them.
@@ -8778,6 +8854,9 @@ impl Root {
             ) => self.open_favorite_nickname(id, window, cx),
             // A direct message is pinned by its own override on the "@me" settings (`xl` of module 816662).
             (Act::PinDm, Target::Dm(id)) => {
+                if self.hovered_dm == Some(id) {
+                    self.hovered_dm = None;
+                }
                 let flags = self.stores.guild_settings.channel(0, id).flags ^ PINNED;
                 self.patch_channel_override(0, id, json!({"flags": flags}));
             }
@@ -9786,6 +9865,8 @@ impl Root {
                         radio,
                         caret,
                         checkbox,
+                        emoji_id,
+                        emoji_name,
                         ..
                     } = sub;
                     // A role's row, or a forum tag's (Edit Tags): the check box at the end.
@@ -9906,8 +9987,57 @@ impl Root {
                                 )
                                 .into_any_element(),
                         ),
-                        // GAP: a forum tag's emoji (`leftIcon` of module 565846) is not drawn before its name.
-                        None if checkbox => None,
+                        None if checkbox => {
+                            if let Some(eid) = emoji_id {
+                                let key = format!("custom:{eid}");
+                                let url =
+                                    format!("https://cdn.discordapp.com/emojis/{eid}.webp?size=48");
+                                let pic = self.images.get(&key).cloned();
+                                if pic.is_none() {
+                                    self.images.want(key, url);
+                                }
+                                pic.map(|picture| {
+                                    div()
+                                        .size(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(img(picture).size(px(16.)).rounded(px(2.)))
+                                        .into_any_element()
+                                })
+                            } else {
+                                emoji_name.filter(|em| !em.is_empty()).map(|em| {
+                                    let pic = dc_tokens::emoji_file(&em).and_then(|file| {
+                                        let key = format!("emoji:{em}");
+                                        let url = format!(
+                                            "{}/assets/{file}",
+                                            dc_proto::pin::WEBAPP_ORIGIN
+                                        );
+                                        let cached = self.images.get(&key).cloned();
+                                        if cached.is_none() {
+                                            self.images.want(key, url);
+                                        }
+                                        cached
+                                    });
+                                    div()
+                                        .size(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(match pic {
+                                            Some(picture) => {
+                                                img(picture).size(px(16.)).into_any_element()
+                                            }
+                                            None => div()
+                                                .text_size(px(14.))
+                                                .line_height(px(16.))
+                                                .child(em)
+                                                .into_any_element(),
+                                        })
+                                        .into_any_element()
+                                })
+                            }
+                        }
                         None => on
                             .then(|| icon("checkbox_check", 16., "--text-link").into_any_element()),
                     };
@@ -10922,6 +11052,9 @@ mod tests {
             last_message_id: None,
             overwrites: Vec::new(),
             user_limit: 0,
+            bitrate: 64_000,
+            video_quality_mode: 1,
+            rtc_region: None,
             topic: None,
             rate_limit_per_user: 0,
             flags: 0,
@@ -11319,6 +11452,7 @@ mod tests {
             GuildFacts {
                 can_invite: true,
                 can_manage_channels: true,
+                can_create_events: true,
                 can_manage_guild: true,
                 ..GuildFacts::default()
             },
@@ -11328,6 +11462,24 @@ mod tests {
         assert!(shown.contains(&"Create Event".to_owned()));
         assert!(shown.contains(&"Leave Server".to_owned()));
         assert!(!shown.contains(&"Security Actions".to_owned()));
+        let event_only = labels(&guild_items(
+            GuildFacts {
+                can_create_events: true,
+                ..GuildFacts::default()
+            },
+            "x",
+        ));
+        assert!(event_only.contains(&"Create Event".to_owned()));
+        assert!(!event_only.contains(&"Create Channel".to_owned()));
+        let chan_only = labels(&guild_items(
+            GuildFacts {
+                can_manage_channels: true,
+                ..GuildFacts::default()
+            },
+            "x",
+        ));
+        assert!(chan_only.contains(&"Create Channel".to_owned()));
+        assert!(!chan_only.contains(&"Create Event".to_owned()));
         // Module 664967: Edit Security Actions while a pause runs, before Leave Server.
         let lockdown = labels(&guild_items(
             GuildFacts {
@@ -11787,6 +11939,16 @@ mod tests {
         assert!(rows[0].on && rows[0].checkbox && !rows[1].on && !rows[1].disabled);
         let full = edit_tag_rows(&tags, &[1, 4, 5, 6, 7]);
         assert!(!full[0].disabled && full[1].disabled);
+        let emoji_tag = dc_state::ForumTag {
+            id: 9,
+            name: "bug".into(),
+            moderated: false,
+            emoji_name: Some("🐛".into()),
+            emoji_id: Some(42),
+        };
+        let emoji_rows = edit_tag_rows(&[&emoji_tag], &[]);
+        assert_eq!(emoji_rows[0].emoji_id, Some(42));
+        assert_eq!(emoji_rows[0].emoji_name.as_deref(), Some("🐛"));
         assert_eq!(toggled_tags(&[1, 3], 1), Some(vec![3]));
         assert_eq!(toggled_tags(&[1], 3), Some(vec![1, 3]));
         assert_eq!(toggled_tags(&[1, 4, 5, 6, 7], 3), None);

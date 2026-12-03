@@ -55,7 +55,8 @@ pub const NOT_FOUND: &str = "No camera was detected";
 /// How long [`Camera::start`] waits for the device to open before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A capture device. `id` identifies the backend and goes back into [`Camera::start`].
+/// A capture device. `id` goes back into [`Camera::start`]; it is `mf:<symbolic link>` or `dshow:<moniker>` on Windows
+/// and `v4l2:/dev/videoN` on Linux.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraDevice {
     pub id: String,
@@ -74,8 +75,8 @@ pub struct CameraFrame {
 pub(crate) enum DeviceRef<'a> {
     MediaFoundation(&'a str),
     DirectShow(&'a str),
-    #[cfg(target_os = "linux")]
-    Video4Linux(usize),
+    /// A V4L2 device node (`/dev/videoN`).
+    V4l2(&'a str),
 }
 
 const MAX_ID_BYTES: usize = 4096;
@@ -87,17 +88,12 @@ pub(crate) fn parse_device_id(id: &str) -> Result<DeviceRef<'_>> {
             "camera device id is too long or holds a NUL",
         ));
     }
-    #[cfg(target_os = "linux")]
-    if let Some(index) = id.strip_prefix("v4l2:") {
-        return index
-            .parse()
-            .map(DeviceRef::Video4Linux)
-            .map_err(|_| Error::invalid("invalid Video4Linux camera index"));
-    }
     if let Some(rest) = id.strip_prefix("mf:").filter(|rest| !rest.is_empty()) {
         Ok(DeviceRef::MediaFoundation(rest))
     } else if let Some(rest) = id.strip_prefix("dshow:").filter(|rest| !rest.is_empty()) {
         Ok(DeviceRef::DirectShow(rest))
+    } else if let Some(rest) = id.strip_prefix("v4l2:").filter(|rest| !rest.is_empty()) {
+        Ok(DeviceRef::V4l2(rest))
     } else {
         Err(Error::invalid(
             "camera device id is not one from camera::devices()",
@@ -434,6 +430,18 @@ fn run(
 ) -> Result<()> {
     let mut pipeline = Pipeline::new(target)?;
     let device = device.map(parse_device_id).transpose()?;
+    #[cfg(target_os = "linux")]
+    let legacy_path;
+    #[cfg(target_os = "linux")]
+    let device = match device {
+        Some(DeviceRef::V4l2(index)) if index.bytes().all(|b| b.is_ascii_digit()) => {
+            legacy_path = format!("/dev/video{index}");
+            Some(legacy_path.as_str())
+        }
+        Some(DeviceRef::V4l2(path)) => Some(path),
+        None => None,
+        Some(_) => return Err(Error::invalid("not a Linux camera id")),
+    };
     platform::run(
         &state.stop,
         device,

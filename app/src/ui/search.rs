@@ -18,7 +18,25 @@ mod inline;
 
 pub(super) const RESULTS_KEY: &str = "search-results";
 /// `rgba(253, 184, 51, 0.3)` behind matched words in the capture.
-const HIGHLIGHT: u32 = 0xfdb8334d;
+pub(super) const HIGHLIGHT: u32 = 0xfdb8334d;
+
+fn first_http_url(content: &str) -> Option<String> {
+    content.split_whitespace().find_map(|token| {
+        let trimmed = token.trim_start_matches(['(', '[', '<', '"', '\'']);
+        let stripped = trimmed.trim_end_matches(['.', ',', ')', '!', '?', ']', '>', '"', '\'']);
+        (stripped.starts_with("http://") || stripped.starts_with("https://"))
+            .then(|| stripped.to_owned())
+    })
+}
+
+/// Module 252715 / `BBH`: search result sort modes (`sort-by-option-*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SortMode {
+    #[default]
+    Newest,
+    Oldest,
+    MostRelevant,
+}
 
 pub(crate) struct Search {
     pub field: Entity<Editor>,
@@ -32,7 +50,8 @@ pub(crate) struct Search {
     pub shown: Option<String>,
     /// Last shown query retained while the search panel plays its close animation.
     pub last_shown: Option<String>,
-    pub oldest_first: bool,
+    pub sort: SortMode,
+    pub sort_open: bool,
     /// The method and route of the last search request, for the harness.
     pub last_route: Option<String>,
     /// The offset of the page shown (`getSearchResultsOffset`): 25 times the page index.
@@ -46,6 +65,30 @@ pub(crate) struct Search {
     pub scroll: gpui::ScrollHandle,
     /// SearchQueryStore `showBlockedResults`: the results of blocked and ignored people are shown too.
     pub show_blocked: bool,
+}
+
+/// Builds the `sort_by`, `sort_order`, and `offset` query parameters for the selected [`SortMode`].
+pub(super) fn sort_query_params(sort: SortMode, offset: u64) -> Vec<String> {
+    match sort {
+        SortMode::MostRelevant => vec![
+            "sort_by=relevance".to_owned(),
+            "sort_order=desc".to_owned(),
+            format!("offset={offset}"),
+        ],
+        SortMode::Newest | SortMode::Oldest => {
+            // Not in the pinned client: SearchFix past offset 5000 (`plugin_hooks/search_fix.rs`).
+            let (sent_oldest_first, sent_offset) =
+                super::plugin_hooks::search_fix(sort == SortMode::Oldest, offset);
+            vec![
+                "sort_by=timestamp".to_owned(),
+                format!(
+                    "sort_order={}",
+                    if sent_oldest_first { "asc" } else { "desc" }
+                ),
+                format!("offset={sent_offset}"),
+            ]
+        }
+    }
 }
 
 /// The line under the results that hides or shows those of blocked and ignored people (module 36544): what is hidden
@@ -229,7 +272,7 @@ fn decode(text: &str) -> String {
 
 /// The results of either search: a GET's body, or the messages tab of the tabs search's answer (`body.tabs.messages`,
 /// which carries `total_results`, `messages`, `threads` as the GET's body does).
-fn results_body(fetched: &serde_json::Value) -> &serde_json::Value {
+pub(super) fn results_body(fetched: &serde_json::Value) -> &serde_json::Value {
     let body = if fetched.get("ok").is_some() && fetched.get("status").is_some() {
         &fetched["body"]
     } else {
@@ -308,11 +351,14 @@ impl Root {
             field.set_token_ranges(inline::token_ranges);
             field
         });
-        let events = cx.subscribe(&field, |this, editor, event: &EditorEvent, cx| {
+        let events = cx.subscribe_in(&field, window, |this, editor, event: &EditorEvent, window, cx| {
             match event {
                 EditorEvent::Submit(text) => {
                     editor.update(cx, |editor, _| editor.set_text(text));
                     this.run_search(text.clone(), cx);
+                    if this.search.as_ref().is_some_and(|search| !search.focused) {
+                        window.focus(&this.focus, cx);
+                    }
                 }
                 EditorEvent::Cancel => this.clear_search(cx),
                 EditorEvent::Edited => {
@@ -347,7 +393,8 @@ impl Root {
             focused: false,
             shown: None,
             last_shown: None,
-            oldest_first: false,
+            sort: SortMode::default(),
+            sort_open: false,
             last_route: None,
             offset: 0,
             carried_total: None,
@@ -421,6 +468,7 @@ impl Root {
             search.field.update(cx, |editor, _| editor.set_text(""));
             search.shown = None;
             search.focused = false;
+            search.sort_open = false;
             // `cleanUpSearchState`: the choice to show blocked results goes with the search.
             search.show_blocked = false;
         }
@@ -503,19 +551,11 @@ impl Root {
                 _ => params.push(format!("has={}", encode(&lower))),
             }
         }
-        let oldest_first = self
+        let sort_mode = self
             .search
             .as_ref()
-            .is_some_and(|search| search.oldest_first);
-        // Not in the pinned client: SearchFix past offset 5000 (`plugin_hooks/search_fix.rs`).
-        let (sent_oldest_first, sent_offset) =
-            super::plugin_hooks::search_fix(oldest_first, offset);
-        params.push("sort_by=timestamp".to_owned());
-        params.push(format!(
-            "sort_order={}",
-            if sent_oldest_first { "asc" } else { "desc" }
-        ));
-        params.push(format!("offset={sent_offset}"));
+            .map_or(SortMode::Newest, |search| search.sort);
+        params.extend(sort_query_params(sort_mode, offset));
         self.fetched.remove(RESULTS_KEY);
         let all_dms = self.search_all_dms()
             && !(channels.len() == 1 && self.channel == channels.first().copied());
@@ -800,19 +840,73 @@ impl Root {
     fn search_result(
         &self,
         message: &Message,
+        card_index: usize,
         words: &[String],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let avatar = self.images.get(&avatar_source(&message.author).0).cloned();
+        let avatar = self
+            .images
+            .get(&self.guild_avatar_source(&message.author).0)
+            .cloned();
         let target = message.clone();
         let menu_target = message.clone();
+        let group = SharedString::from(format!("search-card-{}", message.id));
+        let avatar_trigger = self.message_author_trigger(
+            format!("search-avatar-{}", message.id),
+            message,
+            div()
+                .size(px(40.))
+                .rounded_full()
+                .overflow_hidden()
+                .children(avatar.map(|image| img(image).size(px(40.)).rounded_full())),
+            cx,
+        );
+        let author_trigger = self.message_author_trigger(
+            format!("search-author-{}", message.id),
+            message,
+            div()
+                .line_height(px(22.))
+                .font_weight(FontWeight(500.))
+                .text_color(self.guild_author_color(message.author.id, "--text-strong"))
+                .hover(|style| style.underline())
+                .child(self.guild_display_name(&message.author)),
+            cx,
+        );
+        let prev_media_width = self.media_width_override.replace(Some(295.));
+        let prev_block_offset = self.block_offset_override.replace(
+            crate::inline::scoped_block_offset(crate::inline::SEARCH_BLOCK_OFFSET, card_index),
+        );
+        let prev_words = std::mem::replace(&mut *self.search_highlight_words.borrow_mut(), words.to_vec());
+        let body = (!message.content.is_empty() && !self.hides_inline_media_content(message))
+            .then(|| self.content_in(message, cx));
+        let forwarded = self.forwarded_block(message, cx);
+        let accessories = self.accessories(message, cx);
+        *self.search_highlight_words.borrow_mut() = prev_words;
+        self.block_offset_override.set(prev_block_offset);
+        self.media_width_override.set(prev_media_width);
         div()
             .id(SharedString::from(format!("search-result-{}", message.id)))
+            .group(group.clone())
+            .relative()
             // Module 36544 `handleContextMenu`: the result's own menu (module 847342).
-            .on_mouse_down(
+            .on_mouse_up(
                 gpui::MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
                     cx.stop_propagation();
+                    if this.menu_hit.is_none()
+                        && this.chat_extra.game_mention_hit.is_none()
+                        && this.chat_extra.mention_hit.is_none()
+                        && this.chat_extra.attachment_hit.is_none()
+                        && let Some(url) = first_http_url(&menu_target.content)
+                    {
+                        this.menu_hit = Some((
+                            event.position,
+                            super::menu::Hit::Link {
+                                label: url.clone(),
+                                url,
+                            },
+                        ));
+                    }
                     this.open_search_result_menu(event.position, menu_target.clone(), cx);
                 }),
             )
@@ -821,17 +915,8 @@ impl Root {
             .border_1()
             .border_color(color("--border-subtle"))
             .bg(color("--background-surface-high"))
-            .cursor_pointer()
+            .overflow_hidden()
             .hover(|style| style.bg(color("--background-surface-higher")))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // Module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
-                if !this.jump_allowed(&target) {
-                    cx.notify();
-                    return;
-                }
-                this.jump_to_message_in(this.guild, target.channel_id, target.id, true, None);
-                cx.notify();
-            }))
             .child(
                 div()
                     .relative()
@@ -844,19 +929,14 @@ impl Root {
                             .left(px(16.))
                             .top(px(10.))
                             .size(px(40.))
-                            .children(avatar.map(|image| img(image).size(px(40.)).rounded_full())),
+                            .child(avatar_trigger),
                     )
                     .child(
                         div()
                             .h(px(22.))
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight(500.))
-                                    .text_color(color("--text-strong"))
-                                    .child(message.author.display_name().to_owned()),
-                            )
+                            .child(author_trigger)
                             .child(
                                 div()
                                     .ml(px(4.))
@@ -869,16 +949,52 @@ impl Root {
                                     )),
                             ),
                     )
-                    .child(self.highlighted(&message.content, words, 16., 400.))
-                    // A voice message result shows its player under the header, as the message row does.
-                    .children(message.is_voice_message().then(|| {
-                        div().mt(px(8.)).flex().children(
-                            message
-                                .attachments
-                                .iter()
-                                .map(|attachment| self.voice_pill(message, attachment, cx)),
-                        )
-                    })),
+                    .children(body)
+                    .children(forwarded)
+                    .children(accessories),
+            )
+            // `button_36544`: Jump button, top right while hovered, matching Pinned Messages.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .invisible()
+                    .group_hover(group, |style| style.visible())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("search-jump-{}", message.id)))
+                            .h(px(32.))
+                            .px(px(11.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--control-secondary-border-default"))
+                            .bg(color("--control-secondary-background-default"))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--control-secondary-text-default"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                // Module 36544: `k.A(e, n) && n()`, the check of module 81437 before the route changes.
+                                if !this.jump_allowed(&target) {
+                                    cx.notify();
+                                    return;
+                                }
+                                this.jump_to_message_in(
+                                    this.guild,
+                                    target.channel_id,
+                                    target.id,
+                                    true,
+                                    None,
+                                );
+                                cx.notify();
+                            }))
+                            .child(dc_intl::tr("Jump")),
+                    ),
             )
             .into_any_element()
     }
@@ -976,30 +1092,48 @@ impl Root {
             })
             .collect();
         let guild = self.current_guild();
-        let channel_name = |id: Id| -> (String, bool, String) {
+        let guild_id = guild.map(|g| g.id);
+        enum GroupKind {
+            GuildChannel,
+            Thread,
+            Dm,
+            GroupDm,
+        }
+        let channel_name = |id: Id| -> (String, GroupKind, String) {
             if let Some((_, name, parent)) = threads.iter().find(|(thread, _, _)| *thread == id) {
                 let parent_name = guild
                     .and_then(|guild| guild.channels.iter().find(|channel| channel.id == *parent))
                     .map(|channel| channel.name.clone())
                     .unwrap_or_default();
-                return (name.clone(), true, parent_name);
+                return (name.clone(), GroupKind::Thread, parent_name);
             }
-            let channel =
-                guild.and_then(|guild| guild.channels.iter().find(|channel| channel.id == id));
-            let category = channel
-                .and_then(|channel| channel.parent_id)
-                .and_then(|parent| {
-                    guild.and_then(|guild| guild.channels.iter().find(|known| known.id == parent))
-                })
-                .map(|category| category.name.clone())
-                .unwrap_or_default();
-            (
-                channel
-                    .map(|channel| channel.name.clone())
-                    .unwrap_or_default(),
-                false,
-                category,
-            )
+            if let Some(channel) =
+                guild.and_then(|guild| guild.channels.iter().find(|channel| channel.id == id))
+            {
+                let category = channel
+                    .parent_id
+                    .and_then(|parent| {
+                        guild.and_then(|guild| guild.channels.iter().find(|known| known.id == parent))
+                    })
+                    .map(|category| category.name.clone())
+                    .unwrap_or_default();
+                return (channel.name.clone(), GroupKind::GuildChannel, category);
+            }
+            if let Some(dm) = self
+                .stores
+                .private_channels
+                .iter()
+                .find(|dm| dm.id == id)
+            {
+                let name = self.private_channel_name(dm);
+                let kind = if dm.kind == 3 {
+                    GroupKind::GroupDm
+                } else {
+                    GroupKind::Dm
+                };
+                return (name, kind, String::new());
+            }
+            (String::new(), GroupKind::GuildChannel, String::new())
         };
         let mut groups: Vec<AnyElement> = Vec::new();
         let mut index = 0;
@@ -1009,22 +1143,36 @@ impl Root {
             while end < results.len() && results[end].channel_id == channel {
                 end += 1;
             }
-            let (name, thread, parent) = channel_name(channel);
+            let (name, kind, parent) = channel_name(channel);
+            let is_thread = matches!(kind, GroupKind::Thread);
+            let (lead_icon, is_dm) = match kind {
+                GroupKind::Thread => ("search_thread", false),
+                GroupKind::GuildChannel => ("text_channel", false),
+                GroupKind::Dm => ("inbox_at", true),
+                GroupKind::GroupDm => ("roles_group", true),
+            };
             groups.push(
                 div()
                     .mb(px(24.))
                     .child(
                         div()
+                            .id(SharedString::from(format!("search-group-{channel}-{index}")))
                             .mb(px(8.))
                             .h(px(20.))
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_dm {
+                                    this.select_home(Some(channel));
+                                } else if let Some(gid) = guild_id {
+                                    this.select(gid, Some(channel));
+                                }
+                                cx.notify();
+                            }))
                             .flex()
                             .items_center()
                             .child(div().pr(px(4.)).child(icon(
-                                if thread {
-                                    "search_thread"
-                                } else {
-                                    "text_channel"
-                                },
+                                lead_icon,
                                 16.,
                                 "--text-strong",
                             )))
@@ -1034,39 +1182,43 @@ impl Root {
                                     .min_w(px(0.))
                                     .child(self.highlighted(&name, &words, 16., 500.)),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .child(div().ml(px(4.)).pr(px(4.)).child(icon(
-                                        if thread {
-                                            "text_channel"
-                                        } else {
-                                            "search_category"
-                                        },
-                                        12.,
-                                        "--text-default",
-                                    )))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .font_weight(FontWeight(500.))
-                                            .text_color(color("--text-default"))
-                                            .child(parent),
-                                    ),
-                            ),
+                            .when(!parent.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(div().ml(px(4.)).pr(px(4.)).child(icon(
+                                            if is_thread {
+                                                "text_channel"
+                                            } else {
+                                                "search_category"
+                                            },
+                                            12.,
+                                            "--text-default",
+                                        )))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .line_height(px(16.))
+                                                .font_weight(FontWeight(500.))
+                                                .text_color(color("--text-default"))
+                                                .child(parent),
+                                        ),
+                                )
+                            }),
                     )
                     .children(
                         results[index..end]
                             .iter()
-                            .map(|message| self.search_result(message, &words, cx)),
+                            .enumerate()
+                            .map(|(offset, message)| {
+                                self.search_result(message, index + offset, &words, cx)
+                            }),
                     )
                     .into_any_element(),
             );
             index = end;
         }
-        let oldest_first = search.oldest_first;
         // Module 477654: the count the pager pages and whether page 400's warning stands.
         let pager_total = self.search_pager_total(total);
         let page_warning =
@@ -1092,6 +1244,8 @@ impl Root {
                 .child(label)
         };
         let shown = query.clone();
+        let empty = total == Some(0) && groups.is_empty() && blocked == 0 && ignored == 0;
+        let sort_popout = self.search_sort_popout(shown, search, cx);
         Some(
             div()
                 .flex_none()
@@ -1155,19 +1309,17 @@ impl Root {
                                         }),
                                     ),
                                 )
-                                // Sort flips between newest and oldest first and searches again.
                                 .child(
                                     button("search-sort", "search_sort", dc_intl::tr("Sort"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(search) = this.search.as_mut() {
-                                            search.oldest_first = !oldest_first;
-                                            // Another sort is another pagination key: no count is carried.
-                                            search.carried_total = None;
-                                        }
-                                        this.fetched.remove(RESULTS_KEY);
-                                        this.run_search(shown.clone(), cx);
-                                    }),
-                                )),
+                                        .relative()
+                                        .child(self.anchor_probe("search-sort"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(search) = this.search.as_mut() {
+                                                search.sort_open = !search.sort_open;
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
                 .child(
@@ -1187,6 +1339,26 @@ impl Root {
                                 .pt(px(16.))
                                 // `w && !s.isSearching`: the 400-page warning over the results.
                                 .when(page_warning, |this| this.child(self.search_page_warning()))
+                                .when(empty, |this| {
+                                    this.child(
+                                        div()
+                                            .py(px(64.))
+                                            .px(px(16.))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(12.))
+                                            .child(icon("search", 36., "--text-muted"))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .line_height(px(20.))
+                                                    .text_color(color("--text-muted"))
+                                                    .text_center()
+                                                    .child(dc_intl::t("V6nAfF")),
+                                            ),
+                                    )
+                                })
                                 .children(groups)
                                 .children((blocked > 0 || ignored > 0).then(|| {
                                     self.blocked_results_line(
@@ -1200,7 +1372,87 @@ impl Root {
                         .child(super::scrollbar::thin_vertical_fade(search.scroll.clone())),
                 )
                 .children(self.search_pager(pager_total, search.offset, cx))
+                .children(sort_popout)
                 .into_any_element(),
+        )
+    }
+
+    fn search_sort_popout(
+        &self,
+        shown: String,
+        search: &Search,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !search.sort_open {
+            return None;
+        }
+        let anchor = self.tip_anchors.borrow().get("search-sort").copied()?;
+        let options = [
+            (SortMode::Newest, dc_intl::t("CbaapP")),
+            (SortMode::Oldest, dc_intl::t("OukXZj")),
+            (SortMode::MostRelevant, dc_intl::t("q8gB52")),
+        ];
+        let menu = div()
+            .id("search-sort-menu")
+            .occlude()
+            .w(px(188.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color("--border-subtle"))
+            .bg(color("--background-surface-high"))
+            .shadow(vec![super::shadow_high()])
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if let Some(search) = this.search.as_mut() {
+                    search.sort_open = false;
+                }
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(options.into_iter().map(|(mode, label)| {
+                let selected = search.sort == mode;
+                let shown = shown.clone();
+                div()
+                    .id(SharedString::from(format!("sort-by-{mode:?}")))
+                    .h(px(34.))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(search) = this.search.as_mut() {
+                            search.sort = mode;
+                            search.sort_open = false;
+                            search.carried_total = None;
+                        }
+                        this.fetched.remove(RESULTS_KEY);
+                        this.run_search(shown.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .font_weight(FontWeight(500.))
+                            .text_color(color("--text-default"))
+                            .child(label),
+                    )
+                    .child(super::settings::radio_dot(selected))
+            }));
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .position(gpui::point(anchor.right(), anchor.bottom() + px(8.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .with_priority(3)
+            .into_any_element(),
         )
     }
 }
@@ -1335,5 +1587,70 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert_eq!(found[1], ("in", "general".to_owned()));
         assert_eq!(plain_words("from:x Fixture"), vec!["fixture".to_owned()]);
+    }
+
+    #[test]
+    fn most_relevant_sort_emits_relevance_and_preserves_tabs_payload() {
+        let params = super::sort_query_params(super::SortMode::MostRelevant, 25);
+        assert_eq!(
+            params,
+            vec!["sort_by=relevance", "sort_order=desc", "offset=25"]
+        );
+        let payload = tabs_payload(&params);
+        assert_eq!(payload["tabs"]["messages"]["sort_by"], "relevance");
+        assert_eq!(payload["tabs"]["messages"]["sort_order"], "desc");
+        assert_eq!(payload["tabs"]["messages"]["offset"], 25);
+    }
+
+    #[test]
+    fn split_search_highlight_spans_preserves_links_and_skips_spoilers() {
+        use dc_markdown::{Kind, Span, Style};
+
+        let spans = vec![
+            Span {
+                text: "See rust guide".to_owned(),
+                style: Style::default(),
+                kind: Kind::Text,
+            },
+            Span {
+                text: "https://example.com/rust".to_owned(),
+                style: Style::default(),
+                kind: Kind::Link("https://example.com/rust".to_owned()),
+            },
+            Span {
+                text: "secret rust".to_owned(),
+                style: Style {
+                    spoiler: true,
+                    ..Style::default()
+                },
+                kind: Kind::Text,
+            },
+        ];
+        let words = vec!["rust".to_owned()];
+        let (out, matched) = super::super::Root::split_search_highlight_spans(&spans, &words);
+        assert_eq!(out.len(), matched.len());
+
+        let summary: Vec<(&str, bool, bool)> = out
+            .iter()
+            .zip(matched.iter())
+            .map(|(span, &hit)| {
+                (
+                    span.text.as_str(),
+                    hit,
+                    matches!(&span.kind, Kind::Link(url) if url == "https://example.com/rust"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("See ", false, false),
+                ("rust", true, false),
+                (" guide", false, false),
+                ("https://example.com/", false, true),
+                ("rust", true, true),
+                ("secret rust", false, false),
+            ]
+        );
     }
 }

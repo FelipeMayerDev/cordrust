@@ -23,7 +23,7 @@ use serde_json::Value;
 
 /// Module 666394 (`EventRsvpPickerModal`): state for picking series vs single-occurrence RSVP.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RsvpPicker {
+pub(in super::super) struct RsvpPicker {
     pub event: Id,
     pub recurrence_id: String,
     /// True when the user is currently interested in the series (`8MPCVr` "I am not interested in..."),
@@ -67,7 +67,23 @@ pub(super) fn decide_rsvp_action(
     }
 }
 
-/// `rsvp` answers come back under this key, then the guild, the event and the answer (`1` put, `0` delete).
+/// Parses the suffix after [`RSVP_KEY`] into `(event_id, undo_via_remove, response_value, recurrence_id)`.
+pub(super) fn parse_rsvp_rollback_key(ids: &str) -> Option<(Id, bool, u64, Option<&str>)> {
+    let mut parts = ids.split(':');
+    let _guild = parts.next()?;
+    let event = parts.next()?.parse::<Id>().ok()?;
+    let third = parts.next()?;
+    if let Some(fourth) = parts.next() {
+        let resp_val = fourth.parse::<u64>().ok()?;
+        let rid = parts.next().filter(|s| !s.is_empty());
+        let undo_remove = third == "add";
+        Some((event, undo_remove, resp_val, rid))
+    } else {
+        Some((event, third == "1", RESPONSE_INTERESTED, None))
+    }
+}
+
+/// `rsvp` answers come back under this key (`{guild}:{event}:{add|rm}:{response}:{recurrence}`).
 pub(super) const RSVP_KEY: &str = "guild-events-rsvp:";
 /// The answers of the signed-in user to every event of a guild (`getGuildEventsForCurrentUser`).
 pub(super) const MINE_KEY: &str = "guild-events-mine:";
@@ -394,10 +410,19 @@ impl Root {
 
     /// Whether the user is interested in the event (`isInterestedInEventRecurrence`).
     pub(in crate::ui) fn event_interested(&self, event: Id) -> bool {
+        self.event_interested_recurrence(event, None)
+    }
+
+    /// Whether the user is interested in a specific recurrence (or series when `recurrence_id` is `None`).
+    pub(in crate::ui) fn event_interested_recurrence(
+        &self,
+        event: Id,
+        recurrence_id: Option<&str>,
+    ) -> bool {
         self.stores.me().is_some_and(|me| {
             self.stores
                 .scheduled_events
-                .is_interested_in_event_recurrence(event, None, me.id)
+                .is_interested_in_event_recurrence(event, recurrence_id, me.id)
         })
     }
 
@@ -456,14 +481,12 @@ impl Root {
                 recurrence_id,
                 interested_in_series,
             } => {
-                if let Some(open) = self.guild_events.as_mut() {
-                    open.rsvp_picker = Some(RsvpPicker {
-                        event,
-                        recurrence_id,
-                        interested_in_series,
-                        selected_recurrence: false,
-                    });
-                }
+                self.event_rsvp_picker = Some(RsvpPicker {
+                    event,
+                    recurrence_id,
+                    interested_in_series,
+                    selected_recurrence: false,
+                });
                 cx.notify();
             }
         }
@@ -476,7 +499,15 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let (Some(guild), Some(me)) = (
-            self.guild_events.as_ref().map(|open| open.guild),
+            self.guild_events
+                .as_ref()
+                .map(|open| open.guild)
+                .or_else(|| {
+                    self.stores
+                        .scheduled_events
+                        .get_guild_scheduled_event(event)
+                        .map(|e| e.guild_id)
+                }),
             self.stores.me(),
         ) else {
             return;
@@ -491,11 +522,11 @@ impl Root {
         } else {
             RESPONSE_INTERESTED
         };
-        let (method, body, answer) = if interested && rid.is_none() {
+        let (method, body, op_tag, resp_val) = if interested && rid.is_none() {
             self.stores
                 .scheduled_events
                 .remove_rsvp(event, None, me.id, RESPONSE_INTERESTED);
-            (reqwest::Method::DELETE, None, 0)
+            (reqwest::Method::DELETE, None, "rm", RESPONSE_INTERESTED)
         } else if interested && rid.is_some() {
             // Opt out of a single occurrence while remaining interested in the series (`response: 0`),
             // or delete the recurrence-level positive RSVP if the user was not interested in the series.
@@ -517,13 +548,14 @@ impl Root {
                 (
                     reqwest::Method::PUT,
                     Some(serde_json::json!({"response": RESPONSE_UNINTERESTED})),
-                    1,
+                    "add",
+                    RESPONSE_UNINTERESTED,
                 )
             } else {
                 self.stores
                     .scheduled_events
                     .remove_rsvp(event, rid, me.id, RESPONSE_INTERESTED);
-                (reqwest::Method::DELETE, None, 0)
+                (reqwest::Method::DELETE, None, "rm", RESPONSE_INTERESTED)
             }
         } else {
             self.stores.scheduled_events.add_rsvp(
@@ -538,15 +570,20 @@ impl Root {
             (
                 reqwest::Method::PUT,
                 Some(serde_json::json!({"response": response_value})),
-                1,
+                "add",
+                response_value,
             )
         };
         let route = match rid {
             Some(rid) => format!("/guilds/{guild}/scheduled-events/{event}/{rid}/users/@me"),
             None => format!("/guilds/{guild}/scheduled-events/{event}/users/@me"),
         };
+        let key = format!(
+            "{RSVP_KEY}{guild}:{event}:{op_tag}:{resp_val}:{}",
+            rid.unwrap_or("")
+        );
         let _ = self.requests.send(Request::Rest {
-            key: Some(format!("{RSVP_KEY}{guild}:{event}:{answer}")),
+            key: Some(key),
             method,
             route,
             body,
@@ -626,11 +663,7 @@ impl Root {
                         .child(label),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = this
-                        .guild_events
-                        .as_mut()
-                        .and_then(|open| open.rsvp_picker.as_mut())
-                    {
+                    if let Some(p) = this.event_rsvp_picker.as_mut() {
                         p.selected_recurrence = is_recurrence;
                     }
                     cx.notify();
@@ -675,9 +708,7 @@ impl Root {
                             .cursor_pointer()
                             .child(icon("lb_close", 20., "--text-muted"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(open) = this.guild_events.as_mut() {
-                                    open.rsvp_picker = None;
-                                }
+                                this.event_rsvp_picker = None;
                                 cx.notify();
                             })),
                     ),
@@ -727,9 +758,7 @@ impl Root {
                             .text_color(color("--text-default"))
                             .child(dc_intl::t("ETE/oC"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(open) = this.guild_events.as_mut() {
-                                    open.rsvp_picker = None;
-                                }
+                                this.event_rsvp_picker = None;
                                 cx.notify();
                             })),
                     )
@@ -755,9 +784,7 @@ impl Root {
                                 } else {
                                     None
                                 };
-                                if let Some(open) = this.guild_events.as_mut() {
-                                    open.rsvp_picker = None;
-                                }
+                                this.event_rsvp_picker = None;
                                 this.toggle_event_interest_target(event, target_rec, cx);
                             })),
                     ),
@@ -768,9 +795,7 @@ impl Root {
             0.,
             card,
             |this, _, _| {
-                if let Some(open) = this.guild_events.as_mut() {
-                    open.rsvp_picker = None;
-                }
+                this.event_rsvp_picker = None;
             },
             cx,
         )
@@ -779,25 +804,12 @@ impl Root {
     #[cfg(feature = "capture")]
     pub(crate) fn script_event_rsvp_picker(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
         if arg.eq_ignore_ascii_case("close") {
-            self.guild_events = None;
+            self.event_rsvp_picker = None;
             cx.notify();
             return "event-rsvp-picker: closed".to_owned();
         }
-        let guild = self
-            .guild
-            .or_else(|| self.stores.guilds.first().map(|g| g.id))
-            .unwrap_or(1);
         let uninterested = arg.eq_ignore_ascii_case("uninterested");
-        let open = self.guild_events.get_or_insert_with(|| super::GuildEvents {
-            guild,
-            create: None,
-            detail: None,
-            menu: None,
-            confirm: None,
-            rsvp_picker: None,
-            asked: std::collections::HashSet::new(),
-        });
-        open.rsvp_picker = Some(RsvpPicker {
+        self.event_rsvp_picker = Some(RsvpPicker {
             event: 99_666_394,
             recurrence_id: "1300000000000000000".to_owned(),
             interested_in_series: uninterested,
@@ -815,26 +827,22 @@ impl Root {
         if body["ok"].as_bool() == Some(true) {
             return;
         }
-        let mut parts = ids.split(':');
-        let (Some(_guild), Some(event), Some(answer), Some(me)) = (
-            parts.next(),
-            parts.next().and_then(|event| event.parse::<Id>().ok()),
-            parts.next(),
-            self.stores.me(),
-        ) else {
+        let (Some((event, undo_remove, resp_val, rid)), Some(me)) =
+            (parse_rsvp_rollback_key(ids), self.stores.me())
+        else {
             return;
         };
-        if answer == "1" {
+        if undo_remove {
             self.stores
                 .scheduled_events
-                .remove_rsvp(event, None, me.id, RESPONSE_INTERESTED);
+                .remove_rsvp(event, rid, me.id, resp_val);
         } else {
             self.stores.scheduled_events.add_rsvp(
                 event,
-                None,
+                rid,
                 EventUser {
                     user_id: me.id,
-                    response: RESPONSE_INTERESTED,
+                    response: resp_val,
                     nick: None,
                 },
             );
@@ -856,7 +864,14 @@ impl Root {
             return action_button(id, size, Look::Secondary, "", Some("Event is over"), true)
                 .into_any_element();
         }
-        let interested = self.event_interested(target);
+        let recurrence_id = self
+            .guild_events
+            .as_ref()
+            .and_then(|open| open.detail.as_ref())
+            .filter(|d| d.event == target)
+            .and_then(|d| d.recurrence)
+            .map(|ms| ((ms - 1_420_070_400_000) << 22).to_string());
+        let interested = self.event_interested_recurrence(target, recurrence_id.as_deref());
         action_button(
             id,
             size,
@@ -1284,5 +1299,38 @@ mod tests {
         assert_eq!(dc_intl::t("8MPCVr"), "I am not interested in...");
         assert_eq!(dc_intl::t("uoorxi"), "All events in this series");
         assert_eq!(dc_intl::t("lwZCFT"), "Only this event");
+    }
+
+    #[test]
+    fn event_rsvp_rollback_key_parses_series_and_recurrences() {
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:add:1:"),
+            Some((20, true, RESPONSE_INTERESTED, None))
+        );
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:rm:1:"),
+            Some((20, false, RESPONSE_INTERESTED, None))
+        );
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:add:1:987654321"),
+            Some((20, true, RESPONSE_INTERESTED, Some("987654321")))
+        );
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:add:0:987654321"),
+            Some((20, true, RESPONSE_UNINTERESTED, Some("987654321")))
+        );
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:rm:1:987654321"),
+            Some((20, false, RESPONSE_INTERESTED, Some("987654321")))
+        );
+        // Legacy 3-part format compatibility.
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:1"),
+            Some((20, true, RESPONSE_INTERESTED, None))
+        );
+        assert_eq!(
+            parse_rsvp_rollback_key("10:20:0"),
+            Some((20, false, RESPONSE_INTERESTED, None))
+        );
     }
 }

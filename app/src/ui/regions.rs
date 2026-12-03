@@ -221,6 +221,13 @@ pub(crate) fn notify_all(cx: &mut App) {
     }
 }
 
+/// Notifies the main view (`Root`) so all observed regions render on the next frame (producing a full paint).
+pub(crate) fn notify_root(cx: &mut App) {
+    if let Some(root) = IDS.with(|ids| ids.borrow().0) {
+        cx.notify(root);
+    }
+}
+
 /// Redraws the main view, and with it every region, on the next frame: for a measure taken while painting that
 /// changes what the regions build.
 pub(crate) fn notify_root_next_frame(window: &mut Window) {
@@ -459,6 +466,21 @@ impl Root {
                 .size_full();
                 // Module 891522 `lQ` while the first page loads (`chat_skeleton.rs`).
                 let skeleton = self.chat_skeleton(f32::from(window.viewport_size().height));
+                let fade_to = super::settings::client_theme::solid("--background-base-lower");
+                let fade_from = gpui::Rgba { a: 0., ..fade_to };
+                // Vanilla `chatGradient`: pointer-transparent bottom fade over the last rows above the composer.
+                let bottom_fade = div()
+                    .parity("chat-bottom-gradient")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(40.))
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(fade_from, 0.),
+                        gpui::linear_color_stop(fade_to, 0.65),
+                    ));
                 div()
                     .parity("messages")
                     .relative()
@@ -466,6 +488,7 @@ impl Root {
                     .min_h(px(0.))
                     .child(self.messages_entry(cx))
                     .child(rows)
+                    .child(bottom_fade)
                     .child(self.chat_thumb())
                     .children(skeleton)
                     .children(self.new_messages_bar(cx))
@@ -479,7 +502,9 @@ impl Root {
 /// Which regions are cached views. All regions are cached by default so animations inside one area (such as
 /// sidebar nameplates or composer cursor blinks) reuse the other areas' previous frames. The capture build can
 /// override them (`GRAVECORD_REGIONS=0` turns all off, `all` or a comma-separated list enables specific regions).
-const CACHED: [bool; KINDS] = [true; KINDS];
+// Keep `Kind::Composer` (index 6) uncached so focus/caret and platform input handler registration never
+// serve stale paints after rapid DM/channel switches.
+const CACHED: [bool; KINDS] = [true, true, true, true, true, true, false, true, true];
 
 fn enabled(kind: Kind) -> bool {
     #[cfg(feature = "capture")]

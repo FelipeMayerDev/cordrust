@@ -1645,7 +1645,7 @@ impl Root {
     }
 
     /// `getResourceChannelIconURL`.
-    fn resource_icon_url(resource: &Resource) -> Option<String> {
+    pub(super) fn resource_icon_url(resource: &Resource) -> Option<String> {
         resource.icon.as_ref().map(|icon| {
             format!(
                 "https://cdn.discordapp.com/resource-channels/{}/{icon}.png?size=128",
@@ -1654,7 +1654,7 @@ impl Root {
         })
     }
 
-    fn onboarding_request_emoji(&mut self, emoji: &Emoji) {
+    pub(super) fn onboarding_request_emoji(&mut self, emoji: &Emoji) {
         if let Some(id) = emoji.id.as_ref() {
             self.request_image(
                 format!("custom:{id}"),
@@ -1665,7 +1665,7 @@ impl Root {
         }
     }
 
-    fn onboarding_emoji_image(&self, emoji: &Emoji) -> Option<std::sync::Arc<gpui::Image>> {
+    pub(super) fn onboarding_emoji_image(&self, emoji: &Emoji) -> Option<std::sync::Arc<gpui::Image>> {
         if let Some(id) = emoji.id.as_ref() {
             return self.images.get(&format!("custom:{id}")).cloned();
         }
@@ -2389,6 +2389,10 @@ impl Root {
 
     /// `e_`, with the unmount saves.
     fn onboarding_go(&mut self, step: Step, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.onboarding().is_some_and(|s| s.step != step) && self.onboarding_dirty() {
+            cx.notify();
+            return;
+        }
         self.onboarding_leave(cx);
         self.onboarding_enter(step, window, cx);
     }
@@ -9060,6 +9064,9 @@ mod tests {
             topic: None,
             rate_limit_per_user: 0,
             user_limit: 0,
+            bitrate: 64_000,
+            video_quality_mode: 1,
+            rtc_region: None,
             flags: 0,
             default_auto_archive_duration: None,
             nsfw: false,

@@ -1,26 +1,114 @@
-//! The tray on Linux: a StatusNotifierItem on the session's DBus (through ksni), carrying the menu
-//! `State::menu` already spells and the icons `branding::tray_pixels` rasterizes. The panel calls
-//! Activate for a click on the icon and the menu's Open entry, both of which ask the app to show
-//! the window; every other entry sends the same `Update::Tray` the Windows menu sends.
+//! The tray icon on Linux: a StatusNotifierItem (KDE's tray, GNOME's AppIndicator extension, waybar and the like)
+//! through ksni, with the official menu (`State::menu`) and the icon of the state (unread, connected, speaking, muted,
+//! deafened). Clicking it brings the window back; closing the window hides it there while "Minimize Discord to System
+//! Tray" is on and a tray shows the icon. A tray that starts later, or comes back, still gets the icon.
+//!
+//! Wayland lets no app unmap its own window, so hiding minimizes it. After Serein's `tray/linux.rs` and Yapfast's
+//! `src/tray.rs` (ksni, blocking API on a thread of its own).
 
 use super::{Action, Icon, State};
-use crate::{branding::IconSet, net::Update};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::net::Update;
+use ksni::{MenuItem as KsniItem, menu::StandardItem};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// The sizes the icon is offered at; the tray scales the nearest.
+const SIZES: [u32; 3] = [22, 32, 64];
 
-/// The tray item, as the panel sees it. The state is replaced on `refresh`; the panel is told and
-/// re-reads the icon and the menu when it draws.
-pub(super) struct Tray {
-    state: Mutex<State>,
-    sender: UnboundedSender<Update>,
-    /// One decode per icon shape: `tray_pixels` opens and decodes a PNG, and the panel asks for the
-    /// pixmap whenever it redraws the tray.
-    pixmaps: Mutex<HashMap<(IconSet, Icon), Vec<ksni::Icon>>>,
+/// A tray shows the icon now.
+static ONLINE: AtomicBool = AtomicBool::new(false);
+/// "Minimize Discord to System Tray", as the main view last said.
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+
+/// Whether closing the main window hides it to the tray instead of quitting.
+pub fn hides_on_close() -> bool {
+    ONLINE.load(Ordering::Relaxed) && CLOSE_TO_TRAY.load(Ordering::Relaxed)
 }
 
-impl ksni::Tray for Tray {
+pub(super) struct Binding {
+    updates: mpsc::Sender<State>,
+    /// The state last handed over: the main view refreshes it often, and each change is a D-Bus signal.
+    sent: std::cell::Cell<State>,
+}
+
+impl Binding {
+    pub(super) fn new(sender: UnboundedSender<Update>, state: State) -> Option<Self> {
+        let (updates, receive) = mpsc::channel();
+        CLOSE_TO_TRAY.store(state.close_to_tray, Ordering::Relaxed);
+        let item = Item { state, sender };
+        std::thread::Builder::new()
+            .name("gravecord-tray".into())
+            .spawn(move || run(item, receive))
+            .ok()?;
+        Some(Self {
+            updates,
+            sent: std::cell::Cell::new(state),
+        })
+    }
+
+    pub(super) fn refresh(&self, state: State) {
+        CLOSE_TO_TRAY.store(state.close_to_tray, Ordering::Relaxed);
+        if self.sent.replace(state) != state {
+            let _ = self.updates.send(state);
+        }
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        ONLINE.store(false, Ordering::Relaxed);
+    }
+}
+
+fn run(item: Item, states: mpsc::Receiver<State>) {
+    use ksni::blocking::TrayMethods;
+    // Until registering says otherwise; it reports a missing watcher.
+    ONLINE.store(true, Ordering::Relaxed);
+    let handle = match item.assume_sni_available(true).spawn() {
+        Ok(handle) => handle,
+        Err(error) => {
+            ONLINE.store(false, Ordering::Relaxed);
+            tracing::info!(%error, "no tray icon; closing the window quits gravecord");
+            return;
+        }
+    };
+    // The sender is dropped with the binding (the main view went away): the icon goes with it.
+    for state in states {
+        handle.update(|item| item.state = state);
+    }
+    handle.shutdown().wait();
+    ONLINE.store(false, Ordering::Relaxed);
+}
+
+struct Item {
+    state: State,
+    sender: UnboundedSender<Update>,
+}
+
+impl Item {
+    fn send(&self, action: Action) {
+        let _ = self.sender.send(Update::Tray(action));
+    }
+}
+
+/// The icon of `icon` as the tray takes it: ARGB in network byte order, not premultiplied.
+fn pixmaps(set: crate::branding::IconSet, icon: Icon) -> Vec<ksni::Icon> {
+    SIZES
+        .iter()
+        .filter_map(|&size| crate::branding::tray_rgba(set, icon, size))
+        .map(|(size, rgba)| ksni::Icon {
+            width: size as i32,
+            height: size as i32,
+            data: rgba
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[3], pixel[0], pixel[1], pixel[2]])
+                .collect(),
+        })
+        .collect()
+}
+
+impl ksni::Tray for Item {
     fn id(&self) -> String {
         "gravecord".into()
     }
@@ -29,120 +117,120 @@ impl ksni::Tray for Tray {
         "gravecord".into()
     }
 
+    fn category(&self) -> ksni::Category {
+        ksni::Category::Communications
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (state.icons, state.icon());
-        let mut pixmaps = self.pixmaps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        pixmaps
-            .entry(key)
-            .or_insert_with(|| {
-                // The Windows pixels are premultiplied RGBA; the SNI pixmap is ARGB32, the alpha
-                // moved to the front of each pixel.
-                let Some((size, rgba)) = crate::branding::tray_pixels(state.icons, state.icon(), 32)
-                else {
-                    return Vec::new();
-                };
-                let mut argb = rgba;
-                for pixel in argb.chunks_exact_mut(4) {
-                    pixel.rotate_right(1);
-                }
-                vec![ksni::Icon {
-                    width: size as i32,
-                    height: size as i32,
-                    data: argb,
-                }]
-            })
-            .clone()
+        pixmaps(self.state.icons, self.state.icon())
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            icon_name: String::new(),
-            icon_pixmap: Vec::new(),
             title: "gravecord".into(),
-            description: String::new(),
+            ..Default::default()
         }
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.sender.send(Update::Tray(Action::Open));
+        self.send(Action::Show);
     }
 
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut items = vec![ksni::MenuItem::Standard(ksni::menu::StandardItem {
-            label: "Open gravecord".into(),
-            activate: {
-                Box::new(move |tray: &mut Tray| {
-                    let _ = tray.sender.send(Update::Tray(Action::Open));
-                })
-            },
-            ..Default::default()
-        })];
-        for entry in state.menu() {
-            match entry {
-                // The Windows menu's title line: the Open entry above takes its place.
-                Some(super::MenuItem {
-                    action: None,
-                    enabled: false,
-                    ..
-                }) => {}
-                None => items.push(ksni::MenuItem::Separator),
-                Some(item) => {
-                    // The Windows labels double the & to escape it; ksni shows what it is given.
-                    let label = item.label.replace("&&", "&");
-                    let action = item.action;
-                    let activate = move |tray: &mut Tray| {
-                        if let Some(action) = action {
-                            let _ = tray.sender.send(Update::Tray(action));
-                        }
-                    };
-                    items.push(match (action, item.checked) {
-                        (Some(Action::Mute | Action::Deafen), checked) => {
-                            ksni::MenuItem::Checkmark(ksni::menu::CheckmarkItem {
-                                label,
-                                checked,
-                                enabled: item.enabled,
-                                activate: Box::new(activate),
-                                ..Default::default()
-                            })
-                        }
-                        _ => ksni::MenuItem::Standard(ksni::menu::StandardItem {
-                            label,
-                            enabled: item.enabled,
-                            activate: Box::new(activate),
-                            ..Default::default()
-                        }),
-                    });
+    fn menu(&self) -> Vec<KsniItem<Self>> {
+        let mut menu: Vec<KsniItem<Self>> = vec![
+            StandardItem {
+                label: "Open gravecord".into(),
+                activate: Box::new(|item: &mut Self| item.send(Action::Show)),
+                ..Default::default()
+            }
+            .into(),
+        ];
+        for entry in self.state.menu().into_iter().skip(1) {
+            let Some(entry) = entry else {
+                menu.push(KsniItem::Separator);
+                continue;
+            };
+            // The Windows menu's labels double an ampersand for its accelerator syntax.
+            let label = entry.label.replace("&&", "&");
+            let action = entry.action;
+            let activate: Box<dyn Fn(&mut Self) + Send> = Box::new(move |item: &mut Self| {
+                if let Some(action) = action {
+                    item.send(action);
                 }
+            });
+            menu.push(
+                if action.is_some_and(|a| matches!(a, Action::Mute | Action::Deafen)) {
+                    ksni::menu::CheckmarkItem {
+                        label,
+                        enabled: entry.enabled,
+                        checked: entry.checked,
+                        activate,
+                        ..Default::default()
+                    }
+                    .into()
+                } else {
+                    StandardItem {
+                        label,
+                        enabled: entry.enabled && action.is_some(),
+                        activate,
+                        ..Default::default()
+                    }
+                    .into()
+                },
+            );
+        }
+        menu
+    }
+
+    fn watcher_online(&self) {
+        ONLINE.store(true, Ordering::Relaxed);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        tracing::info!(?reason, "no tray to show the icon");
+        ONLINE.store(false, Ordering::Relaxed);
+        // Wait for it to come back.
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_comes_at_each_size_as_argb() {
+        for icon in [
+            Icon::Default,
+            Icon::Unread,
+            Icon::Connected,
+            Icon::Speaking,
+            Icon::Muted,
+            Icon::Deafened,
+        ] {
+            let icons = pixmaps(crate::branding::IconSet::Gravecord, icon);
+            assert_eq!(icons.len(), SIZES.len(), "{icon:?}");
+            for found in &icons {
+                assert_eq!(found.data.len(), (found.width * found.height * 4) as usize);
             }
         }
-        items
-    }
-}
-
-/// The tray service, while it runs. Dropping it takes the item off the panel.
-pub(super) struct Binding {
-    handle: ksni::blocking::Handle<Tray>,
-}
-
-impl Binding {
-    /// Puts the item on the panel with `state`; the refreshes follow through the handle.
-    pub(super) fn new(sender: UnboundedSender<Update>, state: State) -> Option<Self> {
-        let item = Tray {
-            state: Mutex::new(state),
-            sender,
-            pixmaps: Mutex::new(HashMap::new()),
-        };
-        let handle = ksni::blocking::TrayMethods::spawn(item).ok()?;
-        Some(Self { handle })
-    }
-
-    /// The tray draws `state` from now on: the icon, the menu and the close behavior.
-    pub(super) fn refresh(&self, state: State) {
-        self.handle.update(|tray| {
-            *tray.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-        });
+        let (_, rgba) =
+            crate::branding::tray_rgba(crate::branding::IconSet::Gravecord, Icon::Default, 22)
+                .unwrap();
+        let argb = &pixmaps(crate::branding::IconSet::Gravecord, Icon::Default)[0].data;
+        let opaque = rgba
+            .chunks_exact(4)
+            .position(|pixel| pixel[3] == 255)
+            .unwrap();
+        assert_eq!(
+            &argb[opaque * 4..opaque * 4 + 4],
+            &[
+                255,
+                rgba[opaque * 4],
+                rgba[opaque * 4 + 1],
+                rgba[opaque * 4 + 2]
+            ]
+        );
     }
 }
 

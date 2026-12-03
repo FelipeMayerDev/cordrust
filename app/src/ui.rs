@@ -21,7 +21,7 @@ use gpui::{
     SharedString, StyledText, TextRun, WeakEntity, Window, WindowControlArea, canvas, div, font,
     img, list, prelude::*, px, rgba, svg,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,6 +55,7 @@ mod badge_paths;
 mod birthday;
 mod blocked;
 mod boost_apply;
+mod boost_purchase;
 mod call_background;
 mod call_menus;
 mod call_popout;
@@ -127,6 +128,7 @@ mod games_spec;
 mod gateway_screens;
 mod gdm_cleanup;
 mod geo_restricted;
+mod gift_quantity;
 mod gifs;
 mod go_live;
 mod go_live_game;
@@ -320,6 +322,7 @@ mod reorder_hint;
 mod coded_link_cards;
 mod reply_content;
 mod report;
+mod rest_captcha;
 mod route_mentions;
 mod report_issue;
 mod role_connection_verify;
@@ -485,7 +488,7 @@ mod web_presence;
 use motion::Transitions as _;
 use tooltip::{Body, Side, Tip};
 
-type ContentMark = (String, Option<chrono::DateTime<chrono::Utc>>);
+type ContentMark = (String, Option<chrono::DateTime<chrono::Utc>>, bool);
 
 const SANS: &str = "gg sans";
 /// The CSS family is `gg mono`; the font file calls itself `gg sans mono`.
@@ -501,10 +504,36 @@ fn kerning() -> FontFeatures {
 /// `Midnight`, as the token sets are named.
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+#[derive(PartialEq)]
+struct AvatarPrepKey {
+    revision: u64,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    profile_user: Option<Id>,
+    full_profile_user: Option<Id>,
+    editor_open: bool,
+    status_open: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LiveActivitiesKey {
+    data_revision: u64,
+    guild: Option<Id>,
+    channel: Option<Id>,
+    profile_user: Option<Id>,
+    full_profile_user: Option<Id>,
+    profile_editor: bool,
+    status_popout: bool,
+    show_dm_profile: bool,
+    voice_popout_user: Option<Id>,
+    settings_open: bool,
+    live_fetch_rev: u64,
+}
+
 /// The revision each per-render preparation step last ran at.
 #[derive(Default)]
 struct Prepared {
-    avatars: Option<(u64, Option<Id>, Option<Id>)>,
+    avatars: Option<AvatarPrepKey>,
     inventory: Option<(u64, Option<Id>, bool)>,
     rail_dm: Option<u64>,
     badge: Option<u64>,
@@ -517,6 +546,7 @@ struct Prepared {
     gif_favorites: Option<Vec<(String, String)>>,
     /// Whether the pointer was over the window at the last frame.
     window_hovered: Option<bool>,
+    live_activities: Option<LiveActivitiesKey>,
     #[cfg(target_os = "linux")]
     omarchy_generation: usize,
 }
@@ -867,6 +897,11 @@ pub struct Root {
     video_hub: Rc<RefCell<video_player::VideoHub>>,
     /// When each failed `Request::Fetch` key failed (`fetch_failures`).
     fetch_failures: HashMap<String, std::time::Instant>,
+    /// Requested id chunks for batched `/games` and `/applications/public` fetches.
+    batch_game_ids: HashMap<String, Vec<String>>,
+    batch_app_ids: HashMap<String, Vec<String>>,
+    batch_seq: u64,
+    live_fetch_rev: u64,
     /// Counts the changes the per-render preparation reads: store data (every `update`), the selected place and
     /// local read marks. `Prepared` remembers the count each step last ran at, so a render that follows no change
     /// does not walk the member list or the feed again.
@@ -882,12 +917,16 @@ pub struct Root {
     boost_page: Option<boost_page::BoostPage>,
     /// The "Boost This Server" dialog (`boost_apply.rs`).
     boost_apply: Option<boost_apply::BoostApply>,
+    /// In-app Boost purchase dialog when 0 Boost slots are available (`boost_purchase.rs`).
+    boost_purchase: Option<boost_purchase::BoostPurchaseModal>,
     /// The scroll position of the open context menu (a menu taller than the window scrolls).
     pub(crate) menu_scroll: gpui::ScrollHandle,
     channel_browser_open: bool,
     channel_browser: Option<channel_browser::Browser>,
     onboarding_flow: Option<member_onboarding::OnboardingFlow>,
     hovered_nameplate: Option<Id>,
+    /// The pointer is over the bottom-left user panel row (renders animated nameplate + username roll).
+    account_panel_hovered: bool,
     /// The pointer is on a DM's welcome block (891522 animates the styled name then).
     hovered_welcome: bool,
     /// The pointer is over the group name in the channel header (its pencil is laid out only then).
@@ -935,6 +974,7 @@ pub struct Root {
     /// Cached sidebar and content views for User Settings (`settings.rs`).
     settings_views: settings::Views,
     notification_sounds: crate::notifications::SoundThrottle,
+    last_sound_message_id: Option<Id>,
     rows: Vec<Row>,
     row_keys: Vec<Option<RowKey>>,
     row_heights: HashMap<RowKey, Pixels>,
@@ -1068,6 +1108,7 @@ pub struct Root {
     app_test_mode_active: app_test_mode::TestModeActive,
     /// Accept Invite modal (modules 654000 + 700156 + 4274, `accept_invite`).
     accept_invite_modal: Option<accept_invite::AcceptInviteModal>,
+    pending_invite_joins: HashMap<String, invite_accept::PendingInviteJoin>,
     /// The coded links of messages: pending clicks and what was asked (`coded_link_cards.rs`).
     coded_links: coded_link_cards::State,
     /// Game Stats Application Widget sync/connect/reconnect overlay (module 591410, `app_widget`).
@@ -1160,6 +1201,8 @@ pub struct Root {
     guild_sub_selection_modal: Option<app_storefront::GuildSubscriptionSelectionModal>,
     /// Quest reward code claim instructions sub-modal (module 639852).
     quest_code_instructions_modal: Option<quest_reward_modal::QuestCodeInstructionsModal>,
+    /// Interactive browser CAPTCHA retry prompt for authenticated REST calls.
+    rest_captcha: Option<rest_captcha::RestCaptchaState>,
     /// Quest Orbs Multiplier Info / Nitro Upsell modal (module 50292).
     orb_multiplier_modal: Option<orb_multiplier_modal::OrbMultiplierModal>,
     /// Forum "Choose a default reaction" modal (module 939940).
@@ -1186,6 +1229,7 @@ pub struct Root {
     payment_auth_modal: Option<Box<settings::payment_sources::PaymentAuthModalState>>,
     add_payment_method_modal: Option<Box<settings::payment_sources::AddPaymentMethodState>>,
     keyboard_dnd: Option<Box<channel_drag::KeyboardDndState>>,
+    gift_menu_open: bool,
     gift_coachmark: Option<GiftCoachmark>,
     how_boosting_works: Option<boost_page::HowBoostingWorksModal>,
     guild_room_selector: Option<guild_space::GuildRoomSelectorModal>,
@@ -1233,6 +1277,7 @@ pub struct Root {
     avatar_over: Option<String>,
     display_member_requests: HashMap<(Id, Id), std::time::Instant>,
     selection: SharedSelection,
+    selection_scroll_running: bool,
     hovered: Option<Id>,
     /// The message being edited, with its own field. Enter saves, Escape cancels.
     editing: Option<(Id, Entity<Editor>)>,
@@ -1283,7 +1328,7 @@ pub struct Root {
     stream_zoom: stream_zoom::State,
     invite: Option<invite::Invite>,
     invite_codes: HashMap<Id, String>,
-    pending_invite_link: Option<String>,
+    pending_invite_links: HashMap<Id, String>,
     guild_notifications: Option<Id>,
     raid_alerts_off: HashSet<(Id, u8)>,
     create_channel: Option<create_channel::CreateChannel>,
@@ -1316,6 +1361,8 @@ pub struct Root {
     /// for that Stage channel.
     stage_leave_menu: bool,
     stage_end_confirm: Option<Id>,
+    stage_speakers_collapsed: bool,
+    stage_audience_collapsed: bool,
     /// The open voice, Stage or stream alert (`voice_alerts`), and the streams whose "Stream is Full" was shown.
     voice_alert: Option<voice_alerts::VoiceAlert>,
     stream_full_seen: std::collections::HashSet<String>,
@@ -1352,6 +1399,7 @@ pub struct Root {
     /// Capture only (`ch blocker on`): the Follow bar as a member without Send Messages sees it.
     follow_blocker_forced: bool,
     guild_events: Option<guild_events::GuildEvents>,
+    event_rsvp_picker: Option<guild_events::list::RsvpPicker>,
     guild_menu: bool,
     guild_menu_scroll: gpui::ScrollHandle,
     /// The Favorites server is open (`/channels/@favorites/<channel>`): its sidebar replaces the server's.
@@ -1396,10 +1444,12 @@ pub struct Root {
     activity_shelf: Option<activity_shelf::ActivityShelf>,
     activities: activity_launch::Activities,
     notify_open: bool,
+    notify_anchor: Option<&'static str>,
     /// The Mute Channel row while its durations show.
     notify_submenu: Option<Bounds<Pixels>>,
     /// The open Pinned Messages popout, by the anchor key of the button that opened it.
     pins_open: Option<&'static str>,
+    pins_loading_more: bool,
     confirm_unpin: Option<Message>,
     forward: Option<forward::Forward>,
     profile_menu: Option<profile_menu::ProfileMenu>,
@@ -1524,6 +1574,12 @@ pub struct Root {
     /// Channels whose first message has been loaded: the welcome goes above it.
     /// Width of a message's content column, set each frame: media never grows past it (`max-width: 100%`).
     content_width: f32,
+    /// Temporary media width limit while rendering narrow cards (pinned messages, search results).
+    media_width_override: Cell<Option<f32>>,
+    /// Non-zero block offset while rendering scoped message surfaces (pinned messages, search results).
+    block_offset_override: Cell<u32>,
+    /// Active search terms highlighted inside interactive message spans while rendering search results.
+    search_highlight_words: RefCell<Vec<String>>,
     /// The open profile popout.
     profile: Option<profile::Popout>,
     /// The voice call, from joining until leaving.
@@ -1547,7 +1603,6 @@ pub struct Root {
     /// Lets the system-wide push to talk hook (another thread) reach the window.
     updates: UnboundedSender<Update>,
     /// The system-wide push to talk hook, while connected to voice in push to talk mode.
-    #[cfg(windows)]
     ptt_hook: Option<dc_hotkey::Hook>,
     /// Global Raw Input mouse listener while recording a voice, keybind, or clip shortcut.
     mouse_record_tap: Option<dc_hotkey::MouseTap>,
@@ -1644,6 +1699,7 @@ pub struct Root {
     forums: HashMap<Id, forums::Forum>,
     /// The areas of the window that are views of their own (`regions.rs`).
     regions: regions::Regions,
+    snowfall_view: Option<Entity<plugin_hooks::snowfall::SnowfallView>>,
     /// Combined rail (72px) + sidebar width in `[264.0, 432.0]` (default `375.0`).
     sidebar_width_combined: f32,
     /// Active drag state for the sidebar resize handle: `(start_x, start_combined_width)`.
@@ -1755,6 +1811,10 @@ impl Root {
             gif_tiles: Default::default(),
             video_hub: Rc::new(RefCell::new(video_player::VideoHub::new())),
             fetch_failures: HashMap::new(),
+            batch_game_ids: HashMap::new(),
+            batch_app_ids: HashMap::new(),
+            batch_seq: 0,
+            live_fetch_rev: 0,
             data_revision: 0,
             prepared: Prepared::default(),
             hovered_media: None,
@@ -1765,12 +1825,14 @@ impl Root {
             dm_scroll: sidebar_scroll::SidebarScrollbar::with_handle(home::home_sidebar_scroll()),
             boost_page: None,
             boost_apply: None,
+            boost_purchase: None,
             menu_scroll: gpui::ScrollHandle::new(),
             guild_menu_scroll: gpui::ScrollHandle::new(),
             channel_browser_open: false,
             channel_browser: None,
             onboarding_flow: None,
             hovered_nameplate: None,
+            account_panel_hovered: false,
             hovered_welcome: false,
             group_header_hover: false,
             slowmode_emphasis: None,
@@ -1805,6 +1867,7 @@ impl Root {
             smooth_scroll: smooth_scroll::Shared::default(),
             settings_views: settings::Views::default(),
             notification_sounds: Default::default(),
+            last_sound_message_id: None,
             rows: Vec::new(),
             row_keys: Vec::new(),
             row_heights: HashMap::new(),
@@ -1877,6 +1940,7 @@ impl Root {
             app_test_mode_modal: None,
             app_test_mode_active: Default::default(),
             accept_invite_modal: None,
+            pending_invite_joins: HashMap::new(),
             coded_links: coded_link_cards::State::default(),
             app_widget_state_overlay: None,
             forum_tag_editor: None,
@@ -1891,6 +1955,7 @@ impl Root {
             raid_alert_preview: None,
             nitro_resubscribe_modal: None,
             quest_reward_modal: None,
+            rest_captcha: None,
             member_quest_popout: None,
             boost_uncancel_modal: None,
             server_subscriptions_page: None,
@@ -1941,6 +2006,7 @@ impl Root {
             payment_auth_modal: None,
             add_payment_method_modal: None,
             keyboard_dnd: None,
+            gift_menu_open: false,
             gift_coachmark: None,
             how_boosting_works: None,
             guild_room_selector: None,
@@ -1973,6 +2039,7 @@ impl Root {
             avatar_over: None,
             display_member_requests: HashMap::new(),
             selection: SharedSelection::default(),
+            selection_scroll_running: false,
             hovered: None,
             editing: None,
             replying: None,
@@ -2013,7 +2080,7 @@ impl Root {
             stream_zoom: stream_zoom::State::default(),
             invite: None,
             invite_codes: HashMap::new(),
-            pending_invite_link: None,
+            pending_invite_links: HashMap::new(),
             guild_notifications: None,
             raid_alerts_off: HashSet::new(),
             create_channel: None,
@@ -2035,6 +2102,8 @@ impl Root {
             third_party_promos: third_party_promos::State::default(),
             stage_leave_menu: false,
             stage_end_confirm: None,
+            stage_speakers_collapsed: false,
+            stage_audience_collapsed: false,
             voice_alert: None,
             stream_full_seen: Default::default(),
             blocked_in_voice: Default::default(),
@@ -2056,6 +2125,7 @@ impl Root {
             follower_stats: Default::default(),
             follow_blocker_forced: false,
             guild_events: None,
+            event_rsvp_picker: None,
             guild_menu: false,
             favorites_view: false,
             favorites_suggest_dismissed: false,
@@ -2090,8 +2160,10 @@ impl Root {
             activity_shelf: None,
             activities: Default::default(),
             notify_open: false,
+            notify_anchor: None,
             notify_submenu: None,
             pins_open: None,
+            pins_loading_more: false,
             confirm_unpin: None,
             forward: None,
             profile_menu: None,
@@ -2176,6 +2248,9 @@ impl Root {
             tip_pending: None,
             active_menu_slider_drag: None,
             content_width: 793.,
+            media_width_override: Cell::new(None),
+            block_offset_override: Cell::new(0),
+            search_highlight_words: RefCell::new(Vec::new()),
             profile: None,
             call: None,
             pending_call: None,
@@ -2188,7 +2263,6 @@ impl Root {
             panel: voice_panel::PanelState::default(),
             soundboard: soundboard::Board::new(),
             updates,
-            #[cfg(windows)]
             ptt_hook: None,
             mouse_record_tap: None,
             ptt_down: false,
@@ -2219,7 +2293,7 @@ impl Root {
             nitro_open: false,
             discover: discover::State::default(),
             shop: shop::State::default(),
-            quests: quests::State::default(),
+            quests: quests::State::load(),
             message_requests: message_requests::State::default(),
             sound_dialog: None,
             stream_report: None,
@@ -2248,6 +2322,7 @@ impl Root {
             splash: splash::Splash::new(),
             forums: HashMap::new(),
             regions: regions::Regions::default(),
+            snowfall_view: None,
             sidebar_width_combined: if crate::storage::is_capture_run() {
                 375.
             } else {
@@ -2741,6 +2816,24 @@ impl Root {
                 {
                     cx.notify();
                 }
+                if matches!(
+                    name.as_str(),
+                    "CHANNEL_UPDATE"
+                        | "GUILD_ROLE_UPDATE"
+                        | "GUILD_ROLE_DELETE"
+                        | "GUILD_MEMBER_UPDATE"
+                        | "GUILD_UPDATE"
+                ) && let (Some(guild_id), Some(ch_id)) = (self.guild, self.channel)
+                    && !self.call.as_ref().is_some_and(|c| c.channel == ch_id)
+                    && self
+                        .stores
+                        .guild(guild_id)
+                        .is_some_and(|g| !self.can_select_guild_channel(g, ch_id))
+                {
+                    let next = self.last_channel_of(guild_id);
+                    self.select(guild_id, next);
+                    cx.notify();
+                }
                 self.spotify_devices_changed(cx);
                 self.spotify_loading_changed();
                 if name == "READY" {
@@ -2809,6 +2902,7 @@ impl Root {
                     self.voice_rejoin_on_ready(cx);
                     self.inventory_connection_open();
                     self.detect_ready();
+                    self.quests_connection_open();
                     self.clips_connection_open(cx);
                     self.review_db_startup(cx);
                 }
@@ -2843,11 +2937,18 @@ impl Root {
                 if name == "QUESTS_USER_STATUS_UPDATE" {
                     self.quests.store.apply_gateway_status(&data);
                     self.questify_on_user_status_update(&data, cx);
+                    self.sync_quest_heartbeats(cx);
                 }
                 // Capture only: `gw QUESTS_CAPTURE_CURRENT <body>` stands for the answer of the current-quests request.
                 #[cfg(feature = "capture")]
                 if name == "QUESTS_CAPTURE_CURRENT" {
                     self.quests.store.apply_current(&data);
+                }
+                // ... `gw QUESTS_CAPTURE_DECISION <body>` for the Quest Bar's `GET /quests/decision`.
+                #[cfg(feature = "capture")]
+                if name == "QUESTS_CAPTURE_DECISION" {
+                    self.fetched.insert(quests::DECISION_KEY.to_owned(), data.clone());
+                    self.quests_fetched(quests::DECISION_KEY, cx);
                 }
                 // Capture only: `gw LIBRARY_CAPTURE [entries]` stands for the library answer.
                 #[cfg(feature = "capture")]
@@ -2971,6 +3072,12 @@ impl Root {
                 }
                 if matches!(name.as_str(), "USER_UPDATE" | "READY_SUPPLEMENTAL") {
                     self.request_images();
+                } else if name == "VIRTUAL_CURRENCY_BALANCE_UPDATE" {
+                    if let Some(bal) = data["balance"].as_u64() {
+                        self.sync_orbs_balance(bal);
+                    }
+                } else if name == "USER_DISCORD_ACHIEVEMENT_STATE_UPDATE" {
+                    self.apply_orb_achievement_gateway_update(&data);
                 } else if name == "PRESENCE_UPDATE"
                     && data["user"].get("avatar").is_some()
                     && let Some(uid) = data["user"]["id"]
@@ -3044,6 +3151,7 @@ impl Root {
                         .as_str()
                         .and_then(|id| id.parse::<Id>().ok())
                 {
+                    self.inbox_read.remove(&cid);
                     self.ghosted_on_message(cid);
                     self.animalese_on_message(cid, &data);
                     self.moyai_on_message(cid, &data, self.notification_focused);
@@ -3407,6 +3515,9 @@ impl Root {
                     self.app_storefront_fetched(key, body, cx);
                     return;
                 }
+                if self.server_shop_fetched(&key, &body, cx) {
+                    return;
+                }
                 if key.starts_with(friend_accept::KEY_PREFIX) {
                     self.friend_accept_answered(&key, &body, cx);
                     return;
@@ -3453,22 +3564,48 @@ impl Root {
                     self.boost_apply_fetched(&key, &body, cx);
                     return;
                 }
+                if self.boost_purchase_fetched(&key, &body, cx) {
+                    return;
+                }
                 if key == boost_cancel::CANCEL_SLOT_KEY {
                     self.boost_cancel_fetched(&body);
                     cx.notify();
                     return;
                 }
                 if key.starts_with(premium_uncancel::UNCANCEL_KEY) {
-                    let ok = !body.is_null() && body.get("code").is_none();
-                    self.handle_premium_uncancel_response(ok, Some(&body), cx);
+                    let (ok, inner) = unwrap_rest_response(&body);
+                    self.handle_premium_uncancel_response(ok, Some(inner), cx);
                     return;
                 }
                 if key == claim_account::CLAIM_KEY {
                     self.handle_claim_account_response(&body, cx);
                     return;
                 }
+                if key.starts_with(nitro_purchase::WISHLIST_USER_PREFIX) {
+                    self.fetched.insert(key, body);
+                    cx.notify();
+                    return;
+                }
+                if key == "store:resend-payment-verification" {
+                    self.handle_nitro_resend_verification(&body, cx);
+                    return;
+                }
+                if self.handle_gift_ready_response(&key, &body, cx) {
+                    return;
+                }
+                if self.handle_game_gift_redeem_response(&key, &body, cx) {
+                    return;
+                }
                 if key == billing_address::BILLING_INVOICE_KEY {
                     self.handle_billing_invoice_response(&body, cx);
+                    return;
+                }
+                if key.starts_with(billing_address::PAYMENT_SOURCE_PATCH_PREFIX) {
+                    self.handle_payment_source_mutation_response(&body, false, cx);
+                    return;
+                }
+                if key.starts_with(billing_address::PAYMENT_SOURCE_DELETE_PREFIX) {
+                    self.handle_payment_source_mutation_response(&body, true, cx);
                     return;
                 }
                 if key.starts_with(full_profile_recent::CLEAR_HISTORY_PREFIX) {
@@ -3487,9 +3624,21 @@ impl Root {
                     return;
                 }
                 if key == settings::nitro_mgmt::CANCEL_PREVIEW_KEY
+                    || key == settings::nitro_mgmt::CANCEL_PREVIEW_CONFIRM_KEY
                     || key == settings::nitro_mgmt::REDEEM_OFFER_KEY
                 {
-                    cx.notify();
+                    self.handle_nitro_mgmt_response(&key, &body, cx);
+                    return;
+                }
+                if key == subscription_pause::PAUSE_SUB_KEY {
+                    self.handle_subscription_pause_response(&body, cx);
+                    return;
+                }
+                if key == "referrals-eligibility"
+                    || key == "referrals-eligible-users"
+                    || key.starts_with("referrals-send:")
+                {
+                    self.handle_nitro_trials_response(&key, &body, cx);
                     return;
                 }
                 if key == changelog::CONFIG_KEY || key.starts_with(changelog::ENTRY_KEY_PREFIX) {
@@ -3546,6 +3695,12 @@ impl Root {
                     self.handle_monetization_terms_response(&body, cx);
                     return;
                 }
+                if key.starts_with(server_monetization::ONBOARDING_ACCEPT_TERMS_PREFIX)
+                    || key.starts_with(server_monetization::ONBOARDING_ENABLE_REQUEST_PREFIX)
+                {
+                    self.handle_monetization_onboarding_response(&key, &body, cx);
+                    return;
+                }
                 if key == forum_default_reaction::DEFAULT_REACTION_PATCH_KEY {
                     self.handle_forum_default_reaction_response(&body, cx);
                     return;
@@ -3554,9 +3709,12 @@ impl Root {
                     self.handle_sensitive_media_response(&body, cx);
                     return;
                 }
-                if key == orb_wallet::TOTAL_REDEEMED_KEY
+                if key == orb_wallet::BALANCE_KEY
+                    || key == orb_wallet::PROGRAM_REWARDS_KEY
+                    || key == orb_wallet::TOTAL_REDEEMED_KEY
                     || key == orb_wallet::ACHIEVEMENTS_LIST_KEY
                     || key.starts_with(orb_wallet::ACHIEVEMENTS_CLAIM_PREFIX)
+                    || key.starts_with(orb_wallet::REDEEM_SKU_PREFIX)
                 {
                     self.handle_orb_wallet_response(&key, &body, cx);
                     return;
@@ -3595,6 +3753,10 @@ impl Root {
                 if key.starts_with(add_server::TEMPLATE_CREATE_PREFIX) {
                     self.template_accept_created(&key, &body);
                     cx.notify();
+                    return;
+                }
+                if key == add_server::CREATE_GUILD_KEY {
+                    self.add_server_created(&body, cx);
                     return;
                 }
                 if key == channel_status::STATUS_KEY {
@@ -3681,6 +3843,9 @@ impl Root {
                 if self.detect_lists_fetched(&key, &body) {
                     return;
                 }
+                if crate::net::is_fetch_failure(&body) {
+                    self.live_batch_failed(&key);
+                }
                 if self.fetch_failed(&key, &body, cx) {
                     // Retrying is driven by each key's own request guard (`retry_failed_fetch`).
                     cx.notify();
@@ -3725,10 +3890,15 @@ impl Root {
                     cx.notify();
                     return;
                 }
+                if key.starts_with("presence-app-batch:") {
+                    self.live_application_batch_fetched(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with("presence-app:") {
                     self.live_application_fetched(&body);
                     self.public_application_answered(&key, &body);
                     self.fetched.insert(key, body);
+                    self.live_fetch_rev = self.live_fetch_rev.wrapping_add(1);
                     cx.notify();
                     return;
                 }
@@ -3760,6 +3930,10 @@ impl Root {
                     self.activity_fetched(&key, &body, cx);
                     return;
                 }
+                if key.starts_with("game-profile-batch:") {
+                    self.game_profile_batch_fetched(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with("game-profile:") {
                     self.game_profile_fetched(&key, body, cx);
                     return;
@@ -3788,6 +3962,11 @@ impl Root {
                     self.activity_shelf_fetched(&key, cx);
                     return;
                 }
+                if key == activity_shelf::MINI_SHELF_COLLECTIONS_KEY {
+                    self.fetched.insert(key, body);
+                    self.activity_voice_banner_fetched(cx);
+                    return;
+                }
                 if key.starts_with("soundboard:") {
                     self.soundboard_fetched(&key, &body, cx);
                     return;
@@ -3805,6 +3984,29 @@ impl Root {
                     return;
                 }
                 if self.friends_fetched(&key, &body, cx) || self.slash_fetched(&key, &body, cx) {
+                    return;
+                }
+                if let Some(id_str) = key.strip_prefix("lurker:join:") {
+                    if let Ok(guild_id) = id_str.parse::<Id>() {
+                        self.discover.servers.lurked.retain(|id| *id != guild_id);
+                        if body["ok"] == true && body["fetch_failed"] != true {
+                            self.stores.mark_guild_joined(guild_id);
+                            self.lurker_popout = None;
+                        } else {
+                            if let Some(pop) = self.lurker_popout.as_mut()
+                                && pop.guild_id == guild_id
+                            {
+                                pop.submitting = false;
+                            }
+                            let msg = body["body"]["message"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Unable to join server.")
+                                .to_owned();
+                            self.put_app_toast(msg, false, cx);
+                        }
+                        cx.notify();
+                    }
                     return;
                 }
                 if self.full_profile.is_some()
@@ -3945,6 +4147,10 @@ impl Root {
                     self.engagement_fetched(&key, cx);
                     return;
                 }
+                if key.starts_with(server_members::BULK_BAN_PREFIX) {
+                    self.bulk_ban_answered(&key, &body, cx);
+                    return;
+                }
                 if key.starts_with(server_members::MEMBERS_PREFIX) {
                     self.fetched.insert(key.clone(), body.clone());
                     self.members_fetched(&key, cx);
@@ -4033,6 +4239,7 @@ impl Root {
                 }
                 if let Some(channel) = key
                     .strip_prefix("channel-webhook-created:")
+                    .or_else(|| key.strip_prefix("channel-webhook-deleted:"))
                     .and_then(|channel| channel.parse::<Id>().ok())
                 {
                     self.request_channel_settings_page(channel, false);
@@ -4049,8 +4256,8 @@ impl Root {
                     self.invite_created(&body, cx);
                     return;
                 }
-                if key.starts_with(invite::DM_KEY) {
-                    self.invite_dm_opened(&body);
+                if let Some(rest) = key.strip_prefix(invite::DM_KEY) {
+                    self.invite_dm_opened(rest.parse::<Id>().ok(), &body);
                     return;
                 }
                 if key == threads::CREATE_KEY {
@@ -4068,6 +4275,17 @@ impl Root {
                 if key == saved::SAVED_KEY {
                     self.stores.load_saved(&body);
                 }
+                let body = if key == "user-offer" {
+                    match nitro::normalize_user_offer_payload(&body) {
+                        Some(unwrapped) => unwrapped,
+                        None => {
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    body
+                };
                 self.fetched.insert(key.clone(), body);
                 if key.starts_with(badge_modal::CATALOG_PREFIX) {
                     self.badge_catalog_fetched(&key);
@@ -4085,25 +4303,22 @@ impl Root {
                 if gif_answer {
                     self.request_gif_images(&key);
                 }
-                if key.starts_with("pins:") {
+                if key.starts_with("pins:") || key.starts_with("pins-more:") {
                     self.pins_fetched(&key);
                 }
                 if key == stickers::PACKS_KEY {
                     self.sticker_packs_fetched(cx);
                 }
-                // Search results: their authors' avatars.
+                // Search results: their authors' avatars, attachments, embeds, and custom emojis.
                 if key == search::RESULTS_KEY {
-                    let users: Vec<User> = self.fetched[&key]["messages"]
+                    let messages: Vec<Message> = search::results_body(&self.fetched[&key])["messages"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(|group| group.as_array().and_then(|group| group.first()))
-                        .filter_map(|message| User::from_value(&message["author"]))
+                        .filter_map(Message::from_value)
                         .collect();
-                    for user in users {
-                        let (image, url) = avatar_source(&user);
-                        self.request_image(image, url);
-                    }
+                    self.prefetch_pin_assets(&messages);
                 }
                 // Who reacted: their avatars.
                 if key.starts_with(reactions_modal::REACTORS_PREFIX) {
@@ -4204,16 +4419,7 @@ impl Root {
                     self.persist_wishlist_cache();
                 }
                 if frecency {
-                    let mut wanted: Vec<&'static str> = self
-                        .quick_reactions()
-                        .into_iter()
-                        .chain(self.hover_bar_reactions())
-                        .map(|emoji| emoji.surrogates)
-                        .collect();
-                    wanted.dedup();
-                    for surrogates in wanted {
-                        self.request_emoji_image(surrogates);
-                    }
+                    self.request_quick_reaction_images();
                 }
                 cx.notify();
             }
@@ -4368,7 +4574,7 @@ impl Root {
             Some(guild_id) => {
                 if let Some(guild) = self.stores.guild(guild_id) {
                     if let Some(chan) = prev_channel
-                        && guild.channels.iter().any(|ch| ch.id == chan)
+                        && self.can_select_guild_channel(guild, chan)
                     {
                         self.guild = Some(guild_id);
                         self.channel = Some(chan);
@@ -4554,17 +4760,37 @@ impl Root {
             self.onboarding_flow = None;
         }
         self.voice_record_stop_leaving(channel);
+        if self.guild != Some(guild) {
+            self.sidebar_scroll
+                .handle
+                .set_offset(gpui::point(px(0.), px(0.)));
+        }
         self.guild = Some(guild);
         self.channel = channel;
+        if !same_channel {
+            self.pins_loading_more = false;
+            self.picker = None;
+            self.plus_menu = false;
+        }
+        if channel.is_some() {
+            self.keys.pending_composer_focus = true;
+        }
         self.channel_notice_wanted();
         // A message menu and the delete question act on the channel that was open when they were asked.
+        self.clear_transient_hovers();
+        self.gift_menu_open = false;
         self.menu = None;
         self.submenu = None;
         self.confirm_delete = None;
         self.selection.borrow_mut().clear_all();
         // `CHANNEL_SELECT` is activity to `IdleStore` (module 885576).
         self.note_activity();
-        last_channel::remember(guild, channel);
+        let remembered = channel.filter(|cid| {
+            self.stores
+                .guild(guild)
+                .is_none_or(|g| self.can_select_guild_channel(g, *cid))
+        });
+        last_channel::remember(guild, remembered);
         self.keep_current_channel_record_guild(guild, channel);
         self.member_view = None;
         self.unread_from = None;
@@ -4574,22 +4800,487 @@ impl Root {
             self.forum_reopened(channel);
         }
         if let Some(channel) = channel {
-            if self.current_channel_is_hidden() {
+            self.subscribe_selected_channel(guild, channel);
+            if self.current_channel().is_some_and(Channel::is_forum) {
                 self.ready = true;
             } else {
-                self.subscribe_selected_channel(guild, channel);
-                if self.current_channel().is_some_and(Channel::is_forum) {
-                    self.ready = true;
-                } else {
-                    self.open_channel_messages_reselecting(channel, same_channel);
-                }
+                self.open_channel_messages_reselecting(channel, same_channel);
             }
         }
         self.stop_lurking_elsewhere();
         self.rebuild_rows();
     }
 
+    pub(in crate::ui) fn clear_transient_hovers(&mut self) {
+        self.hovered = None;
+        self.hovered_dm = None;
+        self.hovered_rail_dm = None;
+        self.hovered_nameplate = None;
+        self.account_panel_hovered = false;
+        self.group_header_hover = false;
+        self.hovered_welcome = false;
+    }
+
+    pub(in crate::ui) fn overlay_modal_count(&self) -> usize {
+        let count = [
+            self.billing_address_modal.is_some(),
+            self.clear_activity_history_modal.is_some(),
+            self.powerup_perk_modal.is_some(),
+            self.powerup_level_modal.is_some(),
+            self.powerup_multi_perk_modal.is_some(),
+            self.partner_reward_modal.is_some(),
+            self.claim_before_purchase_modal.is_some(),
+            self.nitro_upload_badge_upsell,
+            self.nitro_required_modal,
+            self.nitro.purchase.is_some(),
+            self.template_accept.is_some(),
+            self.distributor_menu.is_some(),
+            self.try_it_out_upsell,
+            self.activity_invite_modal.is_some(),
+            self.shop.wishlist_nux_sku.is_some(),
+            self.shop.coupon_complete.is_some(),
+            self.shop.game_shop_popover.is_some(),
+            self.friends_popout.open,
+            self.orb_wallet.delivered_modal.is_some(),
+            self.nitro_upsell_modal.is_some(),
+            self.gift_ready_modal.is_some(),
+            self.boost_cancel_modal.is_some(),
+            self.boost_purchase.is_some(),
+            self.channel_link_modal.is_some(),
+            self.hub_add_server_modal.is_some(),
+            self.role_subscription_modal.is_some(),
+            self.search_feedback_modal.is_some(),
+            self.payment_source_picker.is_some(),
+            self.notification_center_modal.is_some(),
+            self.shop_gift_cta_modal.is_some(),
+            self.soundmoji_popout.is_some(),
+            self.server_shop_modal.is_some(),
+            self.onboarding_flow_modal.is_some(),
+            self.nitro_referral_modal.is_some(),
+            self.shop_checkout_review_modal.is_some(),
+            self.join_request_modal.is_some(),
+            self.app_sub_cancel_modal.is_some(),
+            self.violation_detail_modal.is_some(),
+            self.purchase_waivers_modal.is_some(),
+            self.game_gift_redeem_modal.is_some(),
+            self.subscription_pause_modal.is_some(),
+            self.violation_appeal_modal.is_some(),
+            self.suspended_safety_hub.is_some(),
+            self.nitro_trials_picker.is_some(),
+            self.user_activity_preview.is_some(),
+            self.premium_uncancel_modal.is_some(),
+            self.claim_account_modal.is_some(),
+            self.transfer_ownership_modal.is_some(),
+            self.nitro_mgmt_overlay.is_some(),
+            self.shop_collections_overlay.is_some(),
+            self.changelog_modal.is_some(),
+            self.quest_survey_modal.is_some(),
+            self.app_test_mode_modal.is_some(),
+            self.accept_invite_modal.is_some(),
+            self.schedule.upsell_open,
+            self.app_widget_state_overlay.is_some(),
+            self.forum_tag_editor.is_some(),
+            self.quest_call_sheet_overlay.is_some(),
+            self.game_leaderboard_overlay.is_some(),
+            self.icymi.open,
+            self.verify_email_modal.is_some(),
+            self.server_shop_purchase_success.is_some(),
+            self.single_share_trial_modal.is_some(),
+            self.security_actions_modal.is_some(),
+            self.nitro_resubscribe_modal.is_some(),
+            self.quest_reward_modal.is_some(),
+            self.rest_captcha.is_some(),
+            self.member_quest_popout.is_some(),
+            self.boost_uncancel_modal.is_some(),
+            self.server_subscriptions_page.is_some(),
+            self.monetization_terms_modal.is_some(),
+            self.overlay_voice_switcher.open,
+            self.pick_guild_settings_modal.is_some(),
+            self.orb_wallet.open,
+            self.research_survey_modal.is_some(),
+            self.guild_theme_nux_modal.is_some(),
+            self.conjure_actions.is_some(),
+            self.conjure_secrets.is_some(),
+            self.game_not_found_modal,
+            self.clips.engine.ui.coachmark.is_some(),
+            self.nuf_complete_guild.is_some(),
+            self.e2ee_verify_modal.is_some(),
+            self.quest_connection_helper.is_some(),
+            self.role_icon_upload_modal.is_some(),
+            self.quest_activity_header.is_some(),
+            self.web_presence_modal.is_some(),
+            self.activity_invite_preview.is_some(),
+            self.grant_channel_access_modal.is_some(),
+            self.sensitive_media_modal.is_some(),
+            self.forum_post_perms_modal.is_some(),
+            self.monetization_team_onboarding_modal.is_some(),
+            self.monetization_onboarding_modal.is_some(),
+            self.sticker_upsell.is_some(),
+            self.guild_theme_editor.is_some(),
+            self.content_warning.is_some(),
+            self.guild_sub_selection_modal.is_some(),
+            self.quest_code_instructions_modal.is_some(),
+            self.orb_multiplier_modal.is_some(),
+            self.forum_default_reaction_modal.is_some(),
+            self.shop_product_embed_preview.is_some(),
+            self.evolving_tenure_modal.is_some(),
+            self.tenure_level_up.is_some(),
+            self.guild_space_nux.is_some(),
+            self.guild_space.is_some(),
+            self.age_verification_modal.is_some(),
+            self.premium_announcement_modal.is_some(),
+            self.checkpoint_2026.is_some(),
+            self.game_server_success_modal.is_some(),
+            self.shop.game_servers.plans_modal_game_id.is_some(),
+            self.library.launch_menu.is_some(),
+            self.vv.soundboard_nux_preview,
+            self.stream_privacy_code_modal.is_some(),
+            self.vv.invite_suggestions_open,
+            self.quest_bar_bounty.is_some(),
+            self.quests.activity_panel_card.is_some(),
+            self.quests.video_modal.is_some(),
+            self.event_rsvp_picker.is_some(),
+            self.quests.split_modal.is_some(),
+            self.quests.enrollment_blocked_modal.is_some(),
+            self.quests.access_suspended_modal,
+            self.lurker_popout.is_some(),
+            self.autocomplete.legacy_explanation_modal,
+            self.quests.promoted_preview_quest.is_some(),
+            self.quests.menus.menu.is_some(),
+            self.quests.menus.disclosure.is_some(),
+            self.quests.menus.alert.is_some(),
+            self.library.game_menu.is_some(),
+            self.library.hide_confirm.is_some(),
+            self.library.uninstall_confirm.is_some(),
+            self.family_center.request_connection.is_some(),
+            self.family_center.accept_link.is_some(),
+            self.family_center.disconnect_link.is_some(),
+            self.family_center.spending_cap.is_some(),
+            self.family_center.teen_qr_modal.is_some(),
+            self.family_center.downtime_schedule.is_some(),
+            self.incode_age_verify.is_some(),
+            self.age_verify_aux.is_some(),
+            self.favorites_thread_settings.is_some(),
+            self.favorites_limit_upsell.is_some(),
+            self.in_game_auth_check_modal,
+            self.conjure_agent_browser.is_some(),
+            self.conjure_aux_modal.is_some(),
+            self.payment_auth_modal.is_some(),
+            self.add_payment_method_modal.is_some(),
+            self.keyboard_dnd.is_some(),
+            self.voice_hover.avatar_list_popout.is_some(),
+            self.gift_coachmark.is_some(),
+            self.how_boosting_works.is_some(),
+            self.guild_room_selector.is_some(),
+            self.game_org_error_modal.is_some(),
+            self.app_channels.preview.is_some(),
+            self.join_request_reject_modal.is_some(),
+            self.guild_friends_modal.is_some(),
+            self.powerup_coachmark.is_some(),
+            self.safety_flows_modal.is_some(),
+            self.conjure_workspace.is_some(),
+        ]
+        .into_iter()
+        .filter(|open| *open)
+        .count();
+        #[cfg(feature = "capture")]
+        let count = count + usize::from(self.raid_alert_preview.is_some());
+        count
+    }
+
+    /// Closes only the topmost open overlay modal/popout on Escape instead of wiping every open modal at once.
+    fn close_top_overlay_modal(&mut self) -> bool {
+        if let Some(dnd) = self.keyboard_dnd.as_deref_mut() {
+            dnd.cancel_drag();
+            self.keyboard_dnd = None;
+            return true;
+        }
+        if self.cancel_rest_captcha_silent() {
+            return true;
+        }
+        if self.quests.menus.alert.take().is_some()
+            || self.quests.menus.disclosure.take().is_some()
+            || self.quests.menus.menu.take().is_some()
+        {
+            return true;
+        }
+        if self.library.uninstall_confirm.take().is_some()
+            || self.library.hide_confirm.take().is_some()
+        {
+            return true;
+        }
+        if self.library.game_menu.is_some() {
+            self.close_library_game_menu();
+            return true;
+        }
+        if self.library.launch_menu.take().is_some() {
+            return true;
+        }
+        if self.orb_wallet.delivered_modal.take().is_some() {
+            return true;
+        }
+        if self.orb_wallet.open {
+            self.orb_wallet.open = false;
+            return true;
+        }
+        if self.friends_popout.open {
+            self.friends_popout.open = false;
+            return true;
+        }
+        if self.icymi.open {
+            self.icymi.open = false;
+            return true;
+        }
+        if self.voice_hover.avatar_list_popout.take().is_some()
+            || self.soundmoji_popout.is_some()
+        {
+            self.close_soundmoji_popout();
+            return true;
+        }
+        if self.shop.coupon_complete.take().is_some()
+            || self.shop.game_shop_popover.take().is_some()
+            || self.shop.wishlist_nux_sku.take().is_some()
+            || self.shop_product_embed_preview.take().is_some()
+            || self.shop_gift_cta_modal.take().is_some()
+        {
+            return true;
+        }
+        if self.shop_checkout_review_modal.is_some() {
+            self.close_shop_checkout_review();
+            return true;
+        }
+        if self.shop_collections_overlay.take().is_some()
+            || self.distributor_menu.take().is_some()
+            || self.billing_address_modal.take().is_some()
+            || self.payment_source_picker.take().is_some()
+            || self.payment_auth_modal.take().is_some()
+            || self.add_payment_method_modal.take().is_some()
+            || self.purchase_waivers_modal.is_some()
+            || self.claim_before_purchase_modal.take().is_some()
+        {
+            self.close_purchase_waivers();
+            return true;
+        }
+        if self.nitro.purchase.is_some() {
+            self.close_purchase();
+            return true;
+        }
+        if self.family_center.request_connection.is_some()
+            || self.family_center.accept_link.is_some()
+            || self.family_center.disconnect_link.is_some()
+            || self.family_center.spending_cap.is_some()
+            || self.family_center.teen_qr_modal.is_some()
+            || self.family_center.downtime_schedule.is_some()
+        {
+            self.close_family_center_modals();
+            return true;
+        }
+        if self.claim_account_modal.is_some() {
+            self.close_claim_account_if_allowed();
+            return true;
+        }
+        if self.age_verification_modal.is_some() {
+            self.close_age_verification_modal();
+            return true;
+        }
+        if self.onboarding_flow_modal.is_some() {
+            self.close_onboarding_flow();
+            return true;
+        }
+        if self.server_shop_modal.is_some() {
+            self.close_server_shop();
+            return true;
+        }
+        if self.boost_purchase.take().is_some() {
+            return true;
+        }
+        if self.nitro_referral_modal.is_some() {
+            self.close_nitro_referral();
+            return true;
+        }
+        if self.join_request_modal.is_some() {
+            self.close_join_request_modal();
+            return true;
+        }
+        if self.app_sub_cancel_modal.is_some() {
+            self.close_app_sub_cancel();
+            return true;
+        }
+        if self.violation_detail_modal.is_some() {
+            self.close_violation_detail();
+            return true;
+        }
+        if self.game_gift_redeem_modal.is_some() {
+            self.close_game_gift_redeem();
+            return true;
+        }
+        if self.subscription_pause_modal.is_some() {
+            self.close_subscription_pause();
+            return true;
+        }
+        if self.violation_appeal_modal.is_some() {
+            self.close_violation_appeal();
+            return true;
+        }
+        if self.suspended_safety_hub.is_some() {
+            self.close_suspended_safety_hub();
+            return true;
+        }
+        if self.nitro_trials_picker.is_some() {
+            self.close_nitro_trials_picker();
+            return true;
+        }
+        if self.user_activity_preview.is_some() {
+            self.close_user_activity_preview();
+            return true;
+        }
+        if self.premium_announcement_modal.is_some() {
+            self.close_premium_announcement_modal();
+            return true;
+        }
+        if self.guild_space.is_some() {
+            self.close_guild_space();
+            return true;
+        }
+        if self.checkpoint_2026.is_some() {
+            self.close_checkpoint_2026();
+            return true;
+        }
+        if self.game_server_success_modal.is_some() {
+            self.close_game_server_success_modal();
+            return true;
+        }
+        if self.shop.game_servers.plans_modal_game_id.take().is_some() {
+            return true;
+        }
+        if self.changelog_modal.is_some() {
+            self.close_changelog_modal();
+            return true;
+        }
+        if self.event_rsvp_picker.take().is_some() {
+            return true;
+        }
+        if self.quests.video_modal.is_some() {
+            self.close_video_quest_modal();
+            return true;
+        }
+        if self.quests.activity_panel_card.take().is_some()
+            || self.quests.split_modal.take().is_some()
+            || self.quests.enrollment_blocked_modal.take().is_some()
+            || self.quests.promoted_preview_quest.take().is_some()
+            || self.quest_survey_modal.take().is_some()
+            || self.quest_reward_modal.take().is_some()
+            || self.quest_connection_helper.take().is_some()
+            || self.quest_activity_header.take().is_some()
+            || self.quest_code_instructions_modal.take().is_some()
+            || self.quest_call_sheet_overlay.take().is_some()
+            || self.quest_bar_bounty.take().is_some()
+        {
+            return true;
+        }
+        if std::mem::take(&mut self.quests.access_suspended_modal)
+            || std::mem::take(&mut self.nitro_upload_badge_upsell)
+            || std::mem::take(&mut self.nitro_required_modal)
+            || std::mem::take(&mut self.try_it_out_upsell)
+            || std::mem::take(&mut self.schedule.upsell_open)
+            || std::mem::take(&mut self.overlay_voice_switcher.open)
+            || std::mem::take(&mut self.game_not_found_modal)
+            || std::mem::take(&mut self.vv.soundboard_nux_preview)
+            || std::mem::take(&mut self.vv.invite_suggestions_open)
+            || std::mem::take(&mut self.autocomplete.legacy_explanation_modal)
+            || std::mem::take(&mut self.in_game_auth_check_modal)
+        {
+            return true;
+        }
+        #[cfg(feature = "capture")]
+        if self.raid_alert_preview.take().is_some() {
+            return true;
+        }
+        self.clear_activity_history_modal.take().is_some()
+            || self.powerup_perk_modal.take().is_some()
+            || self.powerup_level_modal.take().is_some()
+            || self.powerup_multi_perk_modal.take().is_some()
+            || self.partner_reward_modal.take().is_some()
+            || self.template_accept.take().is_some()
+            || self.activity_invite_modal.take().is_some()
+            || self.nitro_upsell_modal.take().is_some()
+            || self.gift_ready_modal.take().is_some()
+            || self.boost_cancel_modal.take().is_some()
+            || self.channel_link_modal.take().is_some()
+            || self.hub_add_server_modal.take().is_some()
+            || self.role_subscription_modal.take().is_some()
+            || self.search_feedback_modal.take().is_some()
+            || self.notification_center_modal.take().is_some()
+            || self.incode_age_verify.take().is_some()
+            || self.age_verify_aux.take().is_some()
+            || self.favorites_thread_settings.take().is_some()
+            || self.favorites_limit_upsell.take().is_some()
+            || self.conjure_agent_browser.take().is_some()
+            || self.conjure_aux_modal.take().is_some()
+            || std::mem::take(&mut self.gift_menu_open)
+            || self.gift_coachmark.take().is_some()
+            || self.how_boosting_works.take().is_some()
+            || self.guild_room_selector.take().is_some()
+            || self.game_org_error_modal.take().is_some()
+            || self.app_channels.preview.take().is_some()
+            || self.join_request_reject_modal.take().is_some()
+            || self.guild_friends_modal.take().is_some()
+            || self.powerup_coachmark.take().is_some()
+            || self.safety_flows_modal.take().is_some()
+            || self.conjure_workspace.take().is_some()
+            || self.premium_uncancel_modal.take().is_some()
+            || self.transfer_ownership_modal.take().is_some()
+            || self.nitro_mgmt_overlay.take().is_some()
+            || self.app_test_mode_modal.take().is_some()
+            || self.accept_invite_modal.take().is_some()
+            || self.app_widget_state_overlay.take().is_some()
+            || self.close_forum_tag_editor_if_open()
+            || self.game_leaderboard_overlay.take().is_some()
+            || self.verify_email_modal.take().is_some()
+            || self.server_shop_purchase_success.take().is_some()
+            || self.single_share_trial_modal.take().is_some()
+            || self.security_actions_modal.take().is_some()
+            || self.nitro_resubscribe_modal.take().is_some()
+            || self.member_quest_popout.take().is_some()
+            || self.boost_uncancel_modal.take().is_some()
+            || self.server_subscriptions_page.take().is_some()
+            || self.monetization_terms_modal.take().is_some()
+            || self.pick_guild_settings_modal.take().is_some()
+            || self.research_survey_modal.take().is_some()
+            || self.guild_theme_nux_modal.take().is_some()
+            || self.conjure_actions.take().is_some()
+            || self.conjure_secrets.take().is_some()
+            || self.clips.engine.ui.coachmark.take().is_some()
+            || self.nuf_complete_guild.take().is_some()
+            || self.e2ee_verify_modal.take().is_some()
+            || self.role_icon_upload_modal.take().is_some()
+            || self.web_presence_modal.take().is_some()
+            || self.activity_invite_preview.take().is_some()
+            || self.grant_channel_access_modal.take().is_some()
+            || self.sensitive_media_modal.take().is_some()
+            || self.forum_post_perms_modal.take().is_some()
+            || self.monetization_team_onboarding_modal.take().is_some()
+            || self.monetization_onboarding_modal.take().is_some()
+            || self.sticker_upsell.take().is_some()
+            || self.guild_theme_editor.take().is_some()
+            || self.content_warning.take().is_some()
+            || self.guild_sub_selection_modal.take().is_some()
+            || self.orb_multiplier_modal.take().is_some()
+            || self.forum_default_reaction_modal.take().is_some()
+            || self.evolving_tenure_modal.take().is_some()
+            || self.tenure_level_up.take().is_some()
+            || self.guild_space_nux.take().is_some()
+            || self.stream_privacy_code_modal.take().is_some()
+            || self.lurker_popout.take().is_some()
+    }
+
     fn request_image(&mut self, key: String, url: String) {
+        // Custom emoji share one copy per emoji, asked for at the screen's pixel ratio wherever it is first shown.
+        let url = if key.starts_with("custom:") {
+            media_image::emoji_url_at_ratio(&url, media_image::pixel_ratio()).unwrap_or(url)
+        } else {
+            url
+        };
         let requests = &self.requests;
         request_image_in(
             &mut self.images,
@@ -4605,9 +5296,18 @@ impl Root {
     fn sync_guild_icon(&mut self, guild_id: Id) {
         let requests = &self.requests;
         let guild = self.stores.guild(guild_id);
-        sync_guild_icon_in(guild, guild_id, &mut self.images, &mut self.requested, |req| {
+        let mut send = |req| {
             let _ = requests.send(req);
-        });
+        };
+        sync_guild_icon_in(guild, guild_id, &mut self.images, &mut self.requested, &mut send);
+        sync_guild_banner_in(
+            guild,
+            guild_id,
+            self.guild,
+            &mut self.images,
+            &mut self.requested,
+            &mut send,
+        );
     }
 
     /// Failed downloads of `key` since it last arrived (harness state lines).
@@ -4780,9 +5480,11 @@ impl Root {
     fn request_images(&mut self) {
         if let Some(guild) = self.current_guild() {
             let id = guild.id;
-            let rows = self.guild_voice_rows(guild);
+            let rows = self.guild_tooltip_rows(guild);
             let mut users = rows.voice;
             users.extend(rows.stream);
+            users.extend(rows.stage_speakers);
+            users.extend(rows.activity);
             if let Some(messages) = self.channel.and_then(|ch| self.stores.messages.get(&ch)) {
                 users.extend(
                     messages
@@ -4791,9 +5493,20 @@ impl Root {
                         .filter(|m| m.webhook_id.is_none())
                         .map(|m| m.author.id),
                 );
+                users.extend(
+                    messages
+                        .iter()
+                        .flat_map(|m| m.extra.mention_users.iter().map(|u| u.id)),
+                );
+                users.extend(
+                    messages
+                        .iter()
+                        .filter_map(|m| m.extra.interaction.as_ref().map(|(_, u)| u.id)),
+                );
             }
             self.request_display_members(id, users);
         }
+        self.request_quick_reaction_images();
         self.request_stored_app_icon();
         self.request_role_icon_images();
         let guilds: Vec<(Id, String)> = self
@@ -4808,6 +5521,12 @@ impl Root {
         if let Some(me) = self.stores.current_user.clone() {
             let (key, url) = avatar_source(&me);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration_in(&me, None).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
         }
         let mut users: Vec<User> = self.stores.current_user.iter().cloned().collect();
         if let Some(dm) = self.current_dm() {
@@ -4902,6 +5621,12 @@ impl Root {
         for user in users {
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
             if let Some(url) = user.tag.as_ref().and_then(dc_state::ServerTag::badge_url) {
                 self.request_image(url.clone(), url);
             }
@@ -4939,15 +5664,38 @@ impl Root {
             self.request_premium_button(sku);
         }
         let mut users = vec![message.author.clone()];
+        let mut member_ids = Vec::new();
+        if message.webhook_id.is_none() {
+            member_ids.push(message.author.id);
+        }
         if let Some(ref_msg) = &message.referenced {
             users.push(ref_msg.author.clone());
+            if ref_msg.webhook_id.is_none() {
+                member_ids.push(ref_msg.author.id);
+            }
         }
         if let Some((_, user)) = &message.extra.interaction {
             users.push(user.clone());
+            member_ids.push(user.id);
+        }
+        member_ids.extend(message.extra.mention_users.iter().map(|u| u.id));
+        if let Some(guild_id) = self
+            .stores
+            .guild_of_channel(message.channel_id)
+            .map(|guild| guild.id)
+            .or(self.guild)
+        {
+            self.request_display_members(guild_id, member_ids);
         }
         for user in users {
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
+            }
             if let Some(url) = user.tag.as_ref().and_then(dc_state::ServerTag::badge_url) {
                 self.request_image(url.clone(), url);
             }
@@ -4974,6 +5722,12 @@ impl Root {
         for user in users {
             if let Some(plate) = &user.nameplate {
                 self.request_image(format!("nameplate:{}", plate.sku_id), plate.static_url());
+            }
+            if let Some(deco) = self.equipped_decoration(&user).cloned() {
+                self.request_image(
+                    member_avatars::decoration_static_key(&deco),
+                    deco.static_url(),
+                );
             }
             let (key, url) = self.guild_avatar_source(&user);
             self.request_image(key, url);
@@ -5024,41 +5778,62 @@ impl Root {
         })
     }
 
-    fn guild_author_color(&self, user: Id, fallback: &str) -> Rgba {
-        self.guild_author_color_in(user, fallback, false)
+    fn guild_by_id(&self, guild_id: Option<Id>) -> Option<&Guild> {
+        guild_id.and_then(|id| self.stores.guilds.iter().find(|guild| guild.id == id))
     }
 
-    fn guild_author_color_in(&self, user: Id, fallback: &str, member_list: bool) -> Rgba {
-        let role_color = self.current_guild().and_then(|guild| {
+    pub(super) fn guild_author_color_for(
+        &self,
+        guild_id: Option<Id>,
+        user: Id,
+        fallback: &str,
+    ) -> Rgba {
+        self.guild_author_color_opt_in(guild_id, user, false)
+            .unwrap_or_else(|| color(fallback))
+    }
+
+    fn guild_author_color(&self, user: Id, fallback: &str) -> Rgba {
+        self.guild_author_color_for(self.guild, user, fallback)
+    }
+
+    fn guild_author_color_opt_in(
+        &self,
+        guild_id: Option<Id>,
+        user: Id,
+        member_list: bool,
+    ) -> Option<Rgba> {
+        let guild = self.guild_by_id(guild_id);
+        let role_color = guild.and_then(|guild| {
             let member = self.stores.members.get(guild.id, user)?;
             guild.role_color(&member.roles)
         });
         if let Some(irc) = self.irc_color_for(user, role_color, member_list) {
-            return gpui::rgb(irc);
+            return Some(gpui::rgb(irc));
         }
-        if let Some(custom) = plugin_hooks::custom_user_colors::chat_color_rgb(
-            user,
-            self.current_guild().is_some(),
-        ) {
-            return gpui::rgb(custom);
+        if let Some(custom) =
+            plugin_hooks::custom_user_colors::chat_color_rgb(user, guild.is_some())
+        {
+            return Some(gpui::rgb(custom));
         }
         // Not in the pinned client: BetterRoleDot's `bothStyles` (`plugin_hooks/better_role_dot.rs`).
         if !self.role_names_colored() {
-            return color(fallback);
+            return None;
         }
-        role_color.map_or_else(
-            || color(fallback),
-            |role| {
-                let colour = gpui::rgb(role);
-                // "Apply saturation setting to custom colors" (`desaturateUserColors`).
-                if self.pref_on("desaturate_custom_colors", false) && saturation() < 1. {
-                    desaturated(colour, saturation())
-                } else {
-                    colour
-                }
-            },
-        )
+        role_color.map(|role| {
+            let colour = gpui::rgb(role);
+            // "Apply saturation setting to custom colors" (`desaturateUserColors`).
+            if self.pref_on("desaturate_custom_colors", false) && saturation() < 1. {
+                desaturated(colour, saturation())
+            } else {
+                colour
+            }
+        })
     }
+
+    fn guild_author_color_opt(&self, user: Id, member_list: bool) -> Option<Rgba> {
+        self.guild_author_color_opt_in(self.guild, user, member_list)
+    }
+
 
     /// A message author's name with their display name style (315934): in a server the font alone; in a DM or group
     /// DM the effect too when the pointer is on the name.
@@ -5082,6 +5857,29 @@ impl Root {
                     .group_hover(group, |style| style.opacity(1.)),
             )
             .into_any_element()
+    }
+
+    fn selectable_author_name(&self, message: &Message) -> AnyElement {
+        let author = &message.author;
+        div()
+            .relative()
+            .child(crate::inline::selectable_label(
+                (message.id, crate::inline::AUTHOR_BLOCK),
+                self.author_selection_name(author),
+                self.selection.clone(),
+                hsla_from(SELECTION),
+            ))
+            .child(self.author_name(format!("author-{}", message.id), author))
+            .into_any_element()
+    }
+
+    fn author_selection_name(&self, author: &User) -> String {
+        self.smyn_plain_name(
+            author,
+            self.guild,
+            plugin_hooks::show_me_your_name::Place::Messages,
+        )
+        .unwrap_or_else(|| self.guild_display_name(author))
     }
 
     fn styled_author_name(&self, key: String, user: &User) -> AnyElement {
@@ -5137,10 +5935,14 @@ impl Root {
         self.role_gradient_by_id(user.id)
     }
 
-    fn role_gradient_by_id(&self, user: Id) -> Option<dc_state::RoleColors> {
-        let guild = self.current_guild()?;
+    fn role_gradient_by_id_in(&self, guild_id: Option<Id>, user: Id) -> Option<dc_state::RoleColors> {
+        let guild = self.guild_by_id(guild_id)?;
         let member = self.stores.members.get(guild.id, user)?;
         guild.role_gradient(&member.roles)
+    }
+
+    fn role_gradient_by_id(&self, user: Id) -> Option<dc_state::RoleColors> {
+        self.role_gradient_by_id_in(self.guild, user)
     }
 
     /// The role dot of "Next to names": the gradient dot when the colour role has a gradient, else the solid one.
@@ -5148,6 +5950,23 @@ impl Root {
         match self.role_gradient_by_id(user) {
             Some(colors) => role_dot::dot_gradient(&colors),
             None => role_dot::dot(solid),
+        }
+    }
+
+    pub(super) fn role_named_in(
+        &self,
+        guild_id: Option<Id>,
+        user: &User,
+        text: String,
+    ) -> AnyElement {
+        let colors = if self.role_names_colored() {
+            self.role_gradient_by_id_in(guild_id, user.id)
+        } else {
+            None
+        };
+        match colors {
+            Some(colors) => role_gradient::name(text, colors).into_any_element(),
+            None => text.into_any_element(),
         }
     }
 
@@ -5160,14 +5979,18 @@ impl Root {
         }
     }
 
-    fn guild_display_name(&self, user: &User) -> String {
-        if self.current_guild().is_none() && self.current_dm().is_some() {
+    pub(super) fn guild_display_name_in(&self, guild_id: Option<Id>, user: &User) -> String {
+        if guild_id.is_none() && self.current_dm().is_some() {
             return self.dm_display_name(user);
         }
-        self.current_guild()
+        self.guild_by_id(guild_id)
             .and_then(|guild| self.stores.members.get(guild.id, user.id))
             .and_then(|member| member.nick.clone())
             .unwrap_or_else(|| self.concealed_display_name(user).0)
+    }
+
+    fn guild_display_name(&self, user: &User) -> String {
+        self.guild_display_name_in(self.guild, user)
     }
 
     /// The official panel: 264px wide, 42px rows, section headers with their counts.
@@ -5175,7 +5998,16 @@ impl Root {
         let list = self
             .guild
             .and_then(|guild| self.stores.member_lists.get(&guild));
-        let owner = self.current_guild().and_then(|guild| guild.owner_id);
+        let owner = self.current_guild().and_then(|guild| {
+            let has_hoisted_admin = guild.role_info.iter().any(|(role_id, info)| {
+                info.hoist
+                    && guild
+                        .role_permissions
+                        .get(role_id)
+                        .is_some_and(|bits| bits & dc_state::permissions::ADMINISTRATOR != 0)
+            });
+            (!has_hoisted_admin).then_some(guild.owner_id).flatten()
+        });
         let roles = self.current_guild().map(|guild| &guild.roles);
         let first_activity = list.and_then(|list| {
             list.rows.iter().find_map(|row| match row {
@@ -5354,7 +6186,11 @@ impl Root {
                     )
                     .into_any_element(),
                 MemberRow::Member {
-                    user, nick, status, ..
+                    user,
+                    nick,
+                    status,
+                    premium_since,
+                    ..
                 } => {
                     let status = self
                         .stores
@@ -5404,11 +6240,16 @@ impl Root {
                         cx,
                     );
                     let member_user = user.id;
+                    let member_row_group =
+                        SharedString::from(format!("member-row-grp-{member_user}"));
+                    let custom_member_color = self.guild_author_color_opt(user.id, true);
+                    let offline = status == "offline";
                     let item = plugin_hooks::dragify::wrap_user_drag(
                         div().id(SharedString::from(format!("member-item-{member_user}"))),
                         member_user,
                         name.clone(),
                     )
+                        .group(member_row_group.clone())
                         .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                             this.nameplate_hover(member_user, *inside, cx)
                         }))
@@ -5420,6 +6261,9 @@ impl Root {
                         .rounded(px(8.))
                         .flex()
                         .items_center()
+                        .when(offline && !member_selected, |this| {
+                            this.opacity(0.3).hover(|style| style.opacity(1.0))
+                        })
                         .hover(|style| style.bg(color("--interactive-background-hover")))
                         // `.clickable_J1Adu_:active .childContainer_J1Adu_` (56606): the pressed row.
                         .active(|style| style.bg(color("--interactive-background-active")))
@@ -5433,7 +6277,7 @@ impl Root {
                             user,
                             status,
                             first_decoration == Some(user.id),
-                            self.hovered_nameplate == Some(user.id),
+                            self.hovered_nameplate == Some(user.id) || member_selected,
                             cx,
                         ))
                         .child(
@@ -5489,11 +6333,27 @@ impl Root {
                                                 .truncate()
                                                 .line_height(px(20.))
                                                 .font_weight(FontWeight(500.))
-                                                .text_color(self.guild_author_color_in(
-                                                    user.id,
-                                                    "--channels-default",
-                                                    true,
-                                                ))
+                                                .text_color(custom_member_color.unwrap_or_else(|| {
+                                                    color(if member_selected {
+                                                        "--interactive-text-active"
+                                                    } else {
+                                                        "--channels-default"
+                                                    })
+                                                }))
+                                                .when(
+                                                    custom_member_color.is_none()
+                                                        && !member_selected,
+                                                    |this| {
+                                                        this.group_hover(
+                                                            member_row_group,
+                                                            |style| {
+                                                                style.text_color(color(
+                                                                    "--interactive-text-hover",
+                                                                ))
+                                                            },
+                                                        )
+                                                    },
+                                                )
                                                 .child({
                                                     let allow_styles = !plugin_hooks::declutter::hides_display_name_styles();
                                                     match self
@@ -5557,12 +6417,82 @@ impl Root {
                                         .children(user.tag.as_ref().map(|tag| {
                                             self.server_tag_chip(tag).ml(px(4.)).flex_none()
                                         }))
+                                        .children({
+                                            let kind = if user.system {
+                                                Some(message_header::AppTag::Official)
+                                            } else if user.bot
+                                                && !plugin_hooks::more_user_tags_hides_bot_tag()
+                                            {
+                                                Some(message_header::AppTag::App {
+                                                    verified: user.verified_bot(),
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            kind.map(|kind| {
+                                                self.app_tag_px(
+                                                    kind,
+                                                    format!("member-verified-{member_user}"),
+                                                    cx,
+                                                )
+                                                .ml(px(4.))
+                                            })
+                                        })
                                         .when(owner == Some(user.id), |this| {
-                                            this.child(div().ml(px(4.)).child(icon(
-                                                "owner_crown",
-                                                14.,
-                                                "--status-warning",
-                                            )))
+                                            this.child(self.with_tip(
+                                                format!("member-owner-{member_user}"),
+                                                Tip::text(dc_intl::t("pclUFJ"), Side::Top),
+                                                div().ml(px(4.)).flex_none().child(icon(
+                                                    "owner_crown",
+                                                    14.,
+                                                    "--text-feedback-warning",
+                                                )),
+                                                cx,
+                                            ))
+                                        })
+                                        .children({
+                                            let boost_since =
+                                                premium_since.as_deref().or_else(|| {
+                                                    self.guild
+                                                        .and_then(|g| {
+                                                            self.stores.members.get(g, user.id)
+                                                        })
+                                                        .and_then(|m| m.premium_since.as_deref())
+                                                });
+                                            boost_since.map(|since| {
+                                                let date_label =
+                                                    chrono::DateTime::parse_from_rfc3339(since)
+                                                        .map(|dt| {
+                                                            let local =
+                                                                dt.with_timezone(&chrono::Local);
+                                                            format!(
+                                                                "{} {}, {}",
+                                                                local.format("%b"),
+                                                                local.day(),
+                                                                local.year()
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|_| since.to_owned());
+                                                self.with_tip(
+                                                    format!("member-boost-{member_user}"),
+                                                    Tip::body(
+                                                        Body::Text(
+                                                            dc_intl::format(
+                                                                "IWkAq7",
+                                                                &[("date", date_label.into())],
+                                                            )
+                                                            .into(),
+                                                        ),
+                                                        Side::Top,
+                                                    ),
+                                                    div().ml(px(4.)).flex_none().child(icon(
+                                                        "boost_gem",
+                                                        14.,
+                                                        "--guild-boosting-pink",
+                                                    )),
+                                                    cx,
+                                                )
+                                            })
                                         })
                                         // Not in the pinned client: MoreUserTags
                                         // (`plugin_hooks/more_user_tags.rs`).
@@ -6115,7 +7045,14 @@ impl Root {
         };
         let piece = self.piece(&span, hsla("--channels-default"), size, 500., size);
         inline(vec![piece], px(line)).selectable(
-            (id, crate::inline::TIMESTAMP_BLOCK),
+            (
+                id,
+                if self.compact_messages() {
+                    crate::inline::COMPACT_TIMESTAMP_BLOCK
+                } else {
+                    crate::inline::TIMESTAMP_BLOCK
+                },
+            ),
             self.selection.clone(),
             hsla_from(SELECTION),
         )
@@ -6134,19 +7071,103 @@ impl Root {
         }
     }
 
-    /// The selected text across messages, one block per line.
+    fn update_chat_selection_drag(
+        &mut self,
+        point: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let changed = {
+            let mut selection = self.selection.borrow_mut();
+            selection.drag_pointer = Some(point);
+            selection.drag_to_point(point)
+        };
+        if !self.selection_scroll_running
+            && chat_selection_scroll_delta(self.list.viewport_bounds(), point) != px(0.)
+        {
+            self.selection_scroll_running = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |this, cx| {
+                            let point = this.selection.borrow().drag_pointer;
+                            if let Some(point) = point {
+                                let delta =
+                                    chat_selection_scroll_delta(this.list.viewport_bounds(), point);
+                                if delta != px(0.) {
+                                    this.selection.borrow_mut().drag_to_point(point);
+                                    this.list.scroll_by(delta);
+                                    cx.notify();
+                                    return true;
+                                }
+                            }
+                            this.selection_scroll_running = false;
+                            false
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        changed
+    }
+
+    /// The selected text across messages, with visible headers and one block per line.
     pub fn selected_text(&self) -> String {
+        use crate::inline::{AUTHOR_BLOCK, COMPACT_TIMESTAMP_BLOCK, TIMESTAMP_BLOCK, block_scope};
         let selection = self.selection.borrow();
         if let Some(stamp) = selection.selected_timestamp() {
             return stamp;
         }
-        let empty = Vec::new();
-        let messages = self
+        if let Some((start, _)) = selection.range()
+            && block_scope(start.key.1) != 0
+        {
+            return selection.selected_blocks_text();
+        }
+        let Some(messages) = self
             .channel
             .and_then(|channel| self.stores.messages.get(&channel))
-            .unwrap_or(&empty);
+        else {
+            return selection.selected_blocks_text();
+        };
+        let compact = self.compact_messages();
         let mut lines = Vec::new();
-        for message in messages {
+        for row in &self.rows {
+            let Row::Message { index, head } = row else {
+                continue;
+            };
+            let Some(message) = messages.get(*index) else {
+                continue;
+            };
+            if *head || compact {
+                let (name, stamp) = self.chat_header_copy_labels(message, compact);
+                let name = selection.selected_header((message.id, AUTHOR_BLOCK), &name);
+                let stamp = selection.selected_header(
+                    (
+                        message.id,
+                        if compact {
+                            COMPACT_TIMESTAMP_BLOCK
+                        } else {
+                            TIMESTAMP_BLOCK
+                        },
+                    ),
+                    &stamp,
+                );
+                let parts = if compact {
+                    [stamp, name]
+                } else {
+                    [name, stamp]
+                };
+                let header = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+                if !header.is_empty() {
+                    lines.push(header);
+                }
+            }
             for (index, block) in parse(&message.content).iter().enumerate() {
                 let text = self.rendered_block_text(block);
                 if let Some((from, to)) = selection.range_in((message.id, index as u32), text.len())
@@ -6159,17 +7180,28 @@ impl Root {
                 }
             }
         }
+        if lines.is_empty() {
+            return selection.selected_blocks_text();
+        }
         lines.join("\n")
+    }
+
+    fn chat_header_copy_labels(&self, message: &Message, compact: bool) -> (String, String) {
+        let time = message.local_time();
+        let now = chrono::Local::now();
+        let stamp = plugin_hooks::custom_header_time(time, now, compact).unwrap_or_else(|| {
+            if compact {
+                settings::prefs::clock(&time)
+            } else {
+                header_time(time, now)
+            }
+        });
+        (self.author_selection_name(&message.author), stamp)
     }
 
     /// For test scripts: where the app is now.
     #[cfg(feature = "capture")]
     pub fn describe(&self, cx: &App) -> String {
-        // The push to talk hook is a Windows system hook; elsewhere there is none.
-        #[cfg(windows)]
-        let ptt_hooked = self.ptt_hook.is_some();
-        #[cfg(not(windows))]
-        let ptt_hooked = false;
         let composer = self.composer.read(cx).text();
         let add_friend = self
             .add_friend
@@ -6223,7 +7255,11 @@ impl Root {
             },
         ) + &format!(" voice_settings=[{}]", self.voice.describe())
             + &format!(" video=[{}]", self.video.describe())
-            + &format!(" sounds={:?} ptt_hook={}", crate::sounds::played(), ptt_hooked)
+            + &format!(
+                " sounds={:?} ptt_hook={}",
+                crate::sounds::played(),
+                self.ptt_hook.is_some()
+            )
     }
 
     /// Keys the focused composer answers itself: Escape drops the reply, Up in an empty field edits the last message
@@ -6381,23 +7417,30 @@ impl Root {
         let channel = self.channel?;
         // Not in the pinned client: TypingTweaks' list and line (`plugin_hooks/typing_tweaks.rs`).
         let tweaks = self.typing_tweaks_users(channel);
-        let users = tweaks
+        let mut users = tweaks
             .clone()
             .unwrap_or_else(|| self.stores.typing_users(channel, Instant::now()));
         // Not in the pinned client: SilentTyping's `hideChatBoxTypingIndicators` leaves the line empty.
-        let users = if plugin_hooks::silent_typing_hides_chat_bar() {
-            Default::default()
-        } else {
-            users
-        };
+        if plugin_hooks::silent_typing_hides_chat_bar() {
+            users.clear();
+        }
+        users.retain(|uid| !self.is_blocked(*uid) && !self.stores.is_ignored(*uid));
         // Not in the pinned client: the row fades in and out (`motion/typing.rs`), keeping its names while it goes.
         let (users, opacity) = motion::typing::row(channel, users)?;
         // TypingTweaks draws its line from the same people, the remembered ones while the row fades out.
         let tweaks = tweaks.map(|_| users.clone());
+        // The names the server shows (a nickname first), as the official line does; known members who are not in the
+        // user cache still count.
         let names: Vec<String> = users
             .iter()
-            .filter_map(|user| self.stores.users.get(user))
-            .map(|user| user.display_name().to_owned())
+            .filter_map(|id| {
+                self.stores.users.get(id).cloned().or_else(|| {
+                    self.guild
+                        .and_then(|guild| self.stores.members.get(guild, *id))
+                        .map(|member| member.user.clone())
+                })
+            })
+            .map(|user| self.guild_display_name(&user))
             .collect();
         // Module 620014 `X`: one, two and three names (`lJ9sZX`, `rB0CUa`, `StKThj`), else "Several people"
         // (`Q8lUnE`); the names in bold.
@@ -6459,6 +7502,7 @@ impl Root {
     /// nothing of its own. Commands and plugins send through [`Self::send`] directly, as the pinned client's
     /// `sendMessage` skips the rules.
     fn send_typed(&mut self, content: String, cx: &mut Context<Self>) {
+        self.sync_channel_attachments();
         let content = match self.send_rules(&content, cx) {
             Some(instead) => {
                 if instead.is_empty()
@@ -6494,6 +7538,7 @@ impl Root {
     }
 
     pub(super) fn send_bypass_warning(&mut self, content: String) {
+        self.sync_channel_attachments();
         let staged = self.sticker_ui.take_staged();
         if content.is_empty() && self.pending_files.is_empty() && staged.is_none() {
             return;
@@ -6851,7 +7896,7 @@ impl Root {
                 }),
                 Kind::Emoji { id, .. } => Some((
                     format!("custom:{id}"),
-                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48"),
+                    format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
                 )),
                 _ => None,
             };
@@ -7429,49 +8474,11 @@ impl Root {
                 counts.high_mentions == 0,
                 selected.then_some("rail-mention-badge"),
             ))
-            // The server this client is in a call in carries a green speaker at the icon's top right.
-            .when(
-                self.call.as_ref().is_some_and(|call| call.guild == id),
-                |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .right(px(14.))
-                            .top(px(-2.))
-                            .size(px(14.))
-                            .rounded_full()
-                            .bg(color("--status-positive"))
-                            .shadow(vec![gpui::BoxShadow {
-                                color: color("--background-base-lowest").into(),
-                                offset: gpui::point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(2.),
-                                inset: false,
-                            }])
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            // `getCurrentUserActiveStream` (module 396655): the stream this client sends or
-                            // the one it watches puts the screen on the badge.
-                            .child(if self.in_a_stream() {
-                                icon("rail_stream_badge", 12., "--white").into_any_element()
-                            } else if self.call.as_ref().is_some_and(|call| call.camera) {
-                                icon("rail_camera_badge", 10., "--white").into_any_element()
-                            } else if self.call.as_ref().is_some_and(|call| {
-                                self.stores.guild(call.guild).is_some_and(|guild| {
-                                    guild.channels.iter().any(|channel| {
-                                        channel.id == call.channel
-                                            && channel.kind == ChannelKind::Other(13)
-                                    })
-                                })
-                            }) {
-                                // A Stage's badge carries its own glyph (stage-ann/stage-live).
-                                icon("stage_channel", 10., "--white").into_any_element()
-                            } else {
-                                icon("voice_channel", 10., "--white").into_any_element()
-                            }),
-                    )
-                },
+            // Guild rail activity badge (GuildMediaStateStore 34162 / 771640): green when connected,
+            // dark overlay when active elsewhere (gated on server mute unless MutedServersActivityBadge is on).
+            .children(
+                unread_dms::guild_media_badge(self.guild_media_state(id))
+                    .map(|(glyph, bg)| unread_dms::render_rail_upper_badge(glyph, bg, 14.)),
             )
     }
 
@@ -7768,20 +8775,7 @@ impl Root {
             && matches!(channel.kind, ChannelKind::Text | ChannelKind::Other(5))
             && self.stores.is_unread(channel.id);
         let mentions = self.stores.read_states.mentions(channel.id);
-        let hidden_ch = self.guild.is_some_and(|guild| {
-            plugin_hooks::show_hidden_channels::on()
-                && self.stores.guild(guild).is_some_and(|g| {
-                    plugin_hooks::show_hidden_channels::channel_is_hidden_in_guild(
-                        &self.stores,
-                        g,
-                        channel,
-                    )
-                })
-        });
-        let dim = (muted || (hidden_ch && plugin_hooks::show_hidden_channels::should_dim_hidden()))
-            && !selected
-            && !in_call
-            && mentions == 0;
+        let dim = muted && !selected && !in_call && mentions == 0;
         // A live Stage this client is connected to: green glyph and the three row actions, like a voice row
         // (stage-ann/stage-live).
         let in_stage = channel.kind == ChannelKind::Other(13)
@@ -7802,11 +8796,7 @@ impl Root {
             .and_then(|guild| guild.rules_channel_id)
             == Some(channel.id);
         let facts = self.channel_icon_facts(channel, rules);
-        let name = if hidden_ch && plugin_hooks::show_hidden_channels::replaces_channel_icon() {
-            "channel_private_lock"
-        } else {
-            channel_icon::name(&facts)
-        };
+        let name = channel_icon::name(&facts);
         let group = SharedString::from(format!("channel-{}", channel.id));
         let voice = channel.kind == ChannelKind::Voice;
         // The status line under the name (`linkBottom_TNyK-N`) makes the row 50 tall.
@@ -7824,6 +8814,8 @@ impl Root {
         let action_group = group.clone();
         let name_group = group.clone();
         let pill_group = group.clone();
+        let glyph_hover_group = group.clone();
+        let name_dim_group = group.clone();
         // `channelInfo_Wx6SnQ` (module 616740 `sg`): after the mention and NEW badges, the green timer of the channel's
         // call (`VoiceChannelStartTimeStore.getStartTime`, module 725613 through hook 475889; module 693879 `z`) for any
         // voice channel with one, in or out of it. It takes the action icons' place until the row is hovered.
@@ -7837,18 +8829,28 @@ impl Root {
                     .when(self.vv.row_focus && in_call, |this| this.opacity(0.))
                     .group_hover(group.clone(), |style| style.opacity(0.))
             });
+        let has_channel_info = mentions > 0 || self.is_new_channel(channel) || timer.is_some();
         let target = channel.id;
-        let glyph = div().when(dim, |this| this.opacity(0.5)).child(icon(
-            name,
-            20.,
-            if in_call || in_stage {
-                "--icon-voice-connected"
-            } else if dim {
-                "--icon-muted"
-            } else {
-                tint
-            },
-        ));
+        let glyph = div()
+            .when(dim, |this| {
+                this.opacity(0.5)
+                    .group_hover(glyph_hover_group, |style| style.opacity(1.))
+            })
+            .child(icon(
+                name,
+                20.,
+                if in_call || in_stage {
+                    "--icon-voice-connected"
+                } else if selected {
+                    "--icon-strong"
+                } else if dim {
+                    "--icon-muted"
+                } else if unread || mentions > 0 {
+                    "--icon-subtle"
+                } else {
+                    tint
+                },
+            ));
         let glyph = match channel_icon::label(&facts) {
             Some(label) => self
                 .with_tip(
@@ -7913,15 +8915,8 @@ impl Root {
                         cx.stop_propagation();
                     }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if voice {
-            if hidden_ch {
-                if let Some(guild) = this.guild {
-                    this.select(guild, Some(target));
-                }
-                cx.notify();
-                return;
-            }
                         // The clicked row keeps its action icons until a press lands elsewhere (`:focus-within`).
                         this.vv.row_focus = true;
                         // Not in the pinned client: VoiceChatDoubleClick joins on the second click
@@ -7938,6 +8933,9 @@ impl Root {
                         if let Some(guild) = guild {
                             this.select(guild, Some(target));
                             this.request_images();
+                            if this.composer_reachable() {
+                                this.focus_composer(window, cx);
+                            }
                         }
                         cx.notify();
                     }
@@ -7987,25 +8985,26 @@ impl Root {
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .when(dim, |this| this.opacity(0.5))
+                                .when(dim, |this| {
+                                    this.opacity(0.5)
+                                        .group_hover(name_dim_group, |style| style.opacity(1.))
+                                })
                                 .text_size(px(16.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color(tint))
                                 .group_hover(name_group, |style| {
-                                    style.text_color(color("--text-strong"))
+                                    style.text_color(color(if selected {
+                                        "--text-strong"
+                                    } else {
+                                        "--interactive-text-hover"
+                                    }))
                                 })
                                 .child(self.clean_channel_display_name(channel)),
                         )
                         // Not in the pinned client: TypingIndicator (`plugin_hooks/typing_indicator.rs`).
                         .children(self.typing_indicator(channel.id, self.guild, cx))
                         .children(self.channel_badges_for_channel(channel, cx))
-                        .children(
-                            hidden_ch
-                                .then(plugin_hooks::show_hidden_channels::right_side_glyph)
-                                .flatten()
-                                .map(|g| icon(g, 14., if dim { "--icon-muted" } else { tint })),
-                        )
                         // `channelInfo_Wx6SnQ` with the primary badge (module 616740 `isNewChannel` or mention count): right edge of the
                         // row's content, hidden while the row is hovered for the action icons (stage-ann/ann-view).
                         .children(
@@ -8028,12 +9027,7 @@ impl Root {
                                 div()
                                     .absolute()
                                     .right(px(0.))
-                                    .when(!selected, |wrap| {
-                                        wrap.group_hover(pill_group.clone(), |style| {
-                                            style.opacity(0.)
-                                        })
-                                    })
-                                    .when(selected, |wrap| wrap.right(px(40.)))
+                                    .group_hover(pill_group.clone(), |style| style.opacity(0.))
                                     .child(badge)
                             }),
                         )
@@ -8059,7 +9053,7 @@ impl Root {
                             div()
                                 .flex()
                                 .gap(px(4.))
-                                .when(!selected || in_call || voice || in_stage, |this| {
+                                .when(!selected || has_channel_info || in_call || voice || in_stage, |this| {
                                     if (in_call && self.vv.row_focus) || in_stage {
                                         this
                                     } else {
@@ -8090,7 +9084,11 @@ impl Root {
                                         .map(|name| {
                                             // "Create Invite" opens the invite dialog for this channel; the gear opens its
                                             // settings.
-                                            let invite = *name == "invite_small";
+                                            let invite = matches!(
+                                                *name,
+                                                "invite_small" | "voice_action_2"
+                                            );
+                                            let open_chat = *name == "voice_action_1";
                                             // A voice row's third icon is the same gear (`voice_action_3`).
                                             let gear = matches!(
                                                 *name,
@@ -8107,6 +9105,32 @@ impl Root {
                                                             this.open_channel_settings(
                                                                 target, window, cx,
                                                             );
+                                                        },
+                                                    ))
+                                                })
+                                                .when(open_chat, |this| {
+                                                    this.cursor_pointer().on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Some(guild) = this.guild {
+                                                                this.vv.chat_open.insert(target);
+                                                                this.select(guild, Some(target));
+                                                                if this.composer_reachable() {
+                                                                    this.focus_composer(window, cx);
+                                                                }
+                                                                if !this
+                                                                    .stores
+                                                                    .messages
+                                                                    .contains_key(&target)
+                                                                {
+                                                                    let _ = this.requests.send(
+                                                                        Request::LoadMessages {
+                                                                            channel: target,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            }
                                                         },
                                                     ))
                                                 })
@@ -8163,10 +9187,86 @@ impl Root {
             .children(self.tutorial_channel_tip(channel, cx))
             .into_any_element()
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BannerScrollState {
+    progress: f32,
+    visible_height: f32,
+    dim_alpha: f32,
+    header_bg_alpha: f32,
+}
+
+fn guild_banner_scroll_state(scroll_y: f32) -> BannerScrollState {
+    const BANNER_H: f32 = 130.;
+    const HEADER_H: f32 = 49.;
+    const RANGE: f32 = BANNER_H - HEADER_H;
+    let scroll = scroll_y.max(0.);
+    let progress = (scroll / RANGE).clamp(0., 1.);
+    BannerScrollState {
+        progress,
+        visible_height: (BANNER_H - scroll).clamp(0., BANNER_H),
+        dim_alpha: progress * 0.72,
+        header_bg_alpha: ((progress - 0.15) / 0.85).clamp(0., 1.),
+    }
+}
+
+impl Root {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let guild = self.current_guild();
         let name = guild.map(|guild| guild.name.clone()).unwrap_or_default();
+        let has_banner = guild.is_some_and(|known| known.banner.is_some());
+        let guild_banner = guild.and_then(|known| {
+            let hash = known.banner.as_deref()?;
+            let key = format!("guild-banner:{}", known.id);
+            if let Some(image) = self.images.get(&key) {
+                Some(image.clone())
+            } else {
+                self.images.want(key, guild_banner_url(known.id, hash));
+                None
+            }
+        });
+        let raw_scroll_y = (-f32::from(self.sidebar_scroll.handle.offset().y)).max(0.);
+        let banner_state = guild_banner_scroll_state(raw_scroll_y);
+        let channel_notice = self.channel_notice(cx);
+        let live_now = self.live_now_card(cx);
+        let guide_rows = self.guild_guide_rows(cx);
+        let hub_rows = self.hub_sidebar_action_rows(cx);
+        let boost_row = self.boost_progress_row(cx);
+        let has_events = self.sidebar_has_events();
+        let browser_row = self.channel_browser_row(cx);
+        let safety_row = self.member_safety_row(cx);
+        let game_shop_row = self.guild_game_shop_row(cx);
+        let has_boosts = self.sidebar_has_boosts();
+        let mut top_content_height = if has_banner { 81. } else { 0. } + 12. + 12.;
+        if channel_notice.is_some() {
+            top_content_height += 56.;
+        }
+        if live_now.is_some() {
+            top_content_height += 68.;
+        }
+        if guide_rows.is_some() {
+            top_content_height += 34.;
+        }
+        top_content_height += 34. * (hub_rows.len() as f32);
+        if boost_row.is_some() {
+            top_content_height += 57.;
+        }
+        if has_events {
+            top_content_height += 34.;
+        }
+        if browser_row.is_some() {
+            top_content_height += 34.;
+        }
+        if safety_row.is_some() {
+            top_content_height += 34.;
+        }
+        if game_shop_row.is_some() {
+            top_content_height += 34.;
+        }
+        if has_boosts {
+            top_content_height += 34.;
+        }
         // A channel-like row: `.wrapper:hover .link`, `:active .link` and the hovered name colour (f4b2f93f8f92b7).
         let plain_row = |icon_name: &str, label: &str| {
             let group = SharedString::from(format!("plain-row-{icon_name}"));
@@ -8203,7 +9303,12 @@ impl Root {
             || self.current_guild().is_some_and(|guild| {
                 guild
                     .sidebar_rows()
-                    .first()
+                    .into_iter()
+                    .find(|row| {
+                        self.sidebar_can_view(guild, row)
+                            && self.followed_sidebar_row(guild, row)
+                            && self.view_as_role_shows(guild, row)
+                    })
                     .is_some_and(|first| first.kind != ChannelKind::Category)
             }) {
             14.
@@ -8240,7 +9345,7 @@ impl Root {
                     !pinned.iter().any(|known| known.id == row.id) && collapsed(row.parent_id)
                 };
                 let now = chrono::Utc::now();
-                let mut y = rows_pt;
+                let mut y = top_content_height + rows_pt;
                 let mut rows = Vec::new();
                 for row in ordered
                     .into_iter()
@@ -8329,8 +9434,7 @@ impl Root {
         let view_h = f32::from(self.sidebar_scroll.handle.bounds().size.height);
         let max_scroll = f32::from(self.sidebar_scroll.handle.max_offset().y);
         let (top_bar, bottom_bar) = if view_h > 1. && max_scroll > 0.5 {
-            let scroll_y =
-                (-f32::from(self.sidebar_scroll.handle.offset().y)).clamp(0., max_scroll);
+            let scroll_y = raw_scroll_y.clamp(0., max_scroll);
             let mut top_mentions = false;
             let mut top_unread = false;
             let mut top_target: Option<f32> = None;
@@ -8366,6 +9470,28 @@ impl Root {
         } else {
             (None, None)
         };
+        let banner_visible = has_banner && banner_state.progress < 1.0;
+        let show_header_border = !has_banner || banner_state.progress >= 0.95;
+        let over_banner = has_banner && banner_state.progress < 0.85;
+        let header_fg = if over_banner {
+            gpui::rgba(0xffffffff)
+        } else {
+            color("--text-strong")
+        };
+        let header_hover = if over_banner {
+            gpui::rgba(0x00000044)
+        } else {
+            color("--background-mod-subtle")
+        };
+        let header_bg = (has_banner
+            && settings::client_theme::active().is_none()
+            && banner_state.header_bg_alpha > 0.001)
+            .then(|| {
+                let mut bg = color("--background-base-lowest");
+                bg.a *= banner_state.header_bg_alpha;
+                bg
+            });
+        let weak_root = cx.entity().downgrade();
         div()
             .parity("sidebar")
             .relative()
@@ -8383,17 +9509,80 @@ impl Root {
                     .border_color(color("--background-mod-subtle")),
             )
             .child(div().flex_none().h(px(1.)))
+            .when(banner_visible, |sidebar| {
+                // `--custom-guild-banner-height: 130px` (`container_XH4OpX`, modules 182179/486506).
+                // Sits underneath the pinned 49px header and the transparent 81px scroll spacer,
+                // dimming smoothly as scrolled content rises over it.
+                let banner_img = guild_banner.clone();
+                sidebar.child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(1.))
+                        .right_0()
+                        .h(px(banner_state.visible_height))
+                        .rounded_tl(px(11.))
+                        .overflow_hidden()
+                        .bg(color("--interactive-background-active"))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(130.))
+                                .relative()
+                                .children(banner_img.map(|image| {
+                                    img(image).size_full().object_fit(gpui::ObjectFit::Cover)
+                                }))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(64.))
+                                        .opacity(1. - banner_state.progress)
+                                        .bg(gpui::linear_gradient(
+                                            180.,
+                                            gpui::linear_color_stop(gpui::rgba(0x000000a8), 0.),
+                                            gpui::linear_color_stop(gpui::rgba(0x00000000), 1.),
+                                        )),
+                                ),
+                        )
+                        .child(div().absolute().inset_0().bg(gpui::Rgba {
+                            r: 0.,
+                            g: 0.,
+                            b: 0.,
+                            a: banner_state.dim_alpha,
+                        })),
+                )
+            })
             .child(
                 div()
                     .parity_below("guild-header", 1.)
+                    .relative()
                     .flex_none()
                     .h(px(49.))
-                    .border_b_1()
-                    .border_color(color("--background-mod-subtle"))
+                    .when(show_header_border, |header| {
+                        header
+                            .border_b_1()
+                            .border_color(color("--background-mod-subtle"))
+                    })
+                    .when_some(header_bg, |header, bg| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(1.))
+                                .right_0()
+                                .bottom_0()
+                                .rounded_tl(px(11.))
+                                .bg(bg),
+                        )
+                    })
                     .px(px(8.))
                     .pt(px(8.))
                     .child(
                         div()
+                            .relative()
                             .h(px(32.))
                             .flex()
                             .items_center()
@@ -8413,7 +9602,7 @@ impl Root {
                                     .h(px(32.))
                                     .px(px(8.))
                                     .rounded(px(8.))
-                                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                                    .hover(move |style| style.bg(header_hover))
                                     .cursor_pointer()
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_guild_menu(cx)),
@@ -8429,7 +9618,7 @@ impl Root {
                                             .text_size(px(16.))
                                             .line_height(px(20.))
                                             .font_weight(FontWeight(600.))
-                                            .text_color(color("--text-strong"))
+                                            .text_color(header_fg)
                                             .child(name),
                                     )
                                     // Open, the chevron points up (`chevron_up` in the capture's header).
@@ -8438,7 +9627,7 @@ impl Root {
                                             gpui::svg()
                                                 .path("icons/chevron_down.svg")
                                                 .size(px(16.))
-                                                .text_color(color("--text-strong"))
+                                                .text_color(header_fg)
                                                 .when(self.guild_menu, |this| {
                                                     this.with_transformation(
                                                         gpui::Transformation::rotate(
@@ -8460,7 +9649,7 @@ impl Root {
                                     .size(px(32.))
                                     .rounded(px(8.))
                                     // `.inviteButton_XH4OpX:hover` (fdfe0d4e5e8803).
-                                    .hover(|style| style.bg(color("--background-mod-subtle")))
+                                    .hover(move |style| style.bg(header_hover))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -8469,45 +9658,16 @@ impl Root {
                                         this.tip = None;
                                         this.header_invite(cx)
                                     }))
-                                    .child(icon("invite", 20., "--text-strong")),
+                                    .child(
+                                        icon("invite", 20., "--text-strong")
+                                            .when(over_banner, |svg| svg.text_color(header_fg)),
+                                    ),
                                 cx,
                             )),
                     ),
             )
-            .children(self.channel_notice(cx))
-            .children(self.live_now_card(cx))
-            .child(div().flex_none().h(px(12.)))
-            .children(self.guild_guide_rows(cx))
-            .children(self.hub_sidebar_action_rows(cx))
-            .children(self.boost_progress_row(cx))
-            .children(self.channel_browser_row(cx))
-            .when(self.sidebar_has_events(), |sidebar| {
-                sidebar.child(self.guild_events_row(cx))
-            })
-            .children(self.member_safety_row(cx))
-            .children(self.guild_game_shop_row(cx))
-            .when(self.sidebar_has_boosts(), |sidebar| {
-                sidebar.child(
-                    plain_row("boosts", dc_intl::tr("Server Boosts"))
-                        .id("sidebar-boosts")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_settings_section(dc_intl::tr("Server Boost"), cx);
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(11.))
-                    .mx(px(16.))
-                    .h(px(1.))
-                    .bg(color("--background-mod-subtle")),
-            )
-            // The rows scroll under the fixed header, as the official channel list does.
-            // `container_H5ozaj` pads its bottom by the panel's height + 8px - 16px and `scroller_ysO7Gy` keeps 4px of margin
-            // and 16px of padding, so the list ends 54px above the window's bottom: nothing paints in the strip below
-            // the panel or beside its rounded corners (`design/dom/channel/text-darker-cozy.json`).
+            // Everything below the pinned 49px header (the 81px banner window, Events/Boosts/Channels & Roles rows,
+            // and the channels) scrolls together under the header, so the scrollbar spans all the way up.
             .child(
                 div()
                     .flex_1()
@@ -8519,45 +9679,109 @@ impl Root {
                     .child(
                         div()
                             .id("sidebar-rows")
-                            .on_mouse_up(
-                                MouseButton::Right,
-                                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                                    if let Some(guild) = this.guild {
-                                        this.open_channel_list_menu(guild, event.position, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }),
-                            )
                             .track_scroll(&self.sidebar_scroll.handle)
-                            // 2px of room above the list for the drop line of its first row (`top: -2px`), taken back
-                            // from the margin so nothing moves.
-                            .mt(px(-2.))
-                            // 12px more above uncategorized channels (stage-ann/ann-view: divider at 207, spacer 208 to 220,
-                            // first row at 220).
-                            .pt(px(rows_pt))
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .flex_1()
                             .min_h(px(0.))
                             .mb(px(4.))
                             .flex()
                             .flex_col()
                             .overflow_y_scroll()
-                            .on_drag_move::<channel_drag::ChannelDrag>(cx.listener(
-                                |this,
-                                 event: &gpui::DragMoveEvent<channel_drag::ChannelDrag>,
-                                 _,
-                                 cx| {
-                                    this.channel_drag_moved(event, cx)
-                                },
-                            ))
-                            .on_drop(cx.listener(
-                                |this, drag: &channel_drag::ChannelDrag, _, cx| {
-                                    this.channel_dropped(drag, cx)
-                                },
-                            ))
-                            .children(rows)
-                            .child(div().flex_none().h(px(16.))),
+                            .when(has_banner, |list| list.child(div().flex_none().h(px(81.))))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .when(
+                                        has_banner && settings::client_theme::active().is_none(),
+                                        |content| {
+                                            content.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left(px(1.))
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .bg(color("--background-base-lowest")),
+                                            )
+                                        },
+                                    )
+                                    .children(channel_notice)
+                                    .children(live_now)
+                                    .child(div().flex_none().h(px(12.)))
+                                    .children(guide_rows)
+                                    .children(hub_rows)
+                                    .children(boost_row)
+                                    .when(has_events, |content| {
+                                        content.child(self.guild_events_row(cx))
+                                    })
+                                    .children(browser_row)
+                                    .children(safety_row)
+                                    .children(game_shop_row)
+                                    .when(has_boosts, |content| {
+                                        content.child(
+                                            plain_row("boosts", dc_intl::tr("Server Boosts"))
+                                                .id("sidebar-boosts")
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_settings_section(
+                                                        dc_intl::tr("Server Boost"),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .mt(px(11.))
+                                            .mx(px(16.))
+                                            .h(px(1.))
+                                            .bg(color("--background-mod-subtle")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-channel-list")
+                                            .flex_none()
+                                            .flex()
+                                            .flex_col()
+                                            .pt(px(rows_pt))
+                                            .on_mouse_up(
+                                                MouseButton::Right,
+                                                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                                                    if let Some(guild) = this.guild {
+                                                        this.open_channel_list_menu(
+                                                            guild,
+                                                            event.position,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                }),
+                                            )
+                                            .on_drag_move::<channel_drag::ChannelDrag>(
+                                                cx.listener(
+                                                    |this,
+                                                     event: &gpui::DragMoveEvent<channel_drag::ChannelDrag>,
+                                                     _,
+                                                     cx| {
+                                                        this.channel_drag_moved(event, cx)
+                                                    },
+                                                ),
+                                            )
+                                            .on_drop(cx.listener(
+                                                |this, drag: &channel_drag::ChannelDrag, _, cx| {
+                                                    this.channel_dropped(drag, cx)
+                                                },
+                                            ))
+                                            .children(rows)
+                                            .child(div().flex_none().h(px(16.))),
+                                    ),
+                            ),
                     )
-                    .child(self.sidebar_scroll.bar())
+                    .child(self.sidebar_scroll.bar_notifying(weak_root))
                     .children(self.sidebar_unread_pill(
                         "sidebar-unread-top",
                         self.guild.unwrap_or(0),
@@ -8660,7 +9884,6 @@ impl Root {
 
     fn user_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let user = self.stores.current_user.clone().unwrap_or_default();
-        let avatar = self.images.get(&avatar_source(&user).0).cloned();
         let in_voice = self.call.as_ref().is_some_and(|call| call.connected);
         // `9FaEzi` "In a call" with the phone glyph while the call is a DM's.
         let dm_call = self.call.as_ref().is_some_and(|call| call.guild == 0);
@@ -8676,44 +9899,118 @@ impl Root {
                 })
                 .is_some_and(|channel| channel.kind == ChannelKind::Other(13))
         });
-        // Muted and deafened buttons turn red with their chevron: `redGlow_Y-8oZW`.
-        let tint = |muted: bool| {
-            if muted {
-                "--icon-voice-muted"
+        let quest_bar = self.quest_bar(cx);
+        let activity_panel = self.activity_panel(cx);
+        let clips_panels = self.clips_panels(cx);
+        let music_panels = self.music_controls_panels(cx);
+        let voice_panel = self.voice_panel(cx);
+        let has_upper_panel = quest_bar.is_some()
+            || activity_panel.is_some()
+            || clips_panels.is_some()
+            || !music_panels.is_empty()
+            || voice_panel.is_some();
+        let top_rounded = !has_upper_panel;
+        let light = theme() == Theme::Light;
+        let panel_nameplate =
+            self.account_nameplate(&user, self.account_panel_hovered, top_rounded, false);
+        let has_panel_nameplate = panel_nameplate.is_some();
+        let nameplate_hover = (!plugin_hooks::declutter::hides_nameplate())
+            .then_some(user.nameplate.as_ref())
+            .flatten()
+            .and_then(|plate| plate.background(light))
+            .map(|rgb| gpui::rgba((rgb << 8) | 0x33));
+        let nameplate_neutral = if light {
+            gpui::rgba(0xffffff38)
+        } else {
+            gpui::rgba(0x00000038)
+        };
+        let nameplate_neutral_hover = if light {
+            gpui::rgba(0xffffff54)
+        } else {
+            gpui::rgba(0x00000054)
+        };
+        let plate_pair_hover = nameplate_neutral;
+        let plate_item_hover = nameplate_hover.unwrap_or(nameplate_neutral_hover);
+        let panel_icon_tint = if has_panel_nameplate {
+            if light {
+                gpui::rgba(0x000000e6)
             } else {
-                "--interactive-text-default"
+                gpui::rgba(0xffffffe6)
             }
+        } else {
+            color("--icon-subtle")
+        };
+        let button_hover = if has_panel_nameplate {
+            plate_item_hover
+        } else {
+            color("--control-secondary-background-hover")
+        };
+        let button_idle_icon = if has_panel_nameplate {
+            panel_icon_tint
+        } else {
+            color("--interactive-text-default")
         };
         // `button_Y-8oZW.enabled:hover`: `--control-secondary-background-hover` and the hovered text colour, over
         // `background-color .2s ease` (718878).
-        let button = |name: &str| {
-            div()
-                .id("settings-button")
-                .group("settings-button")
-                .size(px(32.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|style| style.bg(color("--control-secondary-background-hover")))
-                .transition(
-                    motion::Props::BACKGROUND,
-                    motion::css(200., motion::Ease::Ease),
-                )
-                .child(
-                    icon(name, 20., "--interactive-text-default")
-                        .group_hover("settings-button", |style| {
-                            style.text_color(color("--interactive-text-hover"))
-                        }),
-                )
+        let settings_tint = if lottie_icon::hovered("user-panel-settings") {
+            color("--interactive-text-hover")
+        } else {
+            button_idle_icon
         };
+        let settings_button = div()
+            .id("settings-button")
+            .size(px(32.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |style| style.bg(button_hover))
+            .transition(
+                motion::Props::BACKGROUND,
+                motion::css(200., motion::Ease::Ease),
+            )
+            .on_hover(voice_view::lottie_hover(
+                "user-panel-settings".to_owned(),
+                cx,
+            ))
+            .child(lottie_icon::icon(
+                "user-panel-settings",
+                lottie_icon::Anim::Settings,
+                None,
+                20.,
+                settings_tint,
+            ));
         // The mic and headphones buttons sit in an `audioButtonParent_gKpIZP`: while the pointer is anywhere over the
         // pair both take `--background-mod-muted`, the one under it `--interactive-background-selected` and the hovered
-        // text colour; when muted (`redGlow_Y-8oZW`) the hovered one is `--opacity-red-24` instead.
-        let audio_look = |this: gpui::Stateful<gpui::Div>, muted: bool, parent: &'static str| {
+        // text colour; when muted (`redGlow_Y-8oZW`) the hovered one is `--opacity-red-24` instead. Open audio
+        // popouts keep `.popoutOpen_gKpIZP` applied on both the pair and the chevron (993382 / 718878).
+        let audio_look = move |this: gpui::Stateful<gpui::Div>,
+                               muted: bool,
+                               parent: &'static str,
+                               open: bool,
+                               is_chevron: bool| {
             if muted {
                 this.bg(color("--background-voice-muted"))
                     .hover(|style| style.bg(color("--opacity-red-24")))
+            } else if has_panel_nameplate {
+                if open {
+                    this.bg(if is_chevron {
+                        plate_item_hover
+                    } else {
+                        plate_pair_hover
+                    })
+                    .hover(move |style| style.bg(plate_item_hover))
+                } else {
+                    this.group_hover(parent, move |style| style.bg(plate_pair_hover))
+                        .hover(move |style| style.bg(plate_item_hover))
+                }
+            } else if open {
+                this.bg(color(if is_chevron {
+                    "--interactive-background-selected"
+                } else {
+                    "--background-mod-muted"
+                }))
+                .hover(|style| style.bg(color("--interactive-background-selected")))
             } else {
                 this.group_hover(parent, |style| style.bg(color("--background-mod-muted")))
                     .hover(|style| style.bg(color("--interactive-background-selected")))
@@ -8731,60 +10028,74 @@ impl Root {
             .current_user
             .as_ref()
             .is_some_and(|me| self.speaking.contains(&me.id));
-        let toggle =
-            |anim: lottie_icon::Anim, state: &'static str, muted: bool, parent: &'static str| {
-                let lottie = format!("user-panel-{parent}");
-                let hovered = lottie_icon::hovered(&lottie);
-                audio_look(
-                    div().id(SharedString::from(format!("{parent}-button"))),
-                    muted,
-                    parent,
-                )
-                .size(px(32.))
-                .relative()
-                .rounded_l(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(lottie_icon::icon_with_panel_mask(
-                    &lottie,
-                    anim,
-                    Some(state),
-                    20.,
-                    color(match (muted, hovered) {
-                        (true, _) => "--icon-voice-muted",
-                        (false, true) => "--interactive-text-hover",
-                        (false, false) => "--interactive-text-default",
-                    }),
-                    anim == lottie_icon::Anim::Microphone && ptt_indicator,
-                ))
-                .when(
-                    anim == lottie_icon::Anim::Microphone && ptt_indicator,
-                    |button| {
-                        button.child(
-                            div()
-                                .parity("user-panel-ptt-indicator")
-                                .absolute()
-                                .bottom(px(7.))
-                                .right(px(7.))
-                                .size(px(8.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(color(if self_speaking {
-                                    "--status-positive"
-                                } else {
-                                    "--status-danger"
-                                })),
-                        )
-                    },
-                )
-            };
+        let toggle = |anim: lottie_icon::Anim,
+                      state: &'static str,
+                      muted: bool,
+                      parent: &'static str,
+                      open: bool| {
+            let lottie = format!("user-panel-{parent}");
+            let hovered = lottie_icon::hovered(&lottie);
+            audio_look(
+                div().id(SharedString::from(format!("{parent}-button"))),
+                muted,
+                parent,
+                open,
+                false,
+            )
+            .size(px(32.))
+            .relative()
+            .rounded_l(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(lottie_icon::icon_with_panel_mask(
+                &lottie,
+                anim,
+                Some(state),
+                20.,
+                match (muted, hovered) {
+                    (true, _) => color("--icon-voice-muted"),
+                    (false, true) => color("--interactive-text-hover"),
+                    (false, false) => panel_icon_tint,
+                },
+                anim == lottie_icon::Anim::Microphone && ptt_indicator,
+            ))
+            .when(
+                anim == lottie_icon::Anim::Microphone && ptt_indicator,
+                |button| {
+                    button.child(
+                        div()
+                            .parity("user-panel-ptt-indicator")
+                            .absolute()
+                            .bottom(px(7.))
+                            .right(px(7.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(color(if self_speaking {
+                                "--status-positive"
+                            } else {
+                                "--status-danger"
+                            })),
+                    )
+                },
+            )
+        };
+        let audio_menu_side = self.audio_menu.as_ref().map(|m| m.side);
         let chevron = |muted: bool, side: audio_menu::Side| {
             let (probe, parent) = match side {
                 audio_menu::Side::Input => ("mic-chevron", "mic-pair"),
                 audio_menu::Side::Output => ("headphones-chevron", "headphones-pair"),
             };
-            audio_look(div().id(probe), muted, parent)
+            let open = audio_menu_side == Some(side);
+            let chevron_color = if muted {
+                color("--icon-voice-muted")
+            } else if open {
+                color("--interactive-text-hover")
+            } else {
+                panel_icon_tint
+            };
+            audio_look(div().id(probe), muted, parent, open, true)
                 .relative()
                 .cursor_pointer()
                 .child(self.anchor_probe(probe))
@@ -8796,7 +10107,18 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon("audio_chevron", 16., tint(muted)))
+                .child(
+                    icon(
+                        if open {
+                            "clips_chevron_up"
+                        } else {
+                            "audio_chevron"
+                        },
+                        12.,
+                        "--icon-subtle",
+                    )
+                    .text_color(chevron_color),
+                )
         };
         let mic_muted = self.engine_mute();
         let show_audio_menus = !plugin_hooks::declutter::hides_audio_menus();
@@ -8808,9 +10130,24 @@ impl Root {
         let random_voice_btn = self.random_voice_button(cx);
         let extra = if game_toggle.is_some() { 40. } else { 0. }
             + if random_voice_btn.is_some() { 40. } else { 0. };
+        let account_hovered =
+            self.account_panel_hovered || motion::hovered(motion::key("panel-who-roll"));
+        let account_hover_bg = if has_panel_nameplate {
+            plate_item_hover
+        } else {
+            color("--background-mod-normal")
+        };
         let row = div()
+            .id("user-panel-row")
             .relative()
             .h(px(56.))
+            .rounded_b(px(7.))
+            .when(top_rounded, |this| this.rounded_t(px(7.)))
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                this.account_panel_hover(*inside, cx);
+            }))
+            .children(panel_nameplate)
             .flex()
             .items_center()
             .pl(px(11.))
@@ -8826,7 +10163,11 @@ impl Root {
                     .top(px(6.))
                     .h(px(42.))
                     .rounded(px(4.))
-                    .hover(|style| style.bg(color("--background-mod-normal")))
+                    .hover(move |style| style.bg(account_hover_bg))
+                    .transition(
+                        motion::Props::BACKGROUND,
+                        motion::css(200., motion::Ease::Ease),
+                    )
                     // Module 993382: the avatar wrapper's hover (`this.state.hovered`) forces the status line's roll.
                     .child(motion::hover_probe(motion::key("panel-who-roll"))),
             )
@@ -8834,6 +10175,25 @@ impl Root {
                 let in_call = self.call.is_some();
                 let soundboard_ring = in_call && self.soundboard.user_playing(user.id);
                 let voice_ring = in_call && !self.engine_mute() && self.speaking.contains(&user.id);
+                let speaking_ring = (soundboard_ring || voice_ring).then(|| {
+                    let ring_color = color(if soundboard_ring {
+                        "--brand-500"
+                    } else {
+                        "--status-speaking"
+                    });
+                    let backing_color = color("--background-base-lower");
+                    member_avatars::SpeakingRing {
+                        color: [ring_color.r, ring_color.g, ring_color.b, ring_color.a]
+                            .map(|value| (value * 255.).round() as u8),
+                        backing: [
+                            backing_color.r,
+                            backing_color.g,
+                            backing_color.b,
+                            backing_color.a,
+                        ]
+                        .map(|value| (value * 255.).round() as u8),
+                    }
+                });
                 div()
                     .id("panel-avatar")
                     .relative()
@@ -8857,42 +10217,23 @@ impl Root {
                             )
                     })
                     .on_hover(self.avatar_hover("panel-avatar".to_owned(), cx))
-                    .children(
-                        self.live_avatar(&user, 32., self.avatar_hovered("panel-avatar"), cx)
-                            .or_else(|| {
-                                avatar.map(|image| {
-                                    img(image).size(px(32.)).rounded_full().into_any_element()
-                                })
-                            }),
-                    )
-                    .when(soundboard_ring || voice_ring, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .border(px(3.))
-                                        .border_color(color("--background-base-lower")),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .border(px(2.))
-                                        .border_color(color(if soundboard_ring {
-                                            "--brand-500"
-                                        } else {
-                                            "--status-speaking"
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(status_dot(&self.stores.status, "--background-base-low"))
+                    .child(self.decorated_avatar_custom(
+                        &user,
+                        member_avatars::AvatarOptions {
+                            guild: None,
+                            status: &self.stores.status,
+                            size: member_avatars::Size::Member,
+                            probe: false,
+                            hovered: self.avatar_hovered("panel-avatar"),
+                            only_animate_decoration_on_hover: true,
+                            typing: false,
+                            avatar_override: None,
+                            decoration_override: None,
+                            speaking_ring,
+                            tile_scope: "user-panel",
+                        },
+                        cx,
+                    ))
             })
             .child(
                 div()
@@ -8930,7 +10271,11 @@ impl Root {
                                 "panel-name".to_owned(),
                                 user.display_name().to_owned(),
                                 self.name_styles(&user, None).as_ref(),
-                                name_styles::Display::StaticOnHover,
+                                if account_hovered {
+                                    name_styles::Display::Animated
+                                } else {
+                                    name_styles::Display::Static
+                                },
                             )),
                     )
                     .child({
@@ -8942,11 +10287,7 @@ impl Root {
                         } else {
                             motion::value(
                                 motion::key("panel-who-roll-value"),
-                                if motion::hovered(motion::key("panel-who-roll")) {
-                                    1.
-                                } else {
-                                    0.
-                                },
+                                if account_hovered { 1. } else { 0. },
                                 motion::css(220., motion::Ease::Ease),
                             )
                         };
@@ -8968,7 +10309,11 @@ impl Root {
                                     .text_size(px(12.))
                                     .line_height(px(13.))
                                     .font_weight(FontWeight(500.))
-                                    .text_color(color("--interactive-text-default"))
+                                    .text_color(color(if account_hovered {
+                                        "--interactive-text-hover"
+                                    } else {
+                                        "--interactive-text-default"
+                                    }))
                                     .child(user.username.clone()),
                             )
                             .child(
@@ -9044,6 +10389,13 @@ impl Root {
                             .id("toggle-mute")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_self_mute(cx)))
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_audio_menu(audio_menu::Side::Input, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 self.with_tip(
                                     "mic",
@@ -9060,6 +10412,7 @@ impl Root {
                                         if mic_muted { "unmute" } else { "mute" },
                                         mic_muted,
                                         "mic-pair",
+                                        audio_menu_side == Some(audio_menu::Side::Input),
                                     )
                                     .on_hover(
                                         voice_view::lottie_hover(
@@ -9086,6 +10439,13 @@ impl Root {
                             .id("toggle-deafen")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_self_deaf(cx)))
+                            .on_mouse_up(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_audio_menu(audio_menu::Side::Output, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .child(
                                 self.with_tip(
                                     "deafen",
@@ -9102,6 +10462,7 @@ impl Root {
                                         if self.self_deaf { "undeafen" } else { "deafen" },
                                         self.self_deaf,
                                         "headphones-pair",
+                                        audio_menu_side == Some(audio_menu::Side::Output),
                                     )
                                     .on_hover(
                                         voice_view::lottie_hover(
@@ -9125,7 +10486,7 @@ impl Root {
                     .child(self.with_tip(
                         "user-settings",
                         Tip::text(dc_intl::tr("User Settings"), Side::Top),
-                        button("settings"),
+                        settings_button,
                         cx,
                     )),
             );
@@ -9170,11 +10531,11 @@ impl Root {
             .flex_col()
             .children(settings::client_theme::panels_cover())
             .child(measure)
-            .children(self.quest_bar(cx))
-            .children(self.activity_panel(cx))
-            .children(self.clips_panels(cx))
-            .children(self.music_controls_panels(cx))
-            .children(self.voice_panel(cx))
+            .children(quest_bar)
+            .children(activity_panel)
+            .children(clips_panels)
+            .children(music_panels)
+            .children(voice_panel)
             .child(row)
     }
 
@@ -9183,7 +10544,7 @@ impl Root {
     /// 14/18 medium, `--text-muted`, one line cut with an ellipsis). A right press opens module 834881 with Copy Topic.
     /// A topic with markup goes through the markdown text (`parseTruncatedTopic` of module 46054).
     /// A click opens Channel Topic (module 181094, `handleOpenTopic`), unless it was on a link, a mention or an emoji
-    /// of the topic. GAP: a linked lobby's line is not drawn.
+    /// of the topic. Renders the linked lobby badge when `linked_lobby_application_id` is set.
     fn header_topic(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.guild?;
         // `showTopic: !h && !u` of module 289287: no topic beside the Favorites breadcrumb.
@@ -9191,8 +10552,88 @@ impl Root {
             return None;
         }
         let channel = self.current_channel()?;
-        let topic = channel.topic.as_deref().filter(|topic| !topic.is_empty())?;
+        let lobby_app = channel.linked_lobby_application_id;
+        let topic = channel.topic.as_deref().filter(|topic| !topic.is_empty());
+        if lobby_app.is_none() && topic.is_none() {
+            return None;
+        }
         let id = channel.id;
+        let lobby_el = lobby_app.map(|app_id| {
+            let app_name = self
+                .fetched
+                .get(&format!("coded-app:{app_id}"))
+                .and_then(|v| v["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(|name| format!("Linked to {name}"))
+                .unwrap_or_else(|| "Linked to Lobby".to_owned());
+            div()
+                .id(SharedString::from(format!("header-linked-lobby-{id}")))
+                .ml(px(8.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-muted"))
+                .cursor_pointer()
+                .hover(|s| s.text_color(color("--text-strong")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_game_profile(app_id.to_string(), cx);
+                }))
+                .child(icon("system_game_controller", 14., "--text-muted"))
+                .child(app_name)
+        });
+        let topic_el = topic.map(|topic| {
+            div()
+                .id("header-topic")
+                .ml(px(8.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(14.))
+                .line_height(px(18.))
+                .font_weight(FontWeight(500.))
+                .text_color(color("--text-muted"))
+                // After the press has reached the topic's own text (its link handler marks the press).
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    spoiler_gate::take_topic_piece_press();
+                })
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    cx.defer_in(window, move |this, _, cx| {
+                        if !spoiler_gate::take_topic_piece_press() {
+                            this.open_channel_topic(id, cx);
+                        }
+                    });
+                }))
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.context.title_menu = Some(true);
+                        this.open_context_menu(
+                            context_menu::Target::Channel(id),
+                            event.position,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .map(|this| {
+                    if spoiler_gate::has_markup(topic) {
+                        this.child(self.topic_text(
+                            topic,
+                            color("--text-muted").into(),
+                            (14., 500., 18.),
+                            1,
+                            cx,
+                        ))
+                    } else {
+                        this.child(topic.replace(['\n', '\r'], " "))
+                    }
+                })
+        });
         Some(
             div()
                 .flex()
@@ -9207,55 +10648,8 @@ impl Root {
                         .rounded_full()
                         .bg(color("--background-mod-strong")),
                 )
-                .child(
-                    div()
-                        .id("header-topic")
-                        .ml(px(8.))
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(14.))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-muted"))
-                        // After the press has reached the topic's own text (its link handler marks the press).
-                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                            spoiler_gate::take_topic_piece_press();
-                        })
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            cx.defer_in(window, move |this, _, cx| {
-                                if !spoiler_gate::take_topic_piece_press() {
-                                    this.open_channel_topic(id, cx);
-                                }
-                            });
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                                this.context.title_menu = Some(true);
-                                this.open_context_menu(
-                                    context_menu::Target::Channel(id),
-                                    event.position,
-                                    cx,
-                                );
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .map(|this| {
-                            if spoiler_gate::has_markup(topic) {
-                                this.child(self.topic_text(
-                                    topic,
-                                    color("--text-muted").into(),
-                                    (14., 500., 18.),
-                                    1,
-                                    cx,
-                                ))
-                            } else {
-                                this.child(topic.replace(['\n', '\r'], " "))
-                            }
-                        }),
-                )
+                .children(lobby_el)
+                .children(topic_el)
                 .into_any_element(),
         )
     }
@@ -9516,26 +10910,37 @@ impl Root {
                 // `avatar_z_gUBg`: 20px with the status cut into its corner (`svg-mask-avatar-status-round-20`).
                 let presence = self.stores.status(user.id).to_owned();
                 let picture = self.images.get(&avatar_source(&user).0).cloned();
+                let user_id = user.id;
+                let avatar = div()
+                    .relative()
+                    .size(px(20.))
+                    .children(picture.map(|picture| img(picture).size(px(20.)).rounded_full()))
+                    .child(status_dot_small(&presence, "--background-base-lower"));
                 this.child(
-                    div()
-                        .ml(px(1.))
-                        .relative()
-                        .size(px(20.))
-                        .when_some(dm_channel, |d, channel| {
-                            d.on_mouse_up(
-                                MouseButton::Right,
-                                cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_context_menu(
-                                        context_menu::Target::Dm(channel),
-                                        event.position,
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
-                        .children(picture.map(|picture| img(picture).size(px(20.)).rounded_full()))
-                        .child(status_dot_small(&presence, "--background-base-lower")),
+                    self.with_tip(
+                        "dm-header-avatar",
+                        Tip::body(Body::Text(dm_user_tag(&user).into()), Side::Bottom),
+                        avatar,
+                        cx,
+                    )
+                    .ml(px(1.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_full_profile(user_id, window, cx);
+                    }))
+                    .when_some(dm_channel, |d, channel| {
+                        d.on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    context_menu::Target::Dm(channel),
+                                    event.position,
+                                    cx,
+                                );
+                            }),
+                        )
+                    }),
                 )
             })
             .when_some(group_channel.clone(), |this, channel| {
@@ -9559,7 +10964,50 @@ impl Root {
             .when(group_channel.is_none() && !one_box, |this| {
                 // The title clips before the toolbar gives up width (`children_ybUK7Z` is `flex: 1 1 0`). The search
                 // box narrows at a high zoom by its own `clamp(64px, 100cqi - 320px, 244px)`, not by flex.
-                let mut title = div();
+                // 849205: a DM's header title applies only the other person's display-name font class (`73392`),
+                // never the colour/animation effect.
+                let mut title = if let Some(user) = dm_user.as_ref().filter(|_| !system_dm) {
+                    let user_id = user.id;
+                    let inner = div()
+                        .whitespace_nowrap()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .child(name_styles::name(
+                            "dm-title",
+                            name,
+                            self.name_styles(user, None).as_ref(),
+                            name_styles::Display::Font,
+                        ));
+                    self.with_tip(
+                        "dm-header-title",
+                        Tip::body(Body::Text(dm_user_tag(user).into()), Side::Bottom),
+                        inner,
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_full_profile(user_id, window, cx);
+                    }))
+                } else {
+                    div()
+                        .id("header-channel-title")
+                        .whitespace_nowrap()
+                        .text_size(px(16.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight(500.))
+                        .text_color(color("--text-strong"))
+                        .child(name_styles::name(
+                            "dm-title",
+                            name,
+                            dm_user
+                                .as_ref()
+                                .and_then(|user| self.name_styles(user, None))
+                                .as_ref(),
+                            name_styles::Display::Font,
+                        ))
+                };
                 title.style().flex_shrink = Some(TITLE_SHRINK);
                 this.child(
                     title
@@ -9573,11 +11021,6 @@ impl Root {
                         }))
                         .min_w(px(0.))
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(16.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight(500.))
-                        .text_color(color("--text-strong"))
                         .when_some(dm_channel, |d, channel| {
                             d.on_mouse_up(
                                 MouseButton::Right,
@@ -9590,18 +11033,7 @@ impl Root {
                                     );
                                 }),
                             )
-                        })
-                        // 849205: a DM's header title applies only the other person's display-name font class (`73392`),
-                        // never the colour/animation effect.
-                        .child(name_styles::name(
-                            "dm-title",
-                            name,
-                            dm_user
-                                .as_ref()
-                                .and_then(|user| self.name_styles(user, None))
-                                .as_ref(),
-                            name_styles::Display::Font,
-                        )),
+                        }),
                 )
             })
             // `renderFollowButton` (module 353428 `zF`): right after the title of an announcement channel.
@@ -9901,8 +11333,15 @@ impl Root {
                                     // Module 187360: a shift-click mutes or unmutes at once, without the menu.
                                     if event.modifiers().shift {
                                         this.toggle_channel_mute_now();
+                                    } else if this.notify_open
+                                        && this.notify_anchor != Some("notifications")
+                                    {
+                                        this.notify_anchor = Some("notifications");
+                                        this.notify_submenu = None;
                                     } else {
                                         this.notify_open = !this.notify_open;
+                                        this.notify_anchor =
+                                            this.notify_open.then_some("notifications");
                                         this.notify_submenu = None;
                                     }
                                     cx.notify();
@@ -10028,6 +11467,15 @@ impl Root {
                             .pl(px(8.))
                             .pr(px(6.))
                             .overflow_hidden()
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if event.button == gpui::MouseButton::Left
+                                        && this.search.as_ref().is_some_and(|search| !search.focused)
+                                    {
+                                        this.focus_search(window, cx);
+                                    }
+                                },
+                            ))
                             .child(search.field.clone())
                     }))
                     .when(self.search.is_none(), |this| {
@@ -10201,11 +11649,21 @@ impl Root {
     fn span_label(&self, span: &Span) -> String {
         match &span.kind {
             Kind::User(id) => {
-                let user = self.stores.users.get(id).or(self
+                // A member known from the member list but not the user cache still has a name.
+                let user = self
                     .stores
-                    .current_user
-                    .as_ref()
-                    .filter(|user| user.id == *id));
+                    .users
+                    .get(id)
+                    .or(self
+                        .stores
+                        .current_user
+                        .as_ref()
+                        .filter(|user| user.id == *id))
+                    .or_else(|| {
+                        self.guild
+                            .and_then(|guild| self.stores.members.get(guild, *id))
+                            .map(|member| &member.user)
+                    });
                 let mut label = self.smyn_mention_label(user);
                 if plugin_hooks::mention_avatars::setting() == Some(false)
                     && let Some(stripped) = label.strip_prefix('@')
@@ -10446,7 +11904,7 @@ impl Root {
                 } else {
                     Some((
                         format!("custom:{id}"),
-                        format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+                        format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96&quality=lossless"),
                     ))
                 }
             }
@@ -10503,24 +11961,162 @@ impl Root {
             hover_underline: matches!(span.kind, Kind::Link(_) | Kind::AttachmentLink(_)),
             gradient: role_look.and_then(|(_, colors)| colors),
             wiggle: None,
+            highlight: None,
         }
     }
 
-    fn spans(&self, spans: &[Span], text_color: Hsla, key: (u64, u32)) -> Inline {
-        self.spans_edited(spans, text_color, key, &[])
+    /// A message's last paragraph ends in `(edited)` when the message was edited: `edited_2i8Bfm`, 10px in
+    fn append_content_marks(
+        &self,
+        pieces: &mut Vec<Piece>,
+        extra_hovers: &mut Vec<Option<Tip>>,
+        marks: &[ContentMark],
+        font_size: f32,
+        emoji_size: f32,
+    ) -> Vec<usize> {
+        let mut edited_marks = Vec::new();
+        for (text, at, is_edited) in marks {
+            let plain = Span {
+                text: " ".to_owned(),
+                style: dc_markdown::Style::default(),
+                kind: Kind::Text,
+            };
+            if !pieces.is_empty() {
+                pieces.push(self.piece(&plain, hsla("--chat-text-muted"), font_size, 400., emoji_size));
+                extra_hovers.push(None);
+            }
+            let idx = pieces.len();
+            let mut label = self.piece(&plain, hsla("--chat-text-muted"), 10., 400., emoji_size);
+            label.text = text.clone();
+            pieces.push(label);
+            extra_hovers.push(at.and_then(message_tips::edited_tip));
+            if *is_edited {
+                edited_marks.push(idx);
+            }
+        }
+        edited_marks
     }
 
-    /// A message's last paragraph ends in `(edited)` when the message was edited: `edited_2i8Bfm`, 10px in
+    fn wire_edited_mark_clicks(
+        &self,
+        element: Inline,
+        edited_marks: Vec<usize>,
+        message: Id,
+    ) -> Inline {
+        if edited_marks.is_empty() || !plugin_hooks::message_logger_on() {
+            return element;
+        }
+        let root = self.weak.clone();
+        element.also_on_piece_click(move |piece, _, cx| {
+            if edited_marks.contains(&piece) {
+                let _ = root.update(cx, |this, cx| {
+                    this.message_logger_open_history(message);
+                    cx.notify();
+                });
+            }
+        })
+    }
+
     /// `--chat-text-muted`, after a space in the message's own size. A blocked edit adds `(reverted)` the same way
-    /// (module 469759: the edited timestamp of the message's own time). Each mark is its text and its tooltip's time.
+    /// (module 469759: the edited timestamp of the message's own time). Each mark is its text, tooltip time, and
+    /// whether it represents an `(edited)` marker.
+    pub(super) fn split_search_highlight_spans(
+        spans: &[Span],
+        words: &[String],
+    ) -> (Vec<Span>, Vec<bool>) {
+        let (out_spans, _, out_matched) =
+            Self::split_search_highlight_spans_with_decor(spans, &[], words);
+        (out_spans, out_matched)
+    }
+
+    fn split_search_highlight_spans_with_decor(
+        spans: &[Span],
+        decor: &[Option<plugin_hooks::message_colors::SpanDecor>],
+        words: &[String],
+    ) -> (
+        Vec<Span>,
+        Vec<Option<plugin_hooks::message_colors::SpanDecor>>,
+        Vec<bool>,
+    ) {
+        let needles: Vec<&str> = words
+            .iter()
+            .map(String::as_str)
+            .filter(|word| !word.is_empty())
+            .collect();
+        let has_decor = !decor.is_empty();
+        if needles.is_empty() {
+            return (spans.to_vec(), decor.to_vec(), vec![false; spans.len()]);
+        }
+        let mut out_spans = Vec::with_capacity(spans.len());
+        let mut out_decor = Vec::with_capacity(decor.len());
+        let mut out_matched = Vec::with_capacity(spans.len());
+        for (idx, span) in spans.iter().enumerate() {
+            let span_decor = decor.get(idx).cloned().flatten();
+            let split_kind = matches!(
+                span.kind,
+                Kind::Text | Kind::Link(_) | Kind::AttachmentLink(_)
+            );
+            if !span.style.spoiler && split_kind {
+                let ranges = search::match_ranges(&span.text, &needles);
+                if !ranges.is_empty() {
+                    let mut index = 0;
+                    for found in ranges {
+                        if found.start > index {
+                            let mut part = span.clone();
+                            part.text = span.text[index..found.start].to_owned();
+                            out_spans.push(part);
+                            if has_decor {
+                                out_decor.push(span_decor.clone());
+                            }
+                            out_matched.push(false);
+                        }
+                        let mut part = span.clone();
+                        part.text = span.text[found.start..found.end].to_owned();
+                        out_spans.push(part);
+                        if has_decor {
+                            out_decor.push(span_decor.clone());
+                        }
+                        out_matched.push(true);
+                        index = found.end;
+                    }
+                    if index < span.text.len() {
+                        let mut part = span.clone();
+                        part.text = span.text[index..].to_owned();
+                        out_spans.push(part);
+                        if has_decor {
+                            out_decor.push(span_decor);
+                        }
+                        out_matched.push(false);
+                    }
+                    continue;
+                }
+            }
+            out_spans.push(span.clone());
+            if has_decor {
+                out_decor.push(span_decor);
+            }
+            out_matched.push(false);
+        }
+        (out_spans, out_decor, out_matched)
+    }
+
     fn spans_edited(
         &self,
         spans: &[Span],
         text_color: Hsla,
         key: (u64, u32),
-        marks: &[(String, Option<chrono::DateTime<chrono::Utc>>)],
+        marks: &[ContentMark],
     ) -> Inline {
         let (spans, plugin_decor) = plugin_hooks::message_colors::decorate_spans(spans);
+        let words = self.search_highlight_words.borrow();
+        let (spans, plugin_decor, matched) = if words.is_empty() {
+            (spans, plugin_decor, Vec::new())
+        } else {
+            let (split, decor, matched) =
+                Self::split_search_highlight_spans_with_decor(&spans, &plugin_decor, &words);
+            (std::borrow::Cow::Owned(split), decor, matched)
+        };
+        drop(words);
         let spans: &[Span] = &spans;
         // Stylesheet 738015 `.compact_2i8Bfm .messageContent_2i8Bfm .jumboable`: compact mode keeps emojis inline.
         let jumbo = !self.compact_messages() && dc_markdown::is_jumbo(spans);
@@ -10547,6 +12143,9 @@ impl Root {
                 if let Some(decor) = plugin_decor.get(index).and_then(Option::as_ref) {
                     plugin_hooks::message_colors::apply_piece_decor(&mut piece, Some(decor));
                 }
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
+                }
                 piece
             })
             .collect();
@@ -10560,19 +12159,13 @@ impl Root {
             })
             .collect();
         let mut extra_hovers = Vec::new();
-        for (text, at) in marks {
-            let plain = Span {
-                text: " ".to_owned(),
-                style: dc_markdown::Style::default(),
-                kind: Kind::Text,
-            };
-            pieces.push(self.piece(&plain, text_color, font_size, 400., emoji_size));
-            let mut label = self.piece(&plain, hsla("--chat-text-muted"), 10., 400., emoji_size);
-            label.text = text.clone();
-            pieces.push(label);
-            extra_hovers.push(None);
-            extra_hovers.push(at.and_then(message_tips::edited_tip));
-        }
+        let edited_marks = self.append_content_marks(
+            &mut pieces,
+            &mut extra_hovers,
+            marks,
+            font_size,
+            emoji_size,
+        );
         let line = if jumbo {
             px(48.)
         } else {
@@ -10591,25 +12184,7 @@ impl Root {
         );
         // Not in the pinned client: MessageLogger's edit marker opens the edit history (`EditMarker`,
         // `plugin_hooks/message_logger.rs`).
-        let edited_marks: Vec<usize> = marks
-            .iter()
-            .enumerate()
-            .filter(|(_, (text, _))| text == "(edited)")
-            .map(|(index, _)| spans.len() + index * 2 + 1)
-            .collect();
-        if edited_marks.is_empty() || !plugin_hooks::message_logger_on() {
-            return element;
-        }
-        let root = self.weak.clone();
-        let message = key.0;
-        element.also_on_piece_click(move |piece, _, cx| {
-            if edited_marks.contains(&piece) {
-                let _ = root.update(cx, |this, cx| {
-                    this.message_logger_open_history(message);
-                    cx.notify();
-                });
-            }
-        })
+        self.wire_edited_mark_clicks(element, edited_marks, key.0)
     }
 
     fn spoiler_run_starts(spans: &[Span]) -> Vec<Option<usize>> {
@@ -10953,14 +12528,20 @@ impl Root {
         element
     }
 
+    pub(super) fn is_lurking_guild(&self, guild: Id) -> bool {
+        self.stores.lurking_guilds.contains(&guild)
+            || self.discover.servers.lurked.contains(&guild)
+    }
+
+    pub(super) fn is_lurking_current_guild(&self) -> bool {
+        self.guild.is_some_and(|guild| self.is_lurking_guild(guild))
+    }
+
     /// `#channel` in a message: the channel opens, in its own server.
     /// The server of `channel` when the account only lurks there (`isLurking` of module 30492's reaction).
     fn lurked_guild_of(&self, channel: Id) -> Option<Id> {
-        if self.stores.lurking_guilds.is_empty() {
-            return None;
-        }
         let guild = self.guild_of_channel(channel)?;
-        self.stores.lurking_guilds.contains(&guild).then_some(guild)
+        self.is_lurking_guild(guild).then_some(guild)
     }
 
     /// A click on a channel mention opens what it names: a channel, a thread or a forum post of a server, or a direct
@@ -10997,7 +12578,7 @@ impl Root {
     }
 
     /// `h1`, `h2` and `h3` from the capture: size and line height per level, all bold.
-    fn heading(&self, spans: &[Span], level: u8, key: (u64, u32)) -> Inline {
+    fn heading(&self, spans: &[Span], level: u8, key: (u64, u32), marks: &[ContentMark]) -> Inline {
         let (size, line) = match level {
             1 => (24., 33.),
             2 => (20., 27.5),
@@ -11008,41 +12589,82 @@ impl Root {
             .official_text
             .get()
             .map_or_else(|| hsla("--text-strong"), Hsla::from);
+        let words = self.search_highlight_words.borrow();
+        let (split_spans, matched) = if words.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::split_search_highlight_spans(spans, &words)
+        };
+        drop(words);
+        let spans: &[Span] = if matched.is_empty() {
+            spans
+        } else {
+            &split_spans
+        };
         let spoilers = Self::spoiler_run_starts(spans);
-        let pieces = spans
+        let mut pieces: Vec<Piece> = spans
             .iter()
             .zip(&spoilers)
-            .map(|(span, start)| {
+            .enumerate()
+            .map(|(index, (span, start))| {
                 let mut piece =
                     self.piece_with_spoiler(span, *start, key, strong, (size, 700., size * 1.375));
                 piece.font.weight = FontWeight(700.);
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
+                }
                 piece
             })
             .collect();
+        let mut extra_hovers = Vec::new();
+        let edited_marks =
+            self.append_content_marks(&mut pieces, &mut extra_hovers, marks, size, size * 1.375);
         let element = inline(pieces, px(line))
             .selectable(key, self.selection.clone(), hsla_from(SELECTION))
             .direction(Direction::AutoLeft);
-        self.wire_inline_spans(element, spans, &spoilers, key, &[], &[])
+        let element = self.wire_inline_spans(element, spans, &spoilers, key, &extra_hovers, &[]);
+        self.wire_edited_mark_clicks(element, edited_marks, key.0)
     }
 
-    fn subtext(&self, spans: &[Span], key: (u64, u32)) -> Inline {
+    fn subtext(&self, spans: &[Span], key: (u64, u32), marks: &[ContentMark]) -> Inline {
         // And its `small` subtext.
         let muted = self
             .official_text
             .get()
             .map_or_else(|| hsla("--interactive-text-default"), Hsla::from);
+        let words = self.search_highlight_words.borrow();
+        let (split_spans, matched) = if words.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            Self::split_search_highlight_spans(spans, &words)
+        };
+        drop(words);
+        let spans: &[Span] = if matched.is_empty() {
+            spans
+        } else {
+            &split_spans
+        };
         let spoilers = Self::spoiler_run_starts(spans);
-        let pieces = spans
+        let mut pieces: Vec<Piece> = spans
             .iter()
             .zip(&spoilers)
-            .map(|(span, start)| {
-                self.piece_with_spoiler(span, *start, key, muted, (14., 400., 19.))
+            .enumerate()
+            .map(|(index, (span, start))| {
+                let mut piece = self.piece_with_spoiler(span, *start, key, muted, (14., 400., 19.));
+                if matched.get(index).copied().unwrap_or(false) && piece.boxed.is_none() {
+                    piece.highlight = Some(hsla_from(search::HIGHLIGHT));
+                }
+                piece
             })
             .collect();
+        let mut extra_hovers = Vec::new();
+        let edited_marks =
+            self.append_content_marks(&mut pieces, &mut extra_hovers, marks, 14., 19.);
         let element = inline(pieces, px(19.25))
             .selectable(key, self.selection.clone(), hsla_from(SELECTION))
             .direction(Direction::AutoLeft);
-        self.wire_inline_spans(element, spans, &spoilers, key, &[], &[])
+        let element = self.wire_inline_spans(element, spans, &spoilers, key, &extra_hovers, &[]);
+        self.wire_edited_mark_clicks(element, edited_marks, key.0)
     }
 
     /// The official pills: 30px tall, a 20px emoji, the count 6px after it, 4px between pills.
@@ -11095,6 +12717,7 @@ impl Root {
                         burst_colors::burst_look(&reaction.burst_colors, f64::from(saturation()))
                     })
                     .flatten();
+                let animate_emoji = self.pref_on("animate_emojis", true);
                 let image = match reaction.emoji_id {
                     Some(id) => {
                         let key = format!("emoji-id:{id}");
@@ -11102,7 +12725,11 @@ impl Root {
                         if img.is_none() {
                             self.images.want(
                                 key,
-                                format!("https://cdn.discordapp.com/emojis/{id}.webp?size=48"),
+                                media_image::custom_reaction_emoji_url(
+                                    id,
+                                    reaction.animated,
+                                    animate_emoji,
+                                ),
                             );
                         }
                         img
@@ -11145,7 +12772,10 @@ impl Root {
                 );
                 let tip = Tip::body(
                     Body::Reaction {
-                        emoji: format!("emoji:{}", reaction.name),
+                        emoji: match reaction.emoji_id {
+                            Some(id) => format!("emoji-id:{id}"),
+                            None => format!("emoji:{}", reaction.name),
+                        },
                         fetch_key: fetch_key.clone(),
                         label: reaction_tip::emoji_label(
                             &reaction.name,
@@ -11250,10 +12880,9 @@ impl Root {
                             }
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            // Module 30492 `eS`: a lurker's press reacts with nothing (it only focuses the call to
-                            // action of module 698405's popout, which no click opens: the reaction's `onClick` replaces
-                            // the popout's own).
-                            if this.lurked_guild_of(channel).is_some() {
+                            // Module 30492 `eS`: a lurker's press opens the lurker reactions popout (module 698405).
+                            if let Some(guild) = this.lurked_guild_of(channel) {
+                                this.open_lurker_popout(guild, blocked::LurkerPopoutKind::Reactions, cx);
                                 return;
                             }
                             // `B&&!ei`: a super reaction pill opens the Nitro upsell for an account without Nitro (not
@@ -11440,6 +13069,13 @@ impl Root {
         })
     }
 
+    pub(super) fn effective_content_width(&self) -> f32 {
+        self.media_width_override
+            .get()
+            .unwrap_or(self.content_width)
+            .max(1.)
+    }
+
     /// Images in their grid: 2px above, 4px between, natural size up to the official limits, 8px corners.
     fn attachments(&self, message: &Message, cx: &mut Context<Self>) -> Option<AnyElement> {
         if plugin_hooks::hide_media::is_hidden(message.id) {
@@ -11464,7 +13100,7 @@ impl Root {
                     attachment.height.unwrap_or(1),
                 );
                 let (width, height) = (width as f32, height as f32);
-                let shown = width.min(self.content_width.max(1.));
+                let shown = width.min(self.effective_content_width());
                 let (width, height) = (px(shown), px(height * shown / width));
                 if attachment.is_video() {
                     let video = if inline_video {
@@ -11517,7 +13153,7 @@ impl Root {
             .iter()
             .map(|picture| (picture.width.unwrap_or(1), picture.height.unwrap_or(1)))
             .collect();
-        let width = self.content_width.max(1.);
+        let width = self.effective_content_width();
         let cell = |index: usize, size: (f32, f32), cx: &mut Context<Self>| {
             let attachment = pictures[index];
             let tile = self.attachment_tile_obscured(
@@ -11660,9 +13296,25 @@ impl Root {
                     )
                     .when(
                         !copy.content.is_empty() && !self.hides_inline_media_content(&copy),
-                        |this| this.child(self.content_in(&copy, cx)),
+                        |this| {
+                            let prev_offset = self.block_offset_override.get();
+                            if prev_offset != 0 {
+                                self.block_offset_override.set(prev_offset + 500);
+                            }
+                            let rendered = self.content_in(&copy, cx);
+                            self.block_offset_override.set(prev_offset);
+                            this.child(rendered)
+                        },
                     )
-                    .children(self.accessories(&copy, cx))
+                    .children({
+                        let prev_offset = self.block_offset_override.get();
+                        if prev_offset != 0 {
+                            self.block_offset_override.set(prev_offset + 500);
+                        }
+                        let rendered = self.accessories(&copy, cx);
+                        self.block_offset_override.set(prev_offset);
+                        rendered
+                    })
                     // Not in the pinned client: BetterForwards' footer in place of the base's
                     // (`plugin_hooks/better_forwards.rs`).
                     .children(self.better_forwards_footer(message, cx))
@@ -11823,7 +13475,7 @@ impl Root {
             Some(crate::plugins::markdown_tables::Segment::Table(_))
         );
         let mut children: Vec<AnyElement> = Vec::new();
-        let mut block_offset = 0u32;
+        let mut block_offset = self.block_offset_override.get();
         let mut table_idx = 0usize;
         let mut trailing = 0.0f32;
         let mut reverted_alone = None;
@@ -11895,15 +13547,42 @@ impl Root {
         self.content_colored(message, hsla(token))
     }
 
+    fn edited_after_accessories(&self, message: &Message, compact: bool) -> Option<AnyElement> {
+        if !(message.edited
+            && !compact
+            && !self.command_replaces_content(message)
+            && message.kind != dc_state::message_kinds::CUSTOM_GIFT
+            && (message.content.trim().is_empty() || self.hides_inline_media_content(message)))
+        {
+            return None;
+        }
+        let mark = (format!("({})", dc_intl::t("C8sXIM")), message.edited_at, true);
+        Some(
+            div()
+                .child(self.spans_edited(
+                    &[],
+                    self.content_text_color(message),
+                    (message.id, u32::MAX),
+                    &[mark],
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn content_marks(&self, message: &Message) -> (Vec<ContentMark>, Option<ContentMark>) {
         let mut marks = Vec::new();
         if message.edited {
-            marks.push(("(edited)".to_owned(), message.edited_at));
+            marks.push((
+                format!("({})", dc_intl::t("C8sXIM")),
+                message.edited_at,
+                true,
+            ));
         }
         let reverted = self.automod_blocked_edit(message.id).then(|| {
             (
                 format!("({})", dc_intl::t("Z7eEx9")),
                 Some(message.timestamp),
+                false,
             )
         });
         marks.extend(reverted.clone());
@@ -11951,7 +13630,7 @@ impl Root {
             text,
             marker_color,
             blocks,
-            0,
+            self.block_offset_override.get(),
             &marks,
             reverted,
             true,
@@ -11974,8 +13653,8 @@ impl Root {
         marker_color: gpui::Rgba,
         blocks: Vec<Block>,
         block_offset: u32,
-        marks: &[(String, Option<chrono::DateTime<chrono::Utc>>)],
-        reverted: Option<(String, Option<chrono::DateTime<chrono::Utc>>)>,
+        marks: &[ContentMark],
+        reverted: Option<ContentMark>,
         apply_compact_lead: bool,
     ) -> (Vec<AnyElement>, f32, Option<gpui::Div>) {
         let gaps = block_gaps(&blocks);
@@ -11986,32 +13665,48 @@ impl Root {
             0.
         };
         let last = blocks.len().saturating_sub(1);
-        // Module 469759 puts " (reverted)" after the content: a message whose content does not end in text (only
-        // attachments, a code block) gets it on a line of its own.
-        let reverted_alone = reverted
-            .filter(|_| !matches!(blocks.last(), Some(Block::Paragraph(_))))
-            .map(|mark| {
-                div().child(self.spans_edited(
+        let trailing_alone = if matches!(blocks.last(), Some(Block::Code { .. })) {
+            (!marks.is_empty()).then(|| {
+                div().mt(px(4.)).child(self.spans_edited(
                     &[],
                     text,
                     (message.id, block_offset + blocks.len() as u32),
-                    &[mark],
+                    marks,
                 ))
-            });
+            })
+        } else if blocks.is_empty() {
+            if self.compact_messages() {
+                (!marks.is_empty()).then(|| {
+                    div().child(self.spans_edited(
+                        &[],
+                        text,
+                        (message.id, block_offset),
+                        marks,
+                    ))
+                })
+            } else {
+                reverted.map(|mark| {
+                    div().child(self.spans_edited(
+                        &[],
+                        text,
+                        (message.id, block_offset),
+                        &[mark],
+                    ))
+                })
+            }
+        } else {
+            None
+        };
         let elements = blocks
             .into_iter()
             .zip(gaps)
             .enumerate()
             .map(|(index, (block, gap))| {
                 let key = (message.id, block_offset + index as u32);
+                let tail_marks: &[ContentMark] = if index == last { marks } else { &[] };
                 match block {
                     Block::Paragraph(spans) => {
-                        let mut line = self.spans_edited(
-                            &spans,
-                            text,
-                            key,
-                            if index == last { marks } else { &[] },
-                        );
+                        let mut line = self.spans_edited(&spans, text, key, tail_marks);
                         // A compact message's header ends its first line (`compact_header`).
                         if apply_compact_lead
                             && index == 0
@@ -12028,11 +13723,11 @@ impl Root {
                     }
                     Block::Heading { level, spans } => div()
                         .mt(px(gap))
-                        .child(self.heading(&spans, level, key))
+                        .child(self.heading(&spans, level, key, tail_marks))
                         .into_any_element(),
                     Block::Subtext(spans) => div()
                         .mt(px(gap))
-                        .child(self.subtext(&spans, key))
+                        .child(self.subtext(&spans, key, tail_marks))
                         .into_any_element(),
                     Block::ListItem {
                         depth,
@@ -12077,7 +13772,7 @@ impl Root {
                             .when(!plugin_hooks::equi_tweaks::no_bullet_points(), |d| {
                                 d.child(marker)
                             })
-                            .child(self.spans(&spans, text, key))
+                            .child(self.spans_edited(&spans, text, key, tail_marks))
                             .into_any_element()
                     }
                     Block::Quote(spans) => div()
@@ -12097,7 +13792,7 @@ impl Root {
                                 .max_w(gpui::relative(0.9))
                                 .pl(px(12.))
                                 .pr(px(8.))
-                                .child(self.spans(&spans, hsla("--text-subtle"), key)),
+                                .child(self.spans_edited(&spans, hsla("--text-subtle"), key, tail_marks)),
                         )
                         .into_any_element(),
                     Block::Code { language, text } => {
@@ -12113,7 +13808,7 @@ impl Root {
                 }
             })
             .collect();
-        (elements, trailing, reverted_alone)
+        (elements, trailing, trailing_alone)
     }
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -12130,7 +13825,7 @@ impl Root {
             Row::PostActions => self.forum_post_actions(cx),
             Row::Blocked { first, count, kind } => self.blocked_row(*first, *count, *kind, cx),
             Row::Welcome => if self.voice_view_open() {
-                self.voice_welcome()
+                self.voice_welcome(cx)
             } else if let Some(thread) = self.current_thread() {
                 Some(self.thread_welcome(&thread))
             } else if self.current_dm().is_none() {
@@ -12288,6 +13983,7 @@ impl Root {
                         cx,
                     )
                     .relative()
+                    .rounded_r(px(4.))
                     .children(self.flash_layers(id))
                     .when_some(rest, |this, token| this.bg(color(token)))
                     .when(ephemeral && !mentioned, |this| {
@@ -12448,6 +14144,7 @@ impl Root {
                         .children(self.command_status(message))
                         .children(self.forwarded_block(message, cx))
                         .children(self.accessories(message, cx))
+                        .children(self.edited_after_accessories(message, compact))
                         .children((!is_starter).then(|| self.reactions(message, cx)).flatten())
                         .children(self.ephemeral_notice(message, cx))
                         // Module 679636: the thread the message started, after its reactions and notices.
@@ -12759,10 +14456,7 @@ impl Root {
                                                                         ),
                                                                     )
                                                                     .line_height(px(22.))
-                                                                    .child(self.author_name(
-                                                                        format!("author-{id}"),
-                                                                        &message.author,
-                                                                    )),
+                                                                    .child(self.selectable_author_name(message)),
                                                                 cx,
                                                             ),
                                                         ),
@@ -12792,8 +14486,16 @@ impl Root {
                                         self.message_author_trigger(
                                             format!("avatar-{id}"),
                                             message,
-                                            div().size(px(40.)).children(
-                                                self.live_avatar(&message.author, 40., playing, cx)
+                                            div()
+                                                .relative()
+                                                .size(px(40.))
+                                                .children(
+                                                    self.live_avatar(
+                                                        &message.author,
+                                                        40.,
+                                                        playing,
+                                                        cx,
+                                                    )
                                                     .or_else(|| {
                                                         avatar.map(|image| {
                                                             img(image)
@@ -12802,7 +14504,13 @@ impl Root {
                                                                 .into_any_element()
                                                         })
                                                     }),
-                                            ),
+                                                )
+                                                .children(self.chat_avatar_decoration(
+                                                    &message.author,
+                                                    playing,
+                                                    format!("chat-deco-{id}"),
+                                                    cx,
+                                                )),
                                             cx,
                                         ),
                                     ),
@@ -12861,10 +14569,7 @@ impl Root {
                                                         "--text-strong",
                                                     ))
                                                     .line_height(px(22.))
-                                                    .child(self.author_name(
-                                                        format!("author-{id}"),
-                                                        &message.author,
-                                                    )),
+                                                    .child(self.selectable_author_name(message)),
                                                 cx,
                                             ),
                                         ),
@@ -12972,6 +14677,7 @@ impl Root {
                 div()
                     .id(SharedString::from(format!("system-row-{id}")))
                     .relative()
+                    .rounded_r(px(4.))
                     .when(selected, |this| this.bg(over))
                     .when(!motion::reduced() && !hover_locked, |this| {
                         this.hover(move |style| style.bg(over))
@@ -13060,7 +14766,7 @@ impl Root {
             hover_bar::shift_held(),
             !self.keyboard_mode() && !picker_open && !more_open,
         );
-        let quick: Vec<&'static dc_tokens::emoji_data::Emoji> =
+        let quick: Vec<menu::QuickReaction> =
             match plugin_hooks::more_quick_grid() {
                 // Not in the pinned client: MoreQuickReactions shows `reactionCount` of them
                 // (`plugin_hooks/more_quick_reactions.rs`).
@@ -13133,16 +14839,15 @@ impl Root {
                 // The three most frecent reactions, then a separator (`np`, `separator_DpHsW6`).
                 Button::Quick => bar
                     .children(quick.iter().enumerate().map(|(index, emoji)| {
-                        let emoji = *emoji;
-                        let picture = self
-                            .images
-                            .get(&format!("emoji:{}", emoji.surrogates))
-                            .cloned();
+                        let route = emoji.route();
+                        let track_key = emoji.track_key();
+                        let short_name = emoji.short_name().to_owned();
+                        let picture = self.images.get(&emoji.image_key()).cloned();
                         let channel = message.channel_id;
                         let reacted = message
                             .reactions
                             .iter()
-                            .any(|reaction| reaction.me && reaction.name == emoji.surrogates);
+                            .any(|reaction| reaction.me && emoji.matches_reaction(reaction));
                         let key = format!("quick-{index}");
                         let target = div()
                             .id(SharedString::from(format!("toolbar-quick-{index}")))
@@ -13164,7 +14869,7 @@ impl Root {
                             format!("toolbar-quick-tip-{index}"),
                             Tip::body(
                                 Body::Emoji(
-                                    format!(":{}:", emoji.names[0]).into(),
+                                    format!(":{short_name}:").into(),
                                     hover_bar::quick_hint(reacted).into(),
                                 ),
                                 Side::Top,
@@ -13173,15 +14878,23 @@ impl Root {
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(guild) = this.lurked_guild_of(channel) {
+                                this.open_lurker_popout(
+                                    guild,
+                                    blocked::LurkerPopoutKind::Reactions,
+                                    cx,
+                                );
+                                return;
+                            }
                             // `nC`: a reaction of your own is taken back.
                             if !reacted {
-                                this.track_reaction(emoji.surrogates);
+                                this.track_reaction(&track_key);
                             }
                             this.send_and_apply_reaction(
                                 channel,
                                 id,
                                 menu::ReactionOp {
-                                    emoji: emoji.surrogates.to_owned(),
+                                    emoji: route.clone(),
                                     add: !reacted,
                                     location: "Message Hover Bar",
                                     burst: false,
@@ -13202,6 +14915,17 @@ impl Root {
                     }),
                 Button::AddReaction => {
                     bar.child(tipped(cx).on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(channel) = this.channel
+                            && let Some(guild) = this.lurked_guild_of(channel)
+                        {
+                            this.tip = None;
+                            this.open_lurker_popout(
+                                guild,
+                                blocked::LurkerPopoutKind::Reactions,
+                                cx,
+                            );
+                            return;
+                        }
                         let anchor = this.tip_anchors.borrow().get("toolbar-msg_react").copied();
                         if let (Some(bounds), Some(channel)) = (anchor, this.channel) {
                             this.tip = None;
@@ -13791,6 +15515,9 @@ impl Root {
                 .current_user
                 .as_ref()
                 .is_some_and(|me| me.id == message.author.id);
+            let author_name = self.guild_display_name(&message.author);
+            let author_color = self.guild_author_color(message.author.id, "--text-default");
+            let jump_target = message.clone();
             div()
                 .h(px(36.))
                 .rounded_t(px(8.))
@@ -13801,26 +15528,43 @@ impl Root {
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .text_color(color("--text-default"))
-                // Module 989161: "Replying to {userHook}" (`8E4GxS`), the hook the name in semibold.
-                .children(
-                    dc_intl::format_runs(
-                        "8E4GxS",
-                        &[("userHook", message.author.display_name().into())],
-                    )
-                    .into_iter()
-                    .map(|(text, tag)| {
-                        div()
-                            .whitespace_nowrap()
-                            .when(tag.is_some(), |this| this.font_weight(FontWeight(600.)))
-                            .child(text)
-                    }),
+                // Module 989161: "Replying to {userHook}" (`8E4GxS`), the hook the name in semibold and colored, jumping on click.
+                .child(
+                    div()
+                        .id("reply-bar-jump")
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_to_message(&jump_target, cx);
+                        }))
+                        .children(
+                            dc_intl::format_runs(
+                                "8E4GxS",
+                                &[("userHook", author_name.as_str().into())],
+                            )
+                            .into_iter()
+                            .map(|(text, tag)| {
+                                div()
+                                    .whitespace_nowrap()
+                                    .when(tag.is_some(), |this| {
+                                        this.font_weight(FontWeight(600.)).text_color(author_color)
+                                    })
+                                    .child(text)
+                            }),
+                        ),
                 )
                 .child(div().flex_1())
                 .children((!own).then(|| {
                     div()
                         .flex()
                         .items_center()
-                        .child(
+                        .child(self.with_tip(
+                            "reply-ping-tip",
+                            Tip::text(
+                                dc_intl::t(if ping { "DH2o6R" } else { "utGGIY" }),
+                                Side::Top,
+                            ),
                             div()
                                 .id("reply-ping")
                                 .px(px(12.))
@@ -13853,7 +15597,8 @@ impl Root {
                                     this.reply_ping = !this.reply_ping;
                                     cx.notify();
                                 })),
-                        )
+                            cx,
+                        ))
                         .child(div().w(px(1.)).h(px(20.)).bg(color("--border-subtle")))
                 }))
                 .child(
@@ -13947,18 +15692,43 @@ impl Root {
                 )
         };
         let tool = |name: &'static str, cx: &mut Context<Self>| tool_sized(name, 20., cx);
+        let tool_lottie = |name: &'static str,
+                           lottie_id: &'static str,
+                           anim: lottie_icon::Anim,
+                           size: f32,
+                           cx: &mut Context<Self>| {
+            let tint = color(if lottie_icon::hovered(lottie_id) {
+                "--interactive-text-active"
+            } else {
+                "--interactive-text-default"
+            });
+            self.header_stop(div().id(name), name, cx)
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(px(8.))
+                .hover(|style| style.bg(color("--interactive-background-selected")))
+                .rule(motion::Rule::ComposerButton)
+                .on_hover(voice_view::lottie_hover(lottie_id.to_owned(), cx))
+                .child(lottie_icon::icon(lottie_id, anim, None, size, tint))
+        };
         // GIF opens the expression picker on its tab, from the same place as the emoji button.
-        let gif_button = tool("gif", cx).on_click(cx.listener(move |this, _, window, cx| {
-            let composer = this.tip_anchors.borrow().get("composer-box").copied();
-            if let Some(bounds) = composer {
-                this.open_picker_tab(
-                    picker::Tab::Gifs,
-                    gpui::point(bounds.left(), bounds.top() - px(9.)),
-                    window,
-                    cx,
-                );
-            }
-        }));
+        let gif_button = tool_lottie("gif", "composer-gif-lottie", lottie_icon::Anim::Gif, 20., cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                lottie_icon::click("composer-gif-lottie");
+                let composer = this.tip_anchors.borrow().get("composer-box").copied();
+                if let Some(bounds) = composer {
+                    this.open_picker_tab(
+                        picker::Tab::Gifs,
+                        gpui::point(bounds.left(), bounds.top() - px(9.)),
+                        window,
+                        cx,
+                    );
+                }
+            }));
         let docked = self.voice_chat_docked();
         // Module 989161 observes the text area's border box and drops the GIF and sticker buttons at 450 or narrower,
         // and always in a DM with a bot (module 177640).
@@ -13973,23 +15743,150 @@ impl Root {
             .get("composer-box")
             .map(|bounds| f32::from(bounds.size.width) + 2.);
         let condensed = composer_buttons_condensed(bot_dm, measured);
-        // Module 307069 (`ChannelPremiumGiftButton`): gift button opens the gift purchase modal
-        // (`openGiftModal`, module 194509, location "gift-button"), with generic/Nitro tooltip
-        // (`TW4JV0` / `sWtWDX` / `Z1RnTk`) and mutually exclusive coachmark dismissal on click.
+        // Module 307069 (`ChannelPremiumGiftButton`) + Module 620301/990820 unified Gift options popover:
+        // Gift Nitro, Gift a Shop Item, and (in a 1:1 DM) the recipient's Wishlist.
         let is_generic_gift = self.guild.is_none();
         let gift_tip = dc_intl::t(if is_generic_gift { "TW4JV0" } else { "sWtWDX" });
         let gift_aria = dc_intl::t(if is_generic_gift { "TW4JV0" } else { "Z1RnTk" });
-        let gift_button = self.with_tip(
+        let dm_wishlist_peer = self
+            .current_dm()
+            .filter(|ch| ch.kind == 1)
+            .and_then(|ch| self.stores.dm_recipient(ch))
+            .filter(|u| !u.bot)
+            .and_then(|u| {
+                let has_wl = self
+                    .fetched
+                    .get(&format!("profile-wishlist:{}", u.id))
+                    .and_then(|v| v["wishlist_items"].as_array())
+                    .is_some_and(|arr| !arr.is_empty());
+                has_wl.then(|| (u.id, u.display_name().to_owned()))
+            });
+        let gift_menu_open = self.gift_menu_open;
+        let gift_icon_btn = self.with_tip(
             "composer-gift",
             tooltip::Tip::text(gift_tip, tooltip::Side::Top),
-            tool("gift", cx)
-                .aria_label(gift_aria)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.gift_coachmark = None;
-                    this.open_purchase(true, cx);
-                })),
+            tool_lottie(
+                "gift",
+                "composer-gift-lottie",
+                lottie_icon::Anim::Gift,
+                20.,
+                cx,
+            )
+            .aria_label(gift_aria)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                lottie_icon::click("composer-gift-lottie");
+                cx.stop_propagation();
+                this.gift_coachmark = None;
+                this.gift_menu_open = !this.gift_menu_open;
+                cx.notify();
+            })),
             cx,
         );
+        let gift_button = div()
+            .id("composer-gift-wrap")
+            .relative()
+            .child(self.anchor_probe("composer-gift-wrap"))
+            .child(gift_icon_btn)
+            .when(gift_menu_open, |wrap| {
+                let menu_row = |id: &'static str, glyph: &'static str, label: String| {
+                    div()
+                        .id(id)
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color("--background-mod-subtle")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(glyph, 16., "--interactive-text-default"))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight(500.))
+                                .text_color(color("--text-strong"))
+                                .child(label),
+                        )
+                };
+                wrap.child(
+                    gpui::deferred(
+                        div()
+                            .id("composer-gift-menu")
+                            .occlude()
+                            .absolute()
+                            .right(px(0.))
+                            .bottom(px(38.))
+                            .w(px(210.))
+                            .p(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(color("--border-subtle"))
+                            .bg(color("--background-surface-highest"))
+                            .shadow(vec![shadow_high()])
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(
+                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                    let on_trigger = this
+                                        .tip_anchors
+                                        .borrow()
+                                        .get("composer-gift-wrap")
+                                        .is_some_and(|field| field.contains(&event.position));
+                                    if !on_trigger && this.gift_menu_open {
+                                        this.gift_menu_open = false;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                menu_row(
+                                    "composer-gift-nitro",
+                                    "nitro_wheel",
+                                    "Gift Nitro".to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.gift_menu_open = false;
+                                    this.open_purchase(true, cx);
+                                })),
+                            )
+                            .child(
+                                menu_row(
+                                    "composer-gift-shop",
+                                    "shop",
+                                    "Gift a Shop Item".to_owned(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.gift_menu_open = false;
+                                    this.open_shop(cx);
+                                })),
+                            )
+                            .when_some(dm_wishlist_peer, |col, (uid, name)| {
+                                col.child(
+                                    menu_row(
+                                        "composer-gift-wishlist",
+                                        "golive_heart",
+                                        format!("{name}'s Wishlist"),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.gift_menu_open = false;
+                                            this.open_full_profile_tab(
+                                                uid,
+                                                full_profile::Tab::Wishlist,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .with_priority(95),
+                )
+            })
+            .into_any_element();
         // Not in the pinned client: PreviewMessage's eye, first in the bar (`plugin_hooks/preview_message.rs`).
         let preview_button = self.preview_message_shown(cx).then(|| {
             tool("clips_eye", cx).on_click(cx.listener(|this, _, _, cx| this.preview_message(cx)))
@@ -14176,19 +16073,34 @@ impl Root {
                 cx,
             )
         });
-        let sticker_button =
-            tool("sticker", cx).on_click(cx.listener(move |this, _, window, cx| {
-                let composer = this.tip_anchors.borrow().get("composer-box").copied();
-                if let Some(bounds) = composer {
-                    this.open_picker_tab(
-                        picker::Tab::Stickers,
-                        gpui::point(bounds.left(), bounds.top() - px(9.)),
-                        window,
-                        cx,
-                    );
-                }
-            }));
-        let apps_button = tool("apps", cx).on_click(cx.listener(|this, _, window, cx| {
+        let sticker_button = tool_lottie(
+            "sticker",
+            "composer-sticker-lottie",
+            lottie_icon::Anim::Sticker,
+            20.,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            lottie_icon::click("composer-sticker-lottie");
+            let composer = this.tip_anchors.borrow().get("composer-box").copied();
+            if let Some(bounds) = composer {
+                this.open_picker_tab(
+                    picker::Tab::Stickers,
+                    gpui::point(bounds.left(), bounds.top() - px(9.)),
+                    window,
+                    cx,
+                );
+            }
+        }));
+        let apps_button = tool_lottie(
+            "apps",
+            "composer-apps-lottie",
+            lottie_icon::Anim::Activity,
+            20.,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            lottie_icon::click("composer-apps-lottie");
             this.open_launcher(window, cx);
         }));
         // The send button (`eu`, module 4025): a 1px separator and a 32px button after the other buttons, drawn when
@@ -14711,6 +16623,23 @@ fn pill(padding: f32, radius: f32, background: &str) -> BoxStyle {
 }
 
 /// `<t:...>` styles, formatted for en-US as the official client does.
+fn chat_selection_scroll_delta(
+    view: gpui::Bounds<gpui::Pixels>,
+    point: gpui::Point<gpui::Pixels>,
+) -> gpui::Pixels {
+    if view.size.height <= px(0.) {
+        return px(0.);
+    }
+    let edge = px(28.);
+    if point.y < view.top() + edge {
+        -((view.top() + edge - point.y).min(px(24.)))
+    } else if point.y > view.bottom() - edge {
+        (point.y - (view.bottom() - edge)).min(px(24.))
+    } else {
+        px(0.)
+    }
+}
+
 fn format_timestamp(unix: i64, style: char) -> String {
     let Some(time) = chrono::DateTime::from_timestamp(unix, 0) else {
         return unix.to_string();
@@ -14819,6 +16748,7 @@ fn plain_code_piece(code_font: &Font, color: Hsla, text: String) -> Piece {
         hover_underline: false,
         gradient: None,
         wiggle: None,
+        highlight: None,
     }
 }
 
@@ -14910,7 +16840,11 @@ fn code_lines(language: Option<&str>, text: &str) -> Vec<AnyElement> {
 }
 
 /// Minimize, maximize and close. They sit in the official `systemBar`, above every layer and its scrim.
-fn window_controls() -> impl IntoElement {
+fn window_controls() -> AnyElement {
+    // Under the desktop's own title bar its buttons are the window's; gravecord's would only repeat them.
+    if !crate::window_frame::own_window_controls() {
+        return div().into_any_element();
+    }
     let control = |id: &'static str, name: &str, area: WindowControlArea| {
         let close = id == "close";
         let hover_background = if close {
@@ -14959,6 +16893,7 @@ fn window_controls() -> impl IntoElement {
         .child(control("min", "minimize", WindowControlArea::Min))
         .child(control("max", "maximize", WindowControlArea::Max))
         .child(control("close", "close", WindowControlArea::Close))
+        .into_any_element()
 }
 
 /// How a downloaded picture is decoded: by its key for the vector kinds, else by its first bytes.
@@ -15031,12 +16966,22 @@ impl Render for Root {
         #[cfg(feature = "capture")]
         crate::perf::RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         window.set_ui_zoom(self.zoom_factor(), cx);
+        // Before anything this frame asks for a picture, so each is sized for the pixels it will cover. Media proxy
+        // copies asked for at another ratio (before the first frame, or before a zoom or display change) are asked for
+        // again: the copy at the old size would be stretched over the new one.
+        if media_image::set_pixel_ratio(window.scale_factor()) {
+            for key in self.images.keys_with_url(media_image::sized_for_ratio) {
+                self.requested.remove(&key);
+            }
+            self.request_images();
+        }
         self.video.scale.set(window.scale_factor());
         // Autoscroll takes the mouse (Blink's `AutoscrollController`): no message keeps its hover bar while it is on.
         if autoscroll::active(&self.autoscroll) {
             self.hovered = None;
         }
         self.interaction_modal_frame(window, cx);
+        self.ensure_billing_address_editors(cx);
         self.location_frame();
         self.drafts_frame(cx);
         self.composer_voids_frame(cx);
@@ -15130,16 +17075,19 @@ impl Render for Root {
         self.prepare_nameplate_animations(window, cx);
         self.profile_effects_sweep(window, cx);
         self.sticker_player_sweep(window, cx);
-        let avatars = (
-            self.data_revision,
-            self.guild,
-            self.profile.as_ref().map(|profile| profile.user),
-        );
+        let avatars = AvatarPrepKey {
+            revision: self.data_revision,
+            guild: self.guild,
+            channel: self.channel,
+            profile_user: self.profile.as_ref().map(|profile| profile.user),
+            full_profile_user: self.full_profile.as_ref().map(|profile| profile.user),
+            editor_open: self.profile_editor.is_some(),
+            status_open: self.status_popout.is_some(),
+        };
         if changed(&mut self.prepared.avatars, avatars) {
             self.prepare_member_avatars(window, cx);
         }
         self.prepare_inline_videos(window, cx);
-        media_image::set_pixel_ratio(window.scale_factor());
         let media_channel = self.channel;
         if self
             .prepared
@@ -15170,7 +17118,25 @@ impl Render for Root {
         self.prepare_guild_guide();
         self.prepare_sidebar_events();
         self.prepare_channel_browser(cx);
-        self.prepare_live_activities(cx);
+        if self.spotify_actions.has_pending() {
+            self.spotify_render_lifecycle();
+        }
+        let live_key = LiveActivitiesKey {
+            data_revision: self.data_revision,
+            guild: self.guild,
+            channel: self.channel,
+            profile_user: self.profile.as_ref().map(|profile| profile.user),
+            full_profile_user: self.full_profile.as_ref().map(|profile| profile.user),
+            profile_editor: self.profile_editor.is_some(),
+            status_popout: self.status_popout.is_some(),
+            show_dm_profile: self.show_dm_profile,
+            voice_popout_user: self.voice_popout_user(),
+            settings_open: self.settings.is_some(),
+            live_fetch_rev: self.live_fetch_rev,
+        };
+        if changed(&mut self.prepared.live_activities, live_key) {
+            self.prepare_live_activities(cx);
+        }
         // Not in the pinned client: StreamingCodecDisabler's filter (`plugin_hooks/streaming_codec_disabler.rs`).
         plugin_hooks::sync_streaming_codecs();
         // Not in the pinned client: USRBG's list, once (`plugin_hooks/usrbg.rs`).
@@ -15196,7 +17162,7 @@ impl Render for Root {
         if changed(&mut self.prepared.badge, self.data_revision) {
             self.refresh_notification_badge_soon(cx);
         }
-        self.tray_runtime.attach(window, cx);
+        self.tray_runtime.attach(window);
         self.restore_slowmode_draft(cx);
         set_saturation(self.saturation_factor());
         // The composer styles typed markdown unless the legacy input is on or the preview is off (module 814390).
@@ -15359,6 +17325,7 @@ impl Render for Root {
         let soundboard_echo_layer = self.soundboard_echo_layer(cx);
         let locale_error = self.locale_error_layer();
         let app_storefront = self.app_storefront_layer(window, cx);
+        let snowfall = self.snowfall_overlay(cx);
         let element = div()
             .id("root")
             .track_focus(&self.focus)
@@ -15371,12 +17338,22 @@ impl Render for Root {
             // Push to talk and the keybind recorder see every key in the window first.
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 this.equissant_on_click();
-                if this.voice_mouse(event.button, true, cx) {
+                let raw_handled = dc_hotkey::raw_mouse_active()
+                    && this.mouse_record_tap.is_some()
+                    && this.is_recording_shortcut()
+                    && matches!(event.button, MouseButton::Navigate(_));
+                if raw_handled || this.voice_mouse(event.button, true, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
-                this.voice_mouse(event.button, false, cx);
+                let raw_handled = dc_hotkey::raw_mouse_active()
+                    && this.mouse_record_tap.is_some()
+                    && this.is_recording_shortcut()
+                    && matches!(event.button, MouseButton::Navigate(_));
+                if !raw_handled {
+                    this.voice_mouse(event.button, false, cx);
+                }
                 this.end_browser_resize();
                 this.mr_end_resize();
                 this.clips_mouse_up(cx);
@@ -15391,9 +17368,17 @@ impl Render for Root {
             // A scroll moves the content under a pointer that stays put; Chromium then sends the element a
             // mouseleave and its tooltip closes. gpui only rereads hover on a move, so the tooltip closes here.
             .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                let mut changed = false;
+                if this.hovered.is_some() && !this.message_hover_locked() {
+                    this.hovered = None;
+                    changed = true;
+                }
                 if this.tip.is_some() || this.tip_pending.is_some() {
                     this.tip = None;
                     this.tip_pending = None;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -15533,312 +17518,37 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
+                // 165862 closes the whole menu on Escape before any underlying overlay modal consumes it.
+                if keys.key == "escape" && this.context.open.is_some() {
+                    this.close_context_menu(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.key == "escape" && (this.menu.is_some() || this.submenu.is_some()) {
+                    this.menu = None;
+                    this.submenu = None;
+                    this.hovered = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if keys.key == "escape"
-                    && (this.billing_address_modal.is_some()
-                        || this.clear_activity_history_modal.is_some()
-                        || this.powerup_perk_modal.is_some()
-                        || this.powerup_level_modal.is_some()
-                        || this.powerup_multi_perk_modal.is_some()
-                        || this.partner_reward_modal.is_some()
-                        || this.claim_before_purchase_modal.is_some()
-                        || this.nitro_upload_badge_upsell
-                        || this.nitro_required_modal
-                        || this.nitro.purchase.is_some()
-                        || this.template_accept.is_some()
-                        || this.distributor_menu.is_some()
-                        || this.try_it_out_upsell
-                        || this.activity_invite_modal.is_some()
-                        || this.shop.wishlist_nux_sku.is_some()
-                        || this.shop.coupon_complete.is_some()
-                        || this.shop.game_shop_popover.is_some()
-                        || this.friends_popout.open
-                        || this.orb_wallet.delivered_modal.is_some()
-                        || this.nitro_upsell_modal.is_some()
-                        || this.gift_ready_modal.is_some()
-                        || this.boost_cancel_modal.is_some()
-                        || this.channel_link_modal.is_some()
-                        || this.hub_add_server_modal.is_some()
-                        || this.role_subscription_modal.is_some()
-                        || this.search_feedback_modal.is_some()
-                        || this.payment_source_picker.is_some()
-                        || this.notification_center_modal.is_some()
-                        || this.shop_gift_cta_modal.is_some()
-                        || this.soundmoji_popout.is_some()
-                        || this.server_shop_modal.is_some()
-                        || this.onboarding_flow_modal.is_some()
-                        || this.nitro_referral_modal.is_some()
-                        || this.shop_checkout_review_modal.is_some()
-                        || this.join_request_modal.is_some()
-                        || this.app_sub_cancel_modal.is_some()
-                        || this.violation_detail_modal.is_some()
-                        || this.purchase_waivers_modal.is_some()
-                        || this.game_gift_redeem_modal.is_some()
-                        || this.subscription_pause_modal.is_some()
-                        || this.violation_appeal_modal.is_some()
-                        || this.suspended_safety_hub.is_some()
-                        || this.nitro_trials_picker.is_some()
-                        || this.user_activity_preview.is_some()
-                        || this.premium_uncancel_modal.is_some()
-                        || this.claim_account_modal.is_some()
-                        || this.transfer_ownership_modal.is_some()
-                        || this.nitro_mgmt_overlay.is_some()
-                        || this.shop_collections_overlay.is_some()
-                        || this.changelog_modal.is_some()
-                        || this.quest_survey_modal.is_some()
-                        || this.app_test_mode_modal.is_some()
-                        || this.accept_invite_modal.is_some()
-                        || this.schedule.upsell_open
-                        || this.app_widget_state_overlay.is_some()
-                        || this.forum_tag_editor.is_some()
-                        || this.quest_call_sheet_overlay.is_some()
-                        || this.game_leaderboard_overlay.is_some()
-                        || this.icymi.open
-                        || this.verify_email_modal.is_some()
-                        || this.server_shop_purchase_success.is_some()
-                        || this.single_share_trial_modal.is_some()
-                        || this.security_actions_modal.is_some()
-                        || this.nitro_resubscribe_modal.is_some()
-                        || this.quest_reward_modal.is_some()
-                        || this.member_quest_popout.is_some()
-                        || this.boost_uncancel_modal.is_some()
-                        || this.server_subscriptions_page.is_some()
-                        || this.monetization_terms_modal.is_some()
-                        || this.overlay_voice_switcher.open
-                        || this.pick_guild_settings_modal.is_some()
-                        || this.orb_wallet.open
-                        || this.research_survey_modal.is_some()
-                        || this.guild_theme_nux_modal.is_some()
-                        || this.conjure_actions.is_some()
-                        || this.conjure_secrets.is_some()
-                        || this.game_not_found_modal
-                        || this.clips.engine.ui.coachmark.is_some()
-                        || this.nuf_complete_guild.is_some()
-                        || this.e2ee_verify_modal.is_some()
-                        || this.quest_connection_helper.is_some()
-                        || this.role_icon_upload_modal.is_some()
-                        || this.quest_activity_header.is_some()
-                        || this.web_presence_modal.is_some()
-                        || this.activity_invite_preview.is_some()
-                        || this.grant_channel_access_modal.is_some()
-                        || this.sensitive_media_modal.is_some()
-                        || this.forum_post_perms_modal.is_some()
-                        || this.monetization_team_onboarding_modal.is_some()
-                        || this.monetization_onboarding_modal.is_some()
-                        || this.sticker_upsell.is_some()
-                        || this.guild_theme_editor.is_some()
-                        || this.content_warning.is_some()
-                        || this.guild_sub_selection_modal.is_some()
-                        || this.quest_code_instructions_modal.is_some()
-                        || this.orb_multiplier_modal.is_some()
-                        || this.forum_default_reaction_modal.is_some()
-                        || this.shop_product_embed_preview.is_some()
-                        || this.evolving_tenure_modal.is_some()
-                        || this.tenure_level_up.is_some()
-                        || this.guild_space_nux.is_some()
-                        || this.guild_space.is_some()
-                        || this.age_verification_modal.is_some()
-                        || this.premium_announcement_modal.is_some()
-                        || this.checkpoint_2026.is_some()
-                        || this.game_server_success_modal.is_some()
-                        || this.library.launch_menu.is_some()
-                        || this.vv.soundboard_nux_preview
-                        || this.stream_privacy_code_modal.is_some()
-                        || this.vv.invite_suggestions_open
-                        || this.quest_bar_bounty.is_some()
-                        || this.quests.activity_panel_card.is_some()
-                        || this.quests.video_modal.is_some()
-                        || this.quests.split_modal.is_some()
-                        || this.quests.enrollment_blocked_modal.is_some()
-                        || this.quests.access_suspended_modal
-                        || this.lurker_popout.is_some()
-                        || this.autocomplete.legacy_explanation_modal
-                        || this.quests.promoted_preview_quest.is_some()
-                        || this.quests.menus.menu.is_some()
-                        || this.quests.menus.disclosure.is_some()
-                        || this.quests.menus.alert.is_some()
-                        || this.library.game_menu.is_some()
-                        || this.library.hide_confirm.is_some()
-                        || this.library.uninstall_confirm.is_some()
-                        || this.family_center.request_connection.is_some()
-                        || this.family_center.accept_link.is_some()
-                        || this.family_center.disconnect_link.is_some()
-                        || this.family_center.spending_cap.is_some()
-                        || this.family_center.teen_qr_modal.is_some()
-                        || this.family_center.downtime_schedule.is_some()
-                        || this.incode_age_verify.is_some()
-                        || this.age_verify_aux.is_some()
-                        || this.favorites_thread_settings.is_some()
-                        || this.favorites_limit_upsell.is_some()
-                        || this.in_game_auth_check_modal
-                        || this.conjure_agent_browser.is_some()
-                        || this.conjure_aux_modal.is_some()
-                        || this.payment_auth_modal.is_some()
-                        || this.add_payment_method_modal.is_some()
-                        || this.keyboard_dnd.is_some()
-                        || this.voice_hover.avatar_list_popout.is_some()
-                        || this.gift_coachmark.is_some()
-                        || this.how_boosting_works.is_some()
-                        || this.guild_room_selector.is_some()
-                        || this.game_org_error_modal.is_some()
-                        || this.app_channels.preview.is_some()
-                        || this.join_request_reject_modal.is_some()
-                        || this.guild_friends_modal.is_some()
-                        || this.powerup_coachmark.is_some()
-                        || this.safety_flows_modal.is_some()
-                        || this.conjure_workspace.is_some())
+                    && (this.vv.tile_menu.is_some() || this.stage_tile_menu.is_some())
                 {
-                    this.billing_address_modal = None;
-                    this.clear_activity_history_modal = None;
-                    this.powerup_perk_modal = None;
-                    this.powerup_level_modal = None;
-                    this.powerup_multi_perk_modal = None;
-                    this.partner_reward_modal = None;
-                    this.claim_before_purchase_modal = None;
-                    this.nitro_upload_badge_upsell = false;
-                    this.nitro_required_modal = false;
-                    this.close_purchase();
-                    this.template_accept = None;
-                    this.distributor_menu = None;
-                    this.try_it_out_upsell = false;
-                    this.activity_invite_modal = None;
-                    this.shop.wishlist_nux_sku = None;
-                    this.shop.coupon_complete = None;
-                    this.shop.game_shop_popover = None;
-                    this.friends_popout.open = false;
-                    this.orb_wallet.delivered_modal = None;
-                    this.nitro_upsell_modal = None;
-                    this.gift_ready_modal = None;
-                    this.boost_cancel_modal = None;
-                    this.channel_link_modal = None;
-                    this.hub_add_server_modal = None;
-                    this.role_subscription_modal = None;
-                    this.search_feedback_modal = None;
-                    this.payment_source_picker = None;
-                    this.notification_center_modal = None;
-                    this.shop_gift_cta_modal = None;
-                    this.close_soundmoji_popout();
-                    this.close_server_shop();
-                    this.close_onboarding_flow();
-                    this.close_nitro_referral();
-                    this.close_shop_checkout_review();
-                    this.close_join_request_modal();
-                    this.close_app_sub_cancel();
-                    this.close_violation_detail();
-                    this.close_purchase_waivers();
-                    this.close_game_gift_redeem();
-                    this.close_subscription_pause();
-                    this.close_violation_appeal();
-                    this.close_suspended_safety_hub();
-                    this.close_nitro_trials_picker();
-                    this.close_user_activity_preview();
-                    this.close_age_verification_modal();
-                    this.incode_age_verify = None;
-                    this.age_verify_aux = None;
-                    this.favorites_thread_settings = None;
-                    this.favorites_limit_upsell = None;
-                    this.in_game_auth_check_modal = false;
-                    this.conjure_agent_browser = None;
-                    this.conjure_aux_modal = None;
-                    this.payment_auth_modal = None;
-                    this.add_payment_method_modal = None;
-                    if let Some(dnd) = this.keyboard_dnd.as_deref_mut() {
-                        dnd.cancel_drag();
-                    }
-                    this.keyboard_dnd = None;
-                    this.voice_hover.avatar_list_popout = None;
-                    this.gift_coachmark = None;
-                    this.how_boosting_works = None;
-                    this.guild_room_selector = None;
-                    this.game_org_error_modal = None;
-                    this.app_channels.preview = None;
-                    this.join_request_reject_modal = None;
-                    this.guild_friends_modal = None;
-                    this.powerup_coachmark = None;
-                    this.safety_flows_modal = None;
-                    this.conjure_workspace = None;
-                    this.close_premium_announcement_modal();
-                    this.close_guild_space();
-                    this.close_checkpoint_2026();
-                    this.close_game_server_success_modal();
-                    this.close_family_center_modals();
-                    this.library.launch_menu = None;
-                    this.vv.soundboard_nux_preview = false;
-                    this.premium_uncancel_modal = None;
-                    this.close_claim_account_if_allowed();
-                    this.transfer_ownership_modal = None;
-                    this.nitro_mgmt_overlay = None;
-                    this.shop_collections_overlay = None;
-                    this.close_changelog_modal();
-                    this.quest_survey_modal = None;
-                    this.app_test_mode_modal = None;
-                    this.accept_invite_modal = None;
-                    this.schedule.upsell_open = false;
-                    this.app_widget_state_overlay = None;
-                    this.forum_tag_editor = None;
-                    this.quest_call_sheet_overlay = None;
-                    this.game_leaderboard_overlay = None;
-                    this.icymi.open = false;
-                    this.verify_email_modal = None;
-                    this.server_shop_purchase_success = None;
-                    this.single_share_trial_modal = None;
-                    this.security_actions_modal = None;
-                    #[cfg(feature = "capture")]
-                    {
-                        this.raid_alert_preview = None;
-                    }
-                    this.nitro_resubscribe_modal = None;
-                    this.quest_reward_modal = None;
-                    this.member_quest_popout = None;
-                    this.boost_uncancel_modal = None;
-                    this.server_subscriptions_page = None;
-                    this.monetization_terms_modal = None;
-                    this.overlay_voice_switcher.open = false;
-                    this.pick_guild_settings_modal = None;
-                    this.orb_wallet.open = false;
-                    this.research_survey_modal = None;
-                    this.guild_theme_nux_modal = None;
-                    this.conjure_actions = None;
-                    this.conjure_secrets = None;
-                    this.game_not_found_modal = false;
-                    this.clips.engine.ui.coachmark = None;
-                    this.nuf_complete_guild = None;
-                    this.e2ee_verify_modal = None;
-                    this.quest_connection_helper = None;
-                    this.role_icon_upload_modal = None;
-                    this.quest_activity_header = None;
-                    this.web_presence_modal = None;
-                    this.activity_invite_preview = None;
-                    this.grant_channel_access_modal = None;
-                    this.sensitive_media_modal = None;
-                    this.forum_post_perms_modal = None;
-                    this.monetization_team_onboarding_modal = None;
-                    this.monetization_onboarding_modal = None;
-                    this.sticker_upsell = None;
-                    this.guild_theme_editor = None;
-                    this.content_warning = None;
-                    this.guild_sub_selection_modal = None;
-                    this.quest_code_instructions_modal = None;
-                    this.orb_multiplier_modal = None;
-                    this.forum_default_reaction_modal = None;
-                    this.shop_product_embed_preview = None;
-                    this.evolving_tenure_modal = None;
-                    this.tenure_level_up = None;
-                    this.guild_space_nux = None;
-                    this.stream_privacy_code_modal = None;
-                    this.vv.invite_suggestions_open = false;
-                    this.quest_bar_bounty = None;
-                    this.quests.activity_panel_card = None;
-                    this.quests.video_modal = None;
-                    this.quests.split_modal = None;
-                    this.quests.enrollment_blocked_modal = None;
-                    this.quests.access_suspended_modal = false;
-                    this.lurker_popout = None;
-                    this.autocomplete.legacy_explanation_modal = false;
-                    this.quests.promoted_preview_quest = None;
-                    this.quests.menus.menu = None;
-                    this.quests.menus.disclosure = None;
-                    this.quests.menus.alert = None;
-                    this.close_library_game_menu();
+                    this.vv.tile_menu = None;
+                    this.stage_tile_menu = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                // The server header dropdown is a menu like the others: Escape closes it.
+                if keys.key == "escape" && this.picker.is_none() && this.guild_menu {
+                    this.guild_menu = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if keys.key == "escape" && this.close_top_overlay_modal() {
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -15918,35 +17628,6 @@ impl Render for Root {
                     this.picker = None;
                     this.skin_menu = false;
                     window.focus(&this.focus, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                // 165862 closes the whole menu on Escape, before any underlying picker/field/popout consumes it.
-                if keys.key == "escape" && this.context.open.is_some() {
-                    this.close_context_menu(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if keys.key == "escape" && (this.menu.is_some() || this.submenu.is_some()) {
-                    this.menu = None;
-                    this.submenu = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if keys.key == "escape"
-                    && (this.vv.tile_menu.is_some() || this.stage_tile_menu.is_some())
-                {
-                    this.vv.tile_menu = None;
-                    this.stage_tile_menu = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                // The server header dropdown is a menu like the others: Escape closes it.
-                if keys.key == "escape" && this.picker.is_none() && this.guild_menu {
-                    this.guild_menu = false;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -16324,7 +18005,16 @@ impl Render for Root {
                         && bans.open.is_some()
                     {
                         bans.open = None;
+                    } else if this.server_settings_dirty(cx) {
+                        // Keep settings open while unsaved changes exist (including Onboarding Edit mode).
                     } else {
+                        if this
+                            .server_settings
+                            .as_ref()
+                            .is_some_and(|open| open.page == server_settings::Page::Onboarding)
+                        {
+                            this.onboarding_leave(cx);
+                        }
                         this.server_settings = None;
                     }
                     cx.notify();
@@ -16339,7 +18029,7 @@ impl Render for Root {
                         && settings.confirm_delete_open()
                     {
                         settings.close_delete();
-                    } else {
+                    } else if !this.channel_settings_dirty(cx) {
                         this.channel_settings = None;
                     }
                     cx.notify();
@@ -16568,6 +18258,12 @@ impl Render for Root {
                 } else if event.keystroke.key == "escape" && this.go_live.is_some() {
                     this.close_go_live(cx);
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape"
+                    && this.shop.game_servers.plans_modal_game_id.is_some()
+                {
+                    this.shop.game_servers.plans_modal_game_id = None;
+                    cx.notify();
+                    cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && this.shop.modal.is_some() {
                     this.shop_close_modal(cx);
                     cx.stop_propagation();
@@ -16655,14 +18351,23 @@ impl Render for Root {
                 gpui::canvas(
                     |_, _, _| (),
                     move |_, (), window, _| {
-                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase != gpui::DispatchPhase::Capture {
                                 return;
                             }
                             let _ = root.update(cx, |this, _| {
+                                let mut selection_cleared = false;
+                                if event.button != MouseButton::Right
+                                    && !(event.button == MouseButton::Left
+                                        && event.modifiers.shift)
+                                {
+                                    let mut sel = this.selection.borrow_mut();
+                                    selection_cleared = sel.range().is_some();
+                                    sel.clear();
+                                }
                                 let was_keyboard = this.keys.keyboard_mode_is_on();
                                 this.keys.pointer_used();
-                                if was_keyboard {
+                                if was_keyboard || selection_cleared {
                                     window.refresh();
                                 }
                             });
@@ -16696,32 +18401,10 @@ impl Render for Root {
                                     if this.sidebar_chat_resizing() {
                                         this.sidebar_chat_resize_move(event, cx);
                                     }
-                                    if this.selection.borrow().is_dragging() {
-                                        let mut changed = this
-                                            .selection
-                                            .borrow_mut()
-                                            .drag_to_point(event.position);
-                                        let bounds = this.list.viewport_bounds();
-                                        if bounds.size.height > px(0.) {
-                                            let edge = px(28.);
-                                            let delta = if event.position.y < bounds.top() + edge {
-                                                -((bounds.top() + edge - event.position.y)
-                                                    .min(px(24.)))
-                                            } else if event.position.y > bounds.bottom() - edge {
-                                                (event.position.y - (bounds.bottom() - edge))
-                                                    .min(px(24.))
-                                            } else {
-                                                px(0.)
-                                            };
-                                            if delta != px(0.) {
-                                                this.list.scroll_by(delta);
-                                                changed = true;
-                                                cx.notify();
-                                            }
-                                        }
-                                        if changed {
-                                            window.refresh();
-                                        }
+                                    if this.selection.borrow().is_dragging()
+                                        && this.update_chat_selection_drag(event.position, cx)
+                                    {
+                                        window.refresh();
                                     }
                                 });
                             },
@@ -16816,6 +18499,7 @@ impl Render for Root {
             })
             .children(self.boost_page_overlay(cx))
             .children(self.boost_apply_layer(window, cx))
+            .children(self.boost_purchase_layer(window, cx))
             .children(self.overview_confirm_modal(cx))
             .children(self.access_menu_layer(cx))
             .children(self.discovery_select_layer(cx))
@@ -16840,6 +18524,7 @@ impl Render for Root {
             .children(self.role_popout_layer(cx))
             .children(self.header_popout_layer(window, cx))
             .children(self.voice_hover_layer(cx))
+            .children(self.pins_popout(window, cx))
             .children(self.profile_layer(window, cx))
             .children(self.role_picker_layer(window, cx))
             // Not in the pinned client: PermissionsViewer's member popout (`plugin_hooks/permissions_viewer.rs`).
@@ -16847,6 +18532,7 @@ impl Render for Root {
             .children(self.sticker_popout_layer(cx))
             .children(self.emoji_popout_layer(cx))
             .children(self.shop_modal(window, cx))
+            .children(self.shop_game_servers_modal_layer(cx))
             .children(self.discover_layers(window, cx))
             .children(self.purchase_modal(window, cx))
             .children(self.tip_layer())
@@ -16931,10 +18617,6 @@ impl Render for Root {
                         {
                             // Module 140354 in place of the channel, header included (`gk` of 596339).
                             self.onboarding_blocked_page(cx)
-                        } else if self.current_channel_is_hidden()
-                            && let Some(channel) = self.current_channel()
-                        {
-                            self.hidden_channel_lock_screen(channel)
                         } else if self.voice_view_open() {
                             self.voice_view(window, cx)
                         } else if self.stage_view_open() {
@@ -17062,6 +18744,12 @@ impl Render for Root {
                                                             self.verification_gate() =>
                                                         {
                                                             self.verification_composer(gate, cx)
+                                                        }
+                                                        None if let Some(guild) = self
+                                                            .guild
+                                                            .filter(|g| self.is_lurking_guild(*g)) =>
+                                                        {
+                                                            self.lurker_composer(guild, cx)
                                                         }
                                                         None => self
                                                             .regions
@@ -17498,6 +19186,7 @@ impl Render for Root {
             .children(self.raid_alerts_layer(cx))
             .children(self.nitro_resubscribe_layer(cx))
             .children(self.quest_reward_and_member_popout_layer(cx))
+            .children(self.rest_captcha_layer(cx))
             .children(self.boost_uncancel_layer(cx))
             .children(self.server_subscriptions_layer(cx))
             .children(self.monetization_terms_layer(cx))
@@ -17571,7 +19260,6 @@ impl Render for Root {
             .children(self.notify_menu(window, cx))
             .children(self.notify_mute_submenu(window, cx))
             .children(self.unpin_modal(cx))
-            .children(self.pins_popout(window, cx))
             .children(self.forward_modal(window, cx))
             .children(self.full_profile_modal(window, cx))
             .children(self.profile_menu_layer(cx))
@@ -17682,7 +19370,7 @@ impl Render for Root {
             .children(self.custom_folder_icon_modal(cx))
             .children(self.new_plugins_modal(cx))
             .children(self.profile_sets_modal(cx))
-            .children(self.snowfall_overlay(cx))
+            .children(snowfall)
             .children(self.cursor_buddy_overlay(cx))
             .children(self.toast_notifications_layer(cx))
             .children(self.invisible_chat_modals(cx))
@@ -17759,7 +19447,7 @@ pub fn bind_focus(root: &gpui::Entity<Root>, window: &mut Window, cx: &mut App) 
         this.start_inventory_idle_timer(cx);
         this.notification_runtime.attach(window);
         this.refresh_notification_badge();
-        this.tray_runtime.attach(window, cx);
+        this.tray_runtime.attach(window);
         let mut activation = ActivationTracker::new(initial_active, Instant::now());
         cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
@@ -18050,6 +19738,14 @@ pub(super) fn bold_message(
         }
     }
     gpui::StyledText::new(text).with_highlights(highlights)
+}
+
+pub(super) fn dm_user_tag(user: &User) -> String {
+    if user.discriminator.is_empty() || user.discriminator == "0" {
+        user.username.clone()
+    } else {
+        format!("{}#{}", user.username, user.discriminator)
+    }
 }
 
 /// `C(timestamp, true)` in the bundle's date helpers (`timestamps::header_time`).
@@ -18406,6 +20102,10 @@ pub(super) fn guild_icon_url(guild_id: Id, hash: &str) -> String {
     format!("https://cdn.discordapp.com/icons/{guild_id}/{hash}.webp?size=96")
 }
 
+pub(super) fn guild_banner_url(guild_id: Id, hash: &str) -> String {
+    format!("https://cdn.discordapp.com/banners/{guild_id}/{hash}.webp?size=512")
+}
+
 fn request_image_in(
     images: &mut image_retry::Images,
     requested: &mut HashSet<String>,
@@ -18435,6 +20135,35 @@ fn request_image_in(
     }
 }
 
+fn sync_guild_asset_in(
+    key: String,
+    url: Option<String>,
+    track_untracked: bool,
+    images: &mut image_retry::Images,
+    requested: &mut HashSet<String>,
+    send: impl FnMut(Request),
+) {
+    let tracked = track_untracked
+        || images.remembered_url(&key).is_some()
+        || requested.contains(&key);
+    match url {
+        Some(url) if tracked => {
+            if images.remembered_url(&key) != Some(url.as_str()) {
+                images.retries.forget(&key);
+                requested.remove(&key);
+                request_image_in(images, requested, send, key, url);
+            } else if !images.contains_key(&key) {
+                request_image_in(images, requested, send, key, url);
+            }
+        }
+        Some(_) => {}
+        None => {
+            images.invalidate(&key);
+            requested.remove(&key);
+        }
+    }
+}
+
 fn sync_guild_icon_in(
     guild: Option<&Guild>,
     guild_id: Id,
@@ -18446,21 +20175,53 @@ fn sync_guild_icon_in(
     let url = guild
         .and_then(|known| known.icon.as_deref())
         .map(|hash| guild_icon_url(guild_id, hash));
-    match url {
-        Some(url) => {
-            if images.remembered_url(&key) != Some(url.as_str()) {
-                images.retries.forget(&key);
-                requested.remove(&key);
-                request_image_in(images, requested, send, key, url);
-            } else if !images.contains_key(&key) {
-                request_image_in(images, requested, send, key, url);
-            }
-        }
-        None => {
-            images.invalidate(&key);
-            requested.remove(&key);
-        }
+    sync_guild_asset_in(key, url, true, images, requested, send);
+}
+
+fn sync_guild_banner_in(
+    guild: Option<&Guild>,
+    guild_id: Id,
+    active_guild: Option<Id>,
+    images: &mut image_retry::Images,
+    requested: &mut HashSet<String>,
+    send: impl FnMut(Request),
+) {
+    let key = format!("guild-banner:{guild_id}");
+    let url = guild
+        .and_then(|known| known.banner.as_deref())
+        .map(|hash| guild_banner_url(guild_id, hash));
+    sync_guild_asset_in(
+        key,
+        url,
+        active_guild == Some(guild_id),
+        images,
+        requested,
+        send,
+    );
+}
+
+/// Unwraps `Request::Rest`'s `{"ok", "status", "body"}` envelope (`net.rs`).
+/// Also tolerates raw unwrapped JSON payloads in unit tests.
+pub(super) fn unwrap_rest_response(envelope: &serde_json::Value) -> (bool, &serde_json::Value) {
+    if let Some(ok) = envelope.get("ok").and_then(serde_json::Value::as_bool) {
+        let inner = envelope.get("body").unwrap_or(&serde_json::Value::Null);
+        let status_bad = envelope
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|s| s >= 400);
+        return (ok && !status_bad, inner);
     }
+    let failed = envelope.is_null()
+        || envelope
+            .get("error")
+            .is_some_and(serde_json::Value::is_string)
+        || envelope
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|s| s >= 400)
+        || envelope.get("code").is_some();
+    let inner = envelope.get("body").unwrap_or(envelope);
+    (!failed, inner)
 }
 
 #[cfg(test)]
@@ -18654,6 +20415,82 @@ mod tests {
     }
 
     #[test]
+    fn sync_guild_banner_fetches_updates_and_clears_removed_banner() {
+        let mut stores = dc_state::Stores::default();
+        let mut images = super::image_retry::Images::default();
+        let mut requested = std::collections::HashSet::new();
+        let sync = |stores: &dc_state::Stores,
+                    active_guild: Option<dc_state::Id>,
+                    images: &mut super::image_retry::Images,
+                    requested: &mut std::collections::HashSet<String>| {
+            let mut sent = Vec::new();
+            super::sync_guild_banner_in(stores.guild(555), 555, active_guild, images, requested, |req| {
+                if let super::Request::Image { key, url } = req {
+                    sent.push((key, url));
+                } else {
+                    panic!("unexpected non-Image request");
+                }
+            });
+            sent
+        };
+
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": "ban_v1",
+                "channels": [],
+                "roles": []
+            }),
+        );
+        // Untracked/unopened guild banners are not eagerly fetched on GUILD_CREATE.
+        assert!(sync(&stores, None, &mut images, &mut requested).is_empty());
+
+        // Viewing the guild triggers the fetch for its current banner.
+        assert_eq!(
+            sync(&stores, Some(555), &mut images, &mut requested),
+            vec![(
+                "guild-banner:555".to_owned(),
+                "https://cdn.discordapp.com/banners/555/ban_v1.webp?size=512".to_owned()
+            )]
+        );
+        let ban_v1 = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![2; 32]));
+        images.insert("guild-banner:555".to_owned(), ban_v1);
+
+        // Even after switching away, updating the banner re-fetches because it is tracked.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": "ban_v2"
+            }),
+        );
+        assert_eq!(
+            sync(&stores, None, &mut images, &mut requested),
+            vec![(
+                "guild-banner:555".to_owned(),
+                "https://cdn.discordapp.com/banners/555/ban_v2.webp?size=512".to_owned()
+            )]
+        );
+
+        // Clearing the banner clears cached/remembered state.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({
+                "id": "555",
+                "name": "Banner Guild",
+                "banner": null
+            }),
+        );
+        assert!(sync(&stores, Some(555), &mut images, &mut requested).is_empty());
+        assert!(!requested.contains("guild-banner:555"));
+        assert!(!images.contains_key("guild-banner:555"));
+        assert_eq!(images.remembered_url("guild-banner:555"), None);
+    }
+
+    #[test]
     fn sidebar_width_cap_scales_with_viewport_and_clamps() {
         assert_eq!(super::Root::sidebar_width_cap(0.), 432.);
         assert_eq!(super::Root::sidebar_width_cap(500.), 264.);
@@ -18686,5 +20523,97 @@ mod tests {
             "https://cdn.discordapp.com/attachments/1/2/a.png".to_owned(),
         );
         assert_eq!(sent.len(), 1);
+    }
+
+    #[test]
+    fn unwrap_rest_response_handles_envelopes_and_unwrapped_bodies() {
+        use serde_json::{Value, json};
+
+        let ok_body = json!({"ok": true, "status": 200, "body": {"id": "1"}});
+        assert_eq!(
+            super::unwrap_rest_response(&ok_body),
+            (true, &json!({"id": "1"}))
+        );
+
+        let ok_empty = json!({"ok": true, "status": 200, "body": null});
+        assert_eq!(super::unwrap_rest_response(&ok_empty), (true, &Value::Null));
+
+        let http_err =
+            json!({"ok": false, "status": 400, "body": {"code": 50035, "message": "Invalid"}});
+        assert_eq!(
+            super::unwrap_rest_response(&http_err),
+            (false, &json!({"code": 50035, "message": "Invalid"}))
+        );
+
+        let transport_err = json!({"ok": false, "status": 0, "body": null});
+        assert_eq!(
+            super::unwrap_rest_response(&transport_err),
+            (false, &Value::Null)
+        );
+
+        let refused = json!({"ok": false, "status": 0, "body": null, "refused": true});
+        assert_eq!(super::unwrap_rest_response(&refused), (false, &Value::Null));
+
+        let raw_ok = json!({"id": "1"});
+        assert_eq!(super::unwrap_rest_response(&raw_ok), (true, &raw_ok));
+
+        let raw_code = json!({"code": 50013});
+        assert_eq!(super::unwrap_rest_response(&raw_code), (false, &raw_code));
+
+        let raw_status = json!({"status": 403, "body": {"message": "no"}});
+        assert_eq!(
+            super::unwrap_rest_response(&raw_status),
+            (false, &json!({"message": "no"}))
+        );
+    }
+
+    #[test]
+    fn dm_user_tag_formats_legacy_and_pomelo_usernames() {
+        let pomelo = dc_state::User {
+            username: "itzdovi".to_owned(),
+            discriminator: "0".to_owned(),
+            ..dc_state::User::default()
+        };
+        assert_eq!(super::dm_user_tag(&pomelo), "itzdovi");
+
+        let empty_disc = dc_state::User {
+            username: "itzdovi".to_owned(),
+            discriminator: String::new(),
+            ..dc_state::User::default()
+        };
+        assert_eq!(super::dm_user_tag(&empty_disc), "itzdovi");
+
+        let legacy = dc_state::User {
+            username: "legacy".to_owned(),
+            discriminator: "1234".to_owned(),
+            ..dc_state::User::default()
+        };
+        assert_eq!(super::dm_user_tag(&legacy), "legacy#1234");
+    }
+
+    #[test]
+    fn guild_banner_scroll_dims_banner_and_fades_header() {
+        let top = super::guild_banner_scroll_state(0.0);
+        assert_eq!(top.progress, 0.0);
+        assert_eq!(top.visible_height, 130.0);
+        assert_eq!(top.dim_alpha, 0.0);
+        assert_eq!(top.header_bg_alpha, 0.0);
+
+        let mid = super::guild_banner_scroll_state(40.5);
+        assert!((mid.progress - 0.5).abs() < 0.001);
+        assert!((mid.visible_height - 89.5).abs() < 0.001);
+        assert!((mid.dim_alpha - 0.36).abs() < 0.001);
+        assert!(mid.header_bg_alpha > 0.3 && mid.header_bg_alpha < 0.5);
+
+        let past = super::guild_banner_scroll_state(81.0);
+        assert_eq!(past.progress, 1.0);
+        assert_eq!(past.visible_height, 49.0);
+        assert!((past.dim_alpha - 0.72).abs() < 0.001);
+        assert_eq!(past.header_bg_alpha, 1.0);
+
+        let far = super::guild_banner_scroll_state(200.0);
+        assert_eq!(far.progress, 1.0);
+        assert_eq!(far.visible_height, 0.0);
+        assert_eq!(far.header_bg_alpha, 1.0);
     }
 }

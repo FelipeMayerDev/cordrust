@@ -397,6 +397,9 @@ pub struct Channel {
     pub overwrites: Vec<permissions::Overwrite>,
     /// `user_limit`: 0 is no limit.
     pub user_limit: u64,
+    pub bitrate: u64,
+    pub video_quality_mode: u64,
+    pub rtc_region: Option<String>,
     pub topic: Option<String>,
     /// Slowmode in seconds (`rate_limit_per_user`).
     pub rate_limit_per_user: u64,
@@ -421,6 +424,10 @@ pub struct Channel {
     pub member_list_id: Option<String>,
 }
 
+/// `ChannelFlags.IS_GUILD_RESOURCE_CHANNEL` (module 746080, `1 << 7`).
+pub const IS_GUILD_RESOURCE_CHANNEL: u64 = 1 << 7;
+/// `ChannelFlags.OBFUSCATED` (module 746080 `lx`, `1 << 17`): server-side obfuscation of channels the account cannot view.
+pub const IS_OBFUSCATED: u64 = 1 << 17;
 /// `ChannelFlags.IS_MODERATOR_REPORT_CHANNEL` (module 746080 `lx`, `1 << 19`).
 pub const IS_MODERATOR_REPORT_CHANNEL: u64 = 1 << 19;
 
@@ -490,6 +497,11 @@ impl Channel {
         self.flags & IS_MODERATOR_REPORT_CHANNEL != 0
     }
 
+    /// `channel.isObfuscated()` (module 95701): `ChannelFlags.OBFUSCATED` (`1 << 17`).
+    pub fn is_obfuscated(&self) -> bool {
+        self.flags & IS_OBFUSCATED != 0
+    }
+
     fn from_value(value: &Value) -> Option<Self> {
         Some(Self {
             id: id(&value["id"])?,
@@ -500,6 +512,9 @@ impl Channel {
             last_message_id: id(&value["last_message_id"]),
             overwrites: permissions::Overwrite::list(&value["permission_overwrites"]),
             user_limit: value["user_limit"].as_u64().unwrap_or(0),
+            bitrate: value["bitrate"].as_u64().unwrap_or(64_000),
+            video_quality_mode: value["video_quality_mode"].as_u64().unwrap_or(1),
+            rtc_region: text(&value["rtc_region"]),
             topic: text(&value["topic"]),
             rate_limit_per_user: value["rate_limit_per_user"].as_u64().unwrap_or(0),
             flags: value["flags"].as_u64().unwrap_or(0),
@@ -596,6 +611,11 @@ pub struct Guild {
     pub tag_badge: Option<String>,
 }
 
+fn is_lurking_guild_json(data: &Value) -> bool {
+    !data["unavailable"].as_bool().unwrap_or(false)
+        && data.get("joined_at").is_some_and(Value::is_null)
+}
+
 fn guild_tag_pair(value: &Value) -> (Option<String>, Option<String>) {
     let source = if value["profile"].is_object() {
         &value["profile"]
@@ -644,6 +664,7 @@ pub struct Thread {
     /// `thread_metadata.archive_timestamp` and `last_non_message_activity_timestamp`, in Unix milliseconds.
     pub archive_timestamp_ms: Option<i64>,
     pub last_non_message_activity_ms: Option<i64>,
+    pub rate_limit_per_user: u64,
 }
 
 /// `ThreadMemberFlags` (37411).
@@ -723,6 +744,7 @@ impl Thread {
             last_non_message_activity_ms: thread_list::time_ms(
                 &value["last_non_message_activity_timestamp"],
             ),
+            rate_limit_per_user: value["rate_limit_per_user"].as_u64().unwrap_or(0),
             ..Self::default()
         };
         if value["member"].is_object() {
@@ -1023,6 +1045,9 @@ impl Guild {
             self.name = name;
         }
         self.icon = text(&value["icon"]);
+        if value.get("banner").is_some() {
+            self.banner = text(&value["banner"]);
+        }
         if value.get("splash").is_some() {
             self.splash = text(&value["splash"]);
         }
@@ -1238,6 +1263,8 @@ pub struct Reaction {
     /// The unicode emoji, or a custom emoji's name.
     pub name: String,
     pub emoji_id: Option<Id>,
+    /// Whether this custom emoji is animated (`emoji.animated`).
+    pub animated: bool,
     /// Plain reactions (`count_details.normal`, as module 432005 reads the message).
     pub count: u64,
     pub me: bool,
@@ -1255,6 +1282,7 @@ impl Reaction {
         Some(Self {
             name: text(&value["emoji"]["name"])?,
             emoji_id: id(&value["emoji"]["id"]),
+            animated: value["emoji"]["animated"].as_bool().unwrap_or(false),
             count: details["normal"].as_u64().unwrap_or(total),
             me: value["me"].as_bool().unwrap_or(false),
             burst_count: details["burst"].as_u64().unwrap_or(0),
@@ -2846,7 +2874,10 @@ impl Stores {
                             self.read_states.latest.insert(channel.id, latest);
                         }
                     }
-                    if data.get("joined_at").is_some_and(Value::is_null) {
+                    if is_lurking_guild_json(data)
+                        || (data.get("joined_at").is_none()
+                            && self.lurking_guilds.contains(&guild.id))
+                    {
                         self.lurking_guilds.insert(guild.id);
                     } else {
                         self.lurking_guilds.remove(&guild.id);
@@ -2958,6 +2989,21 @@ impl Stores {
                     }
                 }
             }
+            "GUILD_MEMBER_ADD" => {
+                let me = self.current_user.as_ref().map(|user| user.id);
+                if me.is_some()
+                    && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
+                    && let Some(guild_id) = id(&data["guild_id"])
+                {
+                    if let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild_id) {
+                        guild.set_my_member(data);
+                    }
+                    self.my_members_by_guild.insert(guild_id, data.clone());
+                    if data["joined_at"].is_string() {
+                        self.mark_guild_joined(guild_id);
+                    }
+                }
+            }
             "GUILD_MEMBER_UPDATE" => {
                 if let Some(guild) = id(&data["guild_id"]) {
                     self.member_lists.member_updated(guild, data);
@@ -2965,13 +3011,13 @@ impl Stores {
                 let me = self.current_user.as_ref().map(|user| user.id);
                 if me.is_some()
                     && (id(&data["user"]["id"]) == me || id(&data["user_id"]) == me)
-                    && let Some(guild) = id(&data["guild_id"])
-                        .and_then(|guild| self.guilds.iter_mut().find(|known| known.id == guild))
+                    && let Some(guild_id) = id(&data["guild_id"])
+                    && let Some(guild) = self.guilds.iter_mut().find(|known| known.id == guild_id)
                 {
                     guild.set_my_member(data);
-                    self.my_members_by_guild.insert(guild.id, data.clone());
+                    self.my_members_by_guild.insert(guild_id, data.clone());
                     if data["joined_at"].is_string() {
-                        self.lurking_guilds.remove(&guild.id);
+                        self.mark_guild_joined(guild_id);
                     }
                 }
             }
@@ -4046,7 +4092,7 @@ impl Stores {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|guild| guild.get("joined_at").is_some_and(Value::is_null))
+            .filter(|guild| is_lurking_guild_json(guild))
             .filter_map(|guild| id(&guild["id"]))
             .collect();
         // A stub has no channels, so `Guild::from_value` skipped it; GUILD_CREATE fills it in later.
@@ -4131,6 +4177,20 @@ impl Stores {
         unread::guild_counts(self, guild, chrono::Utc::now()).unread
     }
 
+    /// Marks a guild as actively lurking (previewed from Discovery) and keeps it off the rail.
+    pub fn mark_guild_lurking(&mut self, guild: Id) {
+        if self.lurking_guilds.insert(guild) {
+            self.sort_guilds();
+        }
+    }
+
+    /// Promotes a lurked guild to a joined guild and places it onto the rail.
+    pub fn mark_guild_joined(&mut self, guild: Id) {
+        if self.lurking_guilds.remove(&guild) {
+            self.sort_guilds();
+        }
+    }
+
     /// The order from the settings proto. Guilds it does not list yet go on top, newest first. The folders are
     /// rebuilt from the same settings (`SortedGuildStore` `N`).
     fn sort_guilds(&mut self) {
@@ -4160,8 +4220,18 @@ impl Stores {
                 .flat_map(|entry| entry.guild_ids.iter().copied())
                 .collect()
         };
-        let mut known: Vec<Id> = self.guilds.iter().map(|guild| guild.id).collect();
-        known.extend(self.unavailable_guilds.iter().copied());
+        let mut known: Vec<Id> = self
+            .guilds
+            .iter()
+            .filter(|guild| !self.lurking_guilds.contains(&guild.id))
+            .map(|guild| guild.id)
+            .collect();
+        known.extend(
+            self.unavailable_guilds
+                .iter()
+                .copied()
+                .filter(|id| !self.lurking_guilds.contains(id)),
+        );
         let unlisted: Vec<Id> = known
             .iter()
             .copied()
@@ -4255,7 +4325,12 @@ impl Stores {
                 ..settings::GuildFolderEntry::default()
             })
             .collect();
-        let known: Vec<Id> = self.guilds.iter().map(|guild| guild.id).collect();
+        let known: Vec<Id> = self
+            .guilds
+            .iter()
+            .filter(|guild| !self.lurking_guilds.contains(&guild.id))
+            .map(|guild| guild.id)
+            .collect();
         self.folders.rebuild(&entries, &[], &known, &[]);
     }
 
@@ -4284,6 +4359,7 @@ impl Stores {
             return;
         };
         let emoji_id = id(&data["emoji"]["id"]);
+        let animated = data["emoji"]["animated"].as_bool().unwrap_or(false);
         // A super reaction (`burst`, or `type: 1`) counts apart from the plain ones (module 383233).
         let burst = data["burst"].as_bool().unwrap_or(false) || data["type"].as_u64() == Some(1);
         let found = message
@@ -4293,6 +4369,9 @@ impl Stores {
         match (found, change > 0) {
             (Some(index), _) => {
                 let reaction = &mut message.reactions[index];
+                if animated {
+                    reaction.animated = true;
+                }
                 let (count, me) = if burst {
                     (&mut reaction.burst_count, &mut reaction.me_burst)
                 } else {
@@ -4316,6 +4395,7 @@ impl Stores {
                 Reaction {
                     name,
                     emoji_id,
+                    animated,
                     burst_count: 1,
                     me_burst: mine,
                     burst_colors: burst_colors(&data["burst_colors"]),
@@ -4325,6 +4405,7 @@ impl Stores {
                 Reaction {
                     name,
                     emoji_id,
+                    animated,
                     count: 1,
                     me: mine,
                     ..Reaction::default()
@@ -5263,6 +5344,35 @@ mod tests {
         assert_eq!(guild.features, ["MEMBER_VERIFICATION_GATE_ENABLED"]);
         assert_eq!(guild.premium_tier, 2);
         assert_eq!(guild.channels.len(), 1);
+    }
+
+    #[test]
+    fn guild_update_sets_preserves_and_clears_banner() {
+        let mut stores = super::Stores::default();
+        stores.dispatch(
+            "GUILD_CREATE",
+            &serde_json::json!({"id": "5", "name": "old", "banner": "b1", "channels": []}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b1"));
+
+        // Omitting `banner` on GUILD_UPDATE keeps the existing banner hash intact.
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed"}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b1"));
+
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed", "banner": "b2"}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner.as_deref(), Some("b2"));
+
+        stores.dispatch(
+            "GUILD_UPDATE",
+            &serde_json::json!({"id": "5", "name": "renamed", "banner": null}),
+        );
+        assert_eq!(stores.guild(5).unwrap().banner, None);
     }
 
     use super::*;
@@ -6355,6 +6465,31 @@ mod tests {
     }
 
     #[test]
+    fn reaction_parses_custom_animated_emoji() {
+        let mut value = message("5", "x");
+        value["reactions"] = json!([
+            {"emoji": {"id": "123", "name": "party", "animated": true}, "count": 1, "me": false},
+            {"emoji": {"id": "456", "name": "pepe"}, "count": 2, "me": true}
+        ]);
+        let parsed = super::Message::from_value(&value).expect("message parses");
+        assert!(parsed.reactions[0].animated);
+        assert!(!parsed.reactions[1].animated);
+
+        let mut stores = Stores::default();
+        stores.dispatch("MESSAGE_CREATE", &message("5", "x"));
+        stores.dispatch(
+            "MESSAGE_REACTION_ADD",
+            &json!({
+                "channel_id": "23",
+                "message_id": "5",
+                "user_id": "99",
+                "emoji": {"id": "789", "name": "wave", "animated": true}
+            }),
+        );
+        assert!(stores.messages[&23][0].reactions[0].animated);
+    }
+
+    #[test]
     fn super_reactions_count_apart_from_plain_ones() {
         let mut stores = Stores {
             current_user: Some(User {
@@ -7254,5 +7389,72 @@ mod tests {
         assert_eq!(stores.private_channels.len(), 1);
         assert_eq!(stores.private_channels[0].id, 900);
         assert_eq!(stores.private_channels[0].last_message_id, 1100);
+    }
+
+    #[test]
+    fn thread_from_value_reads_rate_limit_per_user() {
+        let with_rate = Thread::from_value(&json!({
+            "id": "55",
+            "parent_id": "10",
+            "type": 11,
+            "name": "Slow post",
+            "rate_limit_per_user": 15
+        }))
+        .expect("thread parses");
+        assert_eq!(with_rate.rate_limit_per_user, 15);
+
+        let without_rate = Thread::from_value(&json!({
+            "id": "56",
+            "parent_id": "10",
+            "type": 11,
+            "name": "Normal post"
+        }))
+        .expect("thread parses without slowmode");
+        assert_eq!(without_rate.rate_limit_per_user, 0);
+    }
+
+    #[test]
+    fn lurking_guilds_are_hidden_from_rail_until_joined() {
+        let mut stores = Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({
+                "user": {"id": "1", "username": "me"},
+                "guilds": [{
+                    "id": "10",
+                    "properties": {"name": "Joined"},
+                    "channels": [{"id": "100", "name": "general", "type": 0}],
+                    "roles": []
+                }],
+                "private_channels": []
+            }),
+        );
+        // Lurk guild arrives via GUILD_CREATE with joined_at: null.
+        stores.dispatch(
+            "GUILD_CREATE",
+            &json!({
+                "id": "20",
+                "joined_at": null,
+                "properties": {"name": "Previewed"},
+                "channels": [{"id": "200", "name": "welcome", "type": 0}],
+                "roles": []
+            }),
+        );
+        assert!(stores.lurking_guilds.contains(&20));
+        assert!(stores.guilds.iter().any(|g| g.id == 20));
+        assert!(stores.folders.flattened().contains(&10));
+        assert!(!stores.folders.flattened().contains(&20));
+
+        // GUILD_MEMBER_ADD for the current user promotes the server onto the rail.
+        stores.dispatch(
+            "GUILD_MEMBER_ADD",
+            &json!({
+                "guild_id": "20",
+                "user": {"id": "1", "username": "me"},
+                "joined_at": "2026-12-01T12:00:00Z"
+            }),
+        );
+        assert!(!stores.lurking_guilds.contains(&20));
+        assert!(stores.folders.flattened().contains(&20));
     }
 }

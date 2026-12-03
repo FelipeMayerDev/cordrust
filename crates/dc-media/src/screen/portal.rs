@@ -1,322 +1,407 @@
-//! The screen capture on Linux: the desktop portal's ScreenCast (the compositor's own picker —
-//! xdg-desktop-portal-hyprland on this machine) hands a PipeWire stream of the display or window
-//! the user picked, and the stream's frames arrive BGRA at the source's own size, on the same
-//! contract the Windows Graphics Capture keeps (`start` with `want`/`deliver`, `refresh`). The
-//! encode loop these frames feed is `worker.rs`'s own, untouched.
-//!
-//! The soundshare is `audio.rs`'s PipeWire capture (everything but this process tree: the portal
-//! names no window, so there is no pid to follow). The cursor is not drawn over the picture (the portal's
-//! cursor metadata is not composited here — GAP). The user's pick happens in the portal dialog at
-//! the moment the share starts: the `SourceId` the caller passes is carried only for the shape of
-//! the API, since the Windows picker has no Linux counterpart.
-#![allow(unsafe_code)]
+//! The ScreenCast desktop portal: the desktop's own picker chooses a screen or a window, and the approved stream comes
+//! back as a PipeWire node behind a remote only this session may open. Never enumerates other apps. Adapted from
+//! Serein's `screen/portal_linux.rs` (`crates/discord-voice`, MIT OR Apache-2.0), on zbus's async-io runtime instead
+//! of tokio.
 
-use crate::{Error, Result};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use futures_util::{FutureExt as _, StreamExt as _};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, Proxy,
+    proxy::CacheProperties,
+    zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value},
+};
 
-use super::SourceId;
-use pipewire as pw;
+const DESTINATION: &str = "org.freedesktop.portal.Desktop";
+const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+pub(super) const UNAVAILABLE: &str = "Screen sharing needs a working ScreenCast desktop portal";
+const INVALID: &str = "The screen sharing portal returned an invalid response";
+pub(super) const CANCELLED: &str = "Screen sharing was cancelled";
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the desktop's picker may stay open.
+pub(super) const PICKER_TIMEOUT: Duration = Duration::from_secs(180);
+const RESPONSE_BYTES: usize = 64 * 1024;
 
-/// The picture the capture hands over: BGRA, at the shared source's own size.
-pub(crate) struct Frame {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-    /// When the compositor handed the buffer over: its RTP timestamp, so the encode time does not
-    /// jitter the viewers' playout.
-    pub at: Instant,
+/// `SelectSources` source types.
+pub(super) const MONITOR: u32 = 1;
+pub(super) const WINDOW: u32 = 2;
+
+type Properties = HashMap<String, OwnedValue>;
+
+pub(super) struct Portal {
+    connection: Connection,
+    closed: MessageStream,
+    closed_seen: bool,
+    owner: String,
+    session: OwnedObjectPath,
+    pub(super) node_id: u32,
+    pub(super) pipewire_serial: Option<u64>,
 }
 
-/// What a share does about a source that stopped delivering frames. The Linux capture has no way
-/// to repaint a window or to reset a pool, so nothing is proposed: a still screen simply stops
-/// delivering, and the encode loop's idle repeat keeps the viewers' stream alive over it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stale {
-    Repaint,
-    Reset,
-}
+impl Portal {
+    /// Opens a session and shows the desktop's picker for `types` (a mix of [`MONITOR`] and [`WINDOW`]); returns once
+    /// the user chose. `stop` cancels a picker that is still open.
+    pub(super) async fn open(
+        types: u32,
+        cursor: bool,
+        stop: &AtomicBool,
+    ) -> Result<Self, &'static str> {
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED);
+        }
+        // A connection of this capture's own: disconnecting revokes the session, even one whose handle never came back.
+        let builder = zbus::connection::Builder::session()
+            .map_err(|_| UNAVAILABLE)?
+            .method_timeout(CALL_TIMEOUT);
+        let connection = wait(builder.build(), stop, CALL_TIMEOUT)
+            .await?
+            .map_err(|_| UNAVAILABLE)?;
+        match Self::start(&connection, types, cursor, stop).await {
+            Ok(portal) => Ok(portal),
+            Err(error) => {
+                let _ = wait(
+                    connection.close(),
+                    &AtomicBool::new(false),
+                    Duration::from_secs(1),
+                )
+                .await;
+                Err(error)
+            }
+        }
+    }
 
-pub(crate) fn stale_step(_since_fresh: Duration, _taken: u32) -> Option<Stale> {
-    None
-}
-
-/// Running capture; dropping it stops the portal's stream and joins its thread.
-pub(crate) struct Capture {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Capture {
-    /// Starts the share: the portal asks what to share (the dialog is the compositor's own), and
-    /// the PipeWire stream feeds `deliver` with each frame the pacing gate admits. `cancel`
-    /// abandons a pending dialog on Windows; here the dialog's own cancel fails the request, so
-    /// the flag is carried only for the shape of the API.
-    pub(crate) fn start(
-        _source: SourceId,
-        _cursor: bool,
-        _fps: u32,
-        _cancel: &AtomicBool,
-        want: impl Fn() -> bool + Send + Sync + 'static,
-        deliver: impl FnMut(Frame) + Send + 'static,
-        on_closed: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let on_closed = Arc::new(on_closed);
-        let thread = std::thread::Builder::new()
-            .name("dc-media-screen-portal".into())
-            .spawn(move || {
-                let _unthrottled = crate::throttle::Guard::acquire();
-                if run(thread_stop.clone(), want, deliver, on_closed.clone()).is_err() {
-                    thread_stop.store(true, Ordering::Release);
-                    on_closed();
-                }
-            })
-            .map_err(|_| Error::unavailable("Screen capture worker could not start"))?;
-        Ok(Self {
+    async fn start(
+        connection: &Connection,
+        wanted: u32,
+        cursor: bool,
+        stop: &AtomicBool,
+    ) -> Result<Self, &'static str> {
+        let initial = proxy(connection, DESTINATION, DESKTOP, SCREENCAST).await?;
+        let available: u32 = wait(
+            initial.get_property("AvailableSourceTypes"),
             stop,
-            thread: Some(thread),
-        })
-    }
-
-    /// Whether the capture thread has ended (a failure, since only dropping stops it).
-    pub(crate) fn finished(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_none_or(std::thread::JoinHandle::is_finished)
-    }
-
-    pub(crate) fn pump_events(&self) {
-        // The capture thread runs its own PipeWire event loop.
-    }
-
-    pub(crate) fn is_source_alive(&self) -> bool {
-        !self.stop.load(Ordering::Acquire) && !self.finished()
-    }
-
-    pub(crate) fn refresh(&self, _step: Stale) -> bool {
-        // Reopening the portal would ask the user to pick a source again.
-        self.is_source_alive()
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// The portal's session: a file descriptor to the PipeWire remote it opened for us, and the id of
-/// the node streaming what the user picked.
-fn portal_stream() -> Result<(std::os::fd::OwnedFd, u32)> {
-    use ashpd::desktop::{PersistMode, screencast::{CursorMode, Screencast, SourceType}};
-    let dialog = |what: &str, error: String| {
-        tracing::debug!("screen portal: {what}: {error}");
-        Error::unavailable(format!("{what}"))
-    };
-    runtime().block_on(async {
-        let screencast =
-            Screencast::new().await.map_err(|e| dialog("the screen portal is unreachable", e.to_string()))?;
-        let session =
-            screencast.create_session().await.map_err(|e| dialog("the portal session failed", e.to_string()))?;
-        screencast
-            .select_sources(
-                &session,
-                CursorMode::Metadata,
-                SourceType::Monitor | SourceType::Window,
-                false,
-                None,
-                PersistMode::DoNot,
-            )
-            .await
-            .map_err(|e| dialog("the portal sources failed", e.to_string()))?;
-        // The compositor's picker: this is where the user chooses, and a cancel arrives here.
-        let response = screencast
-            .start(&session, None)
-            .await
-            .map_err(|e| dialog("the screen was not shared", e.to_string()))?
-            .response()
-            .map_err(|e| dialog("the screen was not shared", e.to_string()))?;
-        let node = response
-            .streams()
-            .first()
-            .map(|stream| stream.pipe_wire_node_id())
-            .ok_or_else(|| dialog("the screen was not shared", "no stream came back".into()))?;
-        let fd = screencast
-            .open_pipe_wire_remote(&session)
-            .await
-            .map_err(|e| dialog("the portal remote failed", e.to_string()))?;
-        Ok((fd, node))
-    })
-}
-
-/// A tokio runtime only as wide as the portal session needs.
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the portal's runtime could not start")
-}
-
-fn run(
-    stop: Arc<AtomicBool>,
-    want: impl Fn() -> bool + Send + Sync + 'static,
-    mut deliver: impl FnMut(Frame) + Send + 'static,
-    on_closed: Arc<impl Fn() + Send + Sync>,
-) -> Result<()> {
-    pw::init();
-    let (fd, node) = portal_stream()?;
-    let mainloop = pw::main_loop::MainLoopRc::new(None)
-        .map_err(|e| Error::unavailable(format!("the PipeWire loop did not start: {e}")))?;
-    let context = pw::context::ContextRc::new(&mainloop, None)
-        .map_err(|e| Error::unavailable(format!("the PipeWire context did not start: {e}")))?;
-    let core = context
-        .connect_fd_rc(fd, None)
-        .map_err(|e| Error::unavailable(format!("the PipeWire remote refused the portal: {e}")))?;
-    let stream = pw::stream::StreamBox::new(
-        &core,
-        "gravecord-screen",
-        pw::properties::properties! {
-            *pw::keys::MEDIA_TYPE => "Video",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Screen",
-            *pw::keys::NODE_NAME => "gravecord-screen",
-        },
-    )
-    .map_err(|e| Error::unavailable(format!("the PipeWire stream did not open: {e}")))?;
-
-    // What the negotiation told us about the stream: its size, for the frames' shape.
-    let size = Arc::new(std::sync::Mutex::new((0u32, 0u32)));
-
-    let listener = stream
-        .add_local_listener_with_user_data(size)
-        .param_changed(|_, size, id, param| {
-            let Some(param) = param else { return };
-            if id != pw::spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            let Ok((media_type, media_subtype)) =
-                pw::spa::param::format_utils::parse_format(param)
-            else {
-                return;
-            };
-            if media_type != pw::spa::param::format::MediaType::Video
-                || media_subtype != pw::spa::param::format::MediaSubtype::Raw
-            {
-                return;
-            }
-            let mut info = pw::spa::param::video::VideoInfoRaw::default();
-            info.parse(param).expect("the negotiated format is a video format");
-            *size.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                (info.size().width, info.size().height);
-        })
-        .process(move |stream, size| {
-            if !want() {
-                return;
-            }
-            let Some(mut buffer) = stream.dequeue_buffer() else {
-                return;
-            };
-            let datas = buffer.datas_mut();
-            let Some(data) = datas.first_mut() else {
-                return;
-            };
-            let (width, height) =
-                *size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if width == 0 || height == 0 {
-                return;
-            }
-            let Some(bytes) = data.data() else {
-                return;
-            };
-            let expected = width as usize * height as usize * 4;
-            let len = bytes.len().min(expected);
-            if len < expected {
-                // A stride over the frame's width is welcome; less than a frame is not a picture.
-                return;
-            }
-            deliver(Frame {
-                width,
-                height,
-                data: bytes[..expected].to_vec(),
-                at: Instant::now(),
-            });
-        })
-        .register()
-        .map_err(|e| Error::unavailable(format!("the PipeWire stream did not register: {e}")))?;
-
-    // The portal streams raw video; BGRA is the byte order the encode loop converts from (BGRx is
-    // byte-identical for that purpose). The size is left open: the source's own comes in the
-    // negotiation, and the letterbox fits it to the share's shape.
-    let obj = pw::spa::pod::object!(
-        pw::spa::utils::SpaTypes::ObjectParamFormat,
-        pw::spa::param::ParamType::EnumFormat,
-        pw::spa::pod::property!(
-            pw::spa::param::format::FormatProperties::MediaType,
-            Id,
-            pw::spa::param::format::MediaType::Video
-        ),
-        pw::spa::pod::property!(
-            pw::spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            pw::spa::param::format::MediaSubtype::Raw
-        ),
-        pw::spa::pod::property!(
-            pw::spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            pw::spa::param::video::VideoFormat::BGRA,
-            pw::spa::param::video::VideoFormat::BGRA,
-            pw::spa::param::video::VideoFormat::BGRx,
-        ),
-        pw::spa::pod::property!(
-            pw::spa::param::format::FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            pw::spa::utils::Fraction { num: 60, denom: 1 },
-            pw::spa::utils::Fraction { num: 0, denom: 1 },
-            pw::spa::utils::Fraction { num: 240, denom: 1 }
-        ),
-    );
-    let values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &pw::spa::pod::Value::Object(obj),
-    )
-    .map_err(|_| Error::unavailable("the PipeWire format could not be built"))?
-    .0
-    .into_inner();
-    let mut params = [pw::spa::pod::Pod::from_bytes(&values)
-        .ok_or_else(|| Error::unavailable("the PipeWire format could not be built"))?];
-
-    stream
-        .connect(
-            pw::spa::utils::Direction::Input,
-            Some(node),
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
+            CALL_TIMEOUT,
         )
-        .map_err(|e| Error::unavailable(format!("the PipeWire stream did not connect: {e}")))?;
-    drop(listener);
-
-    // The loop runs until the share is dropped; a timer inside it watches the flag and quits.
-    let stop_watch = stop;
-    let quitter = mainloop.clone();
-    let timer = mainloop.loop_().add_timer(move |_| {
-        if stop_watch.load(Ordering::Acquire) {
-            quitter.quit();
+        .await?
+        .map_err(|_| UNAVAILABLE)?;
+        // A desktop that cannot pick only windows (or only screens) offers what it has rather than nothing.
+        let types = if available & wanted != 0 {
+            available & wanted
+        } else {
+            available & (MONITOR | WINDOW)
+        };
+        if types == 0 {
+            return Err("The desktop portal cannot share a screen or a window");
         }
-    });
-    timer.update_timer(Some(Duration::from_millis(50)), Some(Duration::from_millis(50)));
-    mainloop.run();
-    let _ = on_closed;
-    Ok(())
+        let modes: u32 = wait(
+            initial.get_property("AvailableCursorModes"),
+            stop,
+            CALL_TIMEOUT,
+        )
+        .await?
+        .unwrap_or(1);
+
+        // Pin the service's unique owner: a well-known sender match alone cannot authenticate an unsolicited unicast
+        // signal. Reading the property above activated the portal.
+        let dbus = proxy(
+            connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await?;
+        let owner: String = wait(
+            dbus.call("GetNameOwner", &(DESTINATION,)),
+            stop,
+            CALL_TIMEOUT,
+        )
+        .await?
+        .map_err(|_| UNAVAILABLE)?;
+        let portal = proxy(connection, &owner, DESKTOP, SCREENCAST).await?;
+        let sender = connection.unique_name().ok_or(UNAVAILABLE)?.as_str()[1..].replace('.', "_");
+        static TOKENS: AtomicU64 = AtomicU64::new(0);
+        let token = format!("gravecord{}", TOKENS.fetch_add(1, Ordering::Relaxed));
+        let session = OwnedObjectPath::try_from(format!(
+            "/org/freedesktop/portal/desktop/session/{sender}/{token}"
+        ))
+        .map_err(|_| INVALID)?;
+        let closed = signals(
+            connection,
+            &owner,
+            session.as_str(),
+            SESSION,
+            "Closed",
+            stop,
+        )
+        .await?;
+        let create = format!("{token}_create");
+        let options = HashMap::from([
+            ("handle_token", Value::from(create.as_str())),
+            ("session_handle_token", Value::from(token.as_str())),
+        ]);
+        let response = request(
+            connection,
+            &owner,
+            &sender,
+            &create,
+            stop,
+            CALL_TIMEOUT,
+            portal.call_method("CreateSession", &options),
+        )
+        .await?;
+        // The specification gives session_handle as a string.
+        let returned = response
+            .get("session_handle")
+            .and_then(|value| <&str>::try_from(value).ok());
+        if returned != Some(session.as_str()) {
+            return Err(INVALID);
+        }
+
+        let cursor_mode = if cursor && modes & 2 != 0 { 2u32 } else { 1u32 };
+        if modes & cursor_mode == 0 {
+            return Err("The desktop portal cannot provide the requested cursor mode");
+        }
+        let select = format!("{token}_select");
+        let options = HashMap::from([
+            ("handle_token", Value::from(select.as_str())),
+            ("types", Value::from(types)),
+            ("multiple", Value::from(false)),
+            ("cursor_mode", Value::from(cursor_mode)),
+            ("persist_mode", Value::from(0u32)),
+        ]);
+        request(
+            connection,
+            &owner,
+            &sender,
+            &select,
+            stop,
+            CALL_TIMEOUT,
+            portal.call_method("SelectSources", &(&session, &options)),
+        )
+        .await?;
+        let begin = format!("{token}_start");
+        let options = HashMap::from([("handle_token", Value::from(begin.as_str()))]);
+        let mut response = request(
+            connection,
+            &owner,
+            &sender,
+            &begin,
+            stop,
+            PICKER_TIMEOUT,
+            portal.call_method("Start", &(&session, "", &options)),
+        )
+        .await?;
+        let streams: Vec<(u32, Properties)> = response
+            .remove("streams")
+            .ok_or(INVALID)?
+            .try_into()
+            .map_err(|_| INVALID)?;
+        if streams.len() != 1 || streams[0].0 == 0 {
+            return Err(INVALID);
+        }
+        let node_id = streams[0].0;
+        let pipewire_serial = streams[0]
+            .1
+            .get("pipewire-serial")
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| INVALID)?;
+        drop(portal);
+        let mut result = Self {
+            connection: connection.clone(),
+            closed,
+            closed_seen: false,
+            owner,
+            session,
+            node_id,
+            pipewire_serial,
+        };
+        if result.is_closed() {
+            return Err("The desktop stopped screen sharing");
+        }
+        Ok(result)
+    }
+
+    /// The PipeWire connection the approved stream is read through.
+    pub(super) async fn open_remote(&self, stop: &AtomicBool) -> Result<OwnedFd, &'static str> {
+        let portal = proxy(&self.connection, &self.owner, DESKTOP, SCREENCAST).await?;
+        let options: HashMap<&str, Value<'_>> = HashMap::new();
+        let message = wait(
+            portal.call_method("OpenPipeWireRemote", &(&self.session, &options)),
+            stop,
+            CALL_TIMEOUT,
+        )
+        .await?
+        .map_err(|_| UNAVAILABLE)?;
+        if message.body().len() > RESPONSE_BYTES {
+            return Err(INVALID);
+        }
+        message.body().deserialize().map_err(|_| INVALID)
+    }
+
+    /// Whether the desktop ended the session (its indicator's stop button, or the portal going away).
+    pub(super) fn is_closed(&mut self) -> bool {
+        self.closed_seen |= self.closed.next().now_or_never().is_some();
+        self.closed_seen
+    }
+}
+
+impl Drop for Portal {
+    fn drop(&mut self) {
+        // Ending the session takes the desktop's sharing indicator down at once; the connection closes with the last
+        // clone either way.
+        let connection = self.connection.clone();
+        let owner = self.owner.clone();
+        let session = self.session.clone();
+        let _ = std::thread::Builder::new()
+            .name("dc-media-portal-close".into())
+            .spawn(move || {
+                zbus::block_on(async move {
+                    close_object(&connection, &owner, session.as_str(), SESSION).await;
+                    let _ = wait(
+                        connection.close(),
+                        &AtomicBool::new(false),
+                        Duration::from_secs(1),
+                    )
+                    .await;
+                });
+            });
+    }
+}
+
+async fn proxy<'a>(
+    connection: &Connection,
+    destination: &'a str,
+    path: &'a str,
+    interface: &'a str,
+) -> Result<Proxy<'a>, &'static str> {
+    zbus::proxy::Builder::new(connection)
+        .destination(destination)
+        .map_err(|_| INVALID)?
+        .path(path)
+        .map_err(|_| INVALID)?
+        .interface(interface)
+        .map_err(|_| INVALID)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(|_| UNAVAILABLE)
+}
+
+async fn signals(
+    connection: &Connection,
+    owner: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    stop: &AtomicBool,
+) -> Result<MessageStream, &'static str> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(owner)
+        .map_err(|_| INVALID)?
+        .path(path)
+        .map_err(|_| INVALID)?
+        .interface(interface)
+        .map_err(|_| INVALID)?
+        .member(member)
+        .map_err(|_| INVALID)?
+        .build();
+    wait(
+        MessageStream::for_match_rule(rule, connection, Some(1)),
+        stop,
+        CALL_TIMEOUT,
+    )
+    .await?
+    .map_err(|_| UNAVAILABLE)
+}
+
+async fn request(
+    connection: &Connection,
+    owner: &str,
+    sender: &str,
+    token: &str,
+    stop: &AtomicBool,
+    timeout: Duration,
+    call: impl Future<Output = zbus::Result<Message>>,
+) -> Result<Properties, &'static str> {
+    let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    // Subscribed before the call, so an immediate response is kept.
+    let mut responses = signals(connection, owner, &path, REQUEST, "Response", stop).await?;
+    let result = wait(
+        async {
+            let reply = call.await.map_err(|_| UNAVAILABLE)?;
+            if reply.body().len() > RESPONSE_BYTES {
+                return Err(INVALID);
+            }
+            let returned: OwnedObjectPath = reply.body().deserialize().map_err(|_| INVALID)?;
+            if returned.as_str() != path {
+                return Err(INVALID);
+            }
+            let response = responses
+                .next()
+                .await
+                .ok_or(UNAVAILABLE)?
+                .map_err(|_| UNAVAILABLE)?;
+            if response.body().len() > RESPONSE_BYTES {
+                return Err(INVALID);
+            }
+            let (status, properties): (u32, Properties) =
+                response.body().deserialize().map_err(|_| INVALID)?;
+            match status {
+                0 => Ok(properties),
+                1 => Err(CANCELLED),
+                _ => Err("The desktop could not start screen sharing"),
+            }
+        },
+        stop,
+        timeout,
+    )
+    .await
+    .and_then(|result| result);
+    if result.is_err() {
+        close_object(connection, owner, &path, REQUEST).await;
+    }
+    result
+}
+
+async fn close_object(connection: &Connection, owner: &str, path: &str, interface: &str) {
+    let _ = wait(
+        connection.call_method(Some(owner), path, Some(interface), "Close", &()),
+        &AtomicBool::new(false),
+        Duration::from_millis(500),
+    )
+    .await;
+}
+
+/// `future`, unless `stop` is set first or `timeout` passes.
+async fn wait<T>(
+    future: impl Future<Output = T>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<T, &'static str> {
+    let deadline = Instant::now() + timeout;
+    let mut future = std::pin::pin!(future);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED);
+        }
+        if Instant::now() >= deadline {
+            return Err("The screen sharing portal timed out");
+        }
+        let tick = async {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            None
+        };
+        if let Some(value) =
+            futures_lite::future::or(async { Some(future.as_mut().await) }, tick).await
+        {
+            return Ok(value);
+        }
+    }
 }

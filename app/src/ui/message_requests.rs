@@ -884,6 +884,7 @@ impl Root {
                 .when(
                     preview.message.is_some() || !(preview.loaded || preview.error),
                     |this| {
+                        let report_msg = preview.message.clone();
                         this.child(
                             small_button(
                                 "mr-report",
@@ -891,7 +892,12 @@ impl Root {
                                 Tone::CriticalPrimary,
                                 preview.message.is_some(),
                             )
-                            .on_click(cx.listener(move |_, _, _, cx| cx.stop_propagation())),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(message) = report_msg.as_ref() {
+                                    this.open_report_message(message, true, window, cx);
+                                }
+                            })),
                         )
                     },
                 )
@@ -1112,6 +1118,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let spam = self.stores.is_spam_request(channel);
+        let system_dm = self
+            .current_dm()
+            .is_some_and(|dm| self.stores.is_system_dm(dm));
         let user = self
             .current_dm()
             .and_then(|dm| self.stores.dm_recipient(dm))
@@ -1159,22 +1168,37 @@ impl Root {
                 if picture.is_none() {
                     self.want_image(key, url, cx);
                 }
-                this.child(
-                    div()
-                        .ml(px(1.))
-                        .relative()
-                        .size(px(20.))
-                        .flex_none()
-                        .children(picture.map(|picture| img(picture).size(px(20.)).rounded_full()))
-                        .child(super::status_dot_small(
-                            &presence,
-                            "--background-base-lower",
-                        )),
-                )
+                let user_id = user.id;
+                let avatar = div()
+                    .relative()
+                    .size(px(20.))
+                    .children(picture.map(|picture| img(picture).size(px(20.)).rounded_full()))
+                    .child(super::status_dot_small(
+                        &presence,
+                        "--background-base-lower",
+                    ));
+                let trigger = if system_dm {
+                    avatar.id("mr-header-avatar-static").ml(px(1.)).flex_none()
+                } else {
+                    self.with_tip(
+                        "mr-header-avatar",
+                        super::tooltip::Tip::body(
+                            super::tooltip::Body::Text(super::dm_user_tag(&user).into()),
+                            super::tooltip::Side::Bottom,
+                        ),
+                        avatar,
+                        cx,
+                    )
+                    .ml(px(1.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_full_profile(user_id, window, cx);
+                    }))
+                };
+                this.child(trigger)
             })
-            .child(
-                div()
-                    .ml(px(8.))
+            .child({
+                let text_el = div()
                     .min_w(px(0.))
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -1183,8 +1207,32 @@ impl Root {
                     .line_height(px(20.))
                     .font_weight(FontWeight(500.))
                     .text_color(color("--text-strong"))
-                    .child(name),
-            )
+                    .child(name);
+                if let Some(user) = user.as_ref().filter(|_| !system_dm) {
+                    let user_id = user.id;
+                    let mut tip = self
+                        .with_tip(
+                            "mr-header-title",
+                            super::tooltip::Tip::body(
+                                super::tooltip::Body::Text(super::dm_user_tag(user).into()),
+                                super::tooltip::Side::Bottom,
+                            ),
+                            text_el,
+                            cx,
+                        )
+                        .ml(px(8.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_full_profile(user_id, window, cx);
+                        }));
+                    tip.style().flex_shrink = Some(1.);
+                    tip.into_any_element()
+                } else {
+                    text_el.ml(px(8.)).into_any_element()
+                }
+            })
             .child(div().flex_1())
             .child(
                 // `toolbar_ybUK7Z`: 8px in, then Close (`cpT0Cq`).

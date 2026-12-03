@@ -168,17 +168,10 @@ pub fn output_size(
             let (sw, sh) = (u64::from(source_width), u64::from(source_height));
             let (bw, bh) = (u64::from(box_width), u64::from(box_height));
             // Scale by the tighter side: width over the box's width or height over its height.
-            let (width, height) = if sw * bh > bw * sh {
+            if sw * bh > bw * sh {
                 (box_width, u32::try_from((sh * bw + sw / 2) / sw).ok()?)
             } else {
                 (u32::try_from((sw * bh + sh / 2) / sh).ok()?, box_height)
-            };
-            // Never upscaled: a source inside the box goes at its own size, as Discord sends it. Refusing it made the
-            // picker walk down to a preset that fits, and a 1308x662 window under 1080p went in 480p's box (29/11).
-            if width > source_width || height > source_height {
-                (source_width, source_height)
-            } else {
-                (width, height)
             }
         }
     };
@@ -266,9 +259,6 @@ impl Settings {
         cursor: bool,
         audio: bool,
     ) -> Option<Self> {
-        // The soundshare is WASAPI loopback on Windows and PipeWire links on Linux: elsewhere the
-        // share is video only, so its stream never announces a sound that will not come.
-        let audio = audio && cfg!(any(windows, target_os = "linux"));
         required_quality(resolution, fps)?;
         let (width, height) = output_size(resolution, source.width, source.height)?;
         Some(Self {

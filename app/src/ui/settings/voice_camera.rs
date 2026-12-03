@@ -48,6 +48,14 @@ pub(in crate::ui) struct CameraPage {
 pub(in crate::ui) fn chosen(devices: &[CameraDevice]) -> Option<String> {
     crate::storage::get("audio.video_device")
         .and_then(|value| value.as_str().map(str::to_owned))
+        .map(|id| {
+            // The fork used numeric V4L2 IDs before 0.4.0.
+            #[cfg(target_os = "linux")]
+            if let Some(index) = id.strip_prefix("v4l2:").and_then(|index| index.parse::<u32>().ok()) {
+                return format!("v4l2:/dev/video{index}");
+            }
+            id
+        })
         .filter(|id| devices.iter().any(|device| &device.id == id))
         .or_else(|| devices.first().map(|device| device.id.clone()))
 }

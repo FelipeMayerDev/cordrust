@@ -187,14 +187,7 @@ static VOICE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 impl Root {
     fn voice_flags(&self) -> u64 {
-        let allowed = match self
-            .setting_choices
-            .get("clips_allow_voice_recording_setting")
-        {
-            Some(super::settings::Choice::On(on)) => *on,
-            // The captured Data & Privacy page has it on.
-            _ => true,
-        };
+        let allowed = self.pref_on("clips_allow_voice_recording_setting", true);
         if allowed { ALLOW_VOICE_RECORDING } else { 0 }
     }
 
@@ -1293,11 +1286,6 @@ impl Root {
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--interactive-background-hover")))
         };
-        let round = |id: &'static str, name: &'static str| {
-            round_box(id).child(super::icon(name, 20., "--text-subtle"))
-        };
-        // The row's icons are the animated hooks of module 596339 (`useVideoLottie`, `useScreenshareLottie`,
-        // `useActivityLottie`, `useSoundboardLottie`), 20px (`buttonIcon_9U6LUN`), with the hover events on the button.
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
@@ -1344,11 +1332,12 @@ impl Root {
                 ))
             };
         let panel_id = |name: &str| format!("panel-{name}-{channel_id}");
-        let (camera_id, screen_id, activity_id, soundboard_id, disconnect_id) = (
+        let (camera_id, screen_id, activity_id, soundboard_id, noise_id, disconnect_id) = (
             panel_id("camera"),
             panel_id("screen"),
             panel_id("activity"),
             panel_id("soundboard"),
+            panel_id("noise"),
             panel_id("disconnect"),
         );
         let ping = div()
@@ -1375,15 +1364,23 @@ impl Root {
                 .into_any_element(),
             _ => ping.into_any_element(),
         };
-        let noise = round(
-            "voice-krisp",
-            if noise_on {
-                "voice_krisp"
-            } else {
-                "voice_krisp_off"
-            },
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_panel_popout(Popout::Noise, cx)));
+        let noise = round_box("voice-krisp")
+            .when(noise_open, |this| {
+                this.bg(color("--interactive-background-selected"))
+            })
+            .on_hover(lottie_hover(noise_id.clone(), cx))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_panel_popout(Popout::Noise, cx)))
+            .child(lottie_icon::icon(
+                &noise_id,
+                Anim::NoiseSuppression,
+                Some(if noise_on { "disable" } else { "enable" }),
+                20.,
+                color(if lottie_icon::hovered(&noise_id) || noise_open {
+                    "--interactive-text-hover"
+                } else {
+                    "--text-subtle"
+                }),
+            ));
         let noise: AnyElement = if noise_open {
             noise.into_any_element()
         } else {
@@ -1741,7 +1738,10 @@ impl Root {
                                 .child(div().flex_1().child(camera))
                                 .child(div().flex_1().child(screen))
                                 .child(div().flex_1().child(activity))
-                                .child(div().flex_1().child(soundboard))
+                                .children(
+                                    self.can_use_soundboard()
+                                        .then(|| div().flex_1().child(soundboard)),
+                                )
                         }))
                         .children(self.vc_panel_settings_section(cx)),
                 )
@@ -1871,8 +1871,15 @@ impl Root {
             "voice-member"
         };
         let mut members = self.stores.voice_members(guild, channel);
-        // Stable within each group so starting or stopping a stream preserves join order.
-        members.sort_by_key(|state| !state.self_stream);
+        // By the name each row shows, as the official list orders them; streaming does not move anyone.
+        let scope = (guild != 0).then_some(guild);
+        members.sort_by_cached_key(|state| {
+            let name = scope
+                .and_then(|id| self.stores.members.get(id, state.user_id))
+                .and_then(|member| member.nick.clone())
+                .unwrap_or_else(|| self.voice_user_identity(scope, state.user_id).display_name().to_owned());
+            (name.to_lowercase(), state.user_id)
+        });
         members.into_iter()
             .filter(|state| !self.client_side_block_hides_voice_member(state.user_id, guild))
             .map(|state| {
@@ -1921,8 +1928,11 @@ impl Root {
                     super::plugin_hooks::voice_buttons::ButtonPosition::Right,
                     cx,
                 );
+                let row_selected = self.profile.as_ref().is_some_and(|p| p.user == member);
+                let row_group = gpui::SharedString::from(format!("{prefix}-grp-{member}"));
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
+                    .group(row_group.clone())
                     .on_mouse_up(
                         gpui::MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
@@ -1963,6 +1973,9 @@ impl Root {
                     })
                     .cursor_pointer()
                     .rounded(px(6.))
+                    .when(row_selected, |style| {
+                        style.bg(color("--interactive-background-selected"))
+                    })
                     .hover(|style| style.bg(color("--interactive-background-hover")))
                     .relative()
                     .child({
@@ -2033,11 +2046,16 @@ impl Root {
                             .font_weight(FontWeight(500.))
                             .text_color(match role_look {
                                 Some(look) => gpui::rgb(look.color),
-                                None => color(if speaking {
+                                None => color(if speaking || row_selected {
                                     "--interactive-text-active"
                                 } else {
                                     "--channels-default"
                                 }),
+                            })
+                            .when(role_look.is_none() && !speaking && !row_selected, |this| {
+                                this.group_hover(row_group, |style| {
+                                    style.text_color(color("--interactive-text-hover"))
+                                })
                             })
                             .child(
                                 div()

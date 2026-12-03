@@ -1990,6 +1990,7 @@ impl Root {
         role: Id,
         selected: RoleStyle,
         enhanced: bool,
+        locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.want_image(PREVIEW_AVATAR.to_owned(), PREVIEW_AVATAR.to_owned(), cx);
@@ -2001,7 +2002,7 @@ impl Root {
             .and_then(|r| r.unicode_emoji.clone())
             .filter(|e| !e.is_empty());
         let cards = RoleStyle::ALL.map(|style| {
-            let disabled = !enhanced && style != RoleStyle::Solid;
+            let disabled = locked || (!enhanced && style != RoleStyle::Solid);
             let chosen = style == selected;
             let preview = style.preview();
             let name: AnyElement = if style == RoleStyle::Solid {
@@ -2148,8 +2149,7 @@ impl Root {
                 .split_once('\u{1}')
                 .unwrap_or((sentence.as_str(), ""));
             let holo = RoleStyle::Holographic.preview();
-            // GAP: the expressive button's Rive background; its press does not open the server's boosts page
-            // (`/channels/{id}/guild-boosts`, not built), it closes the settings (`LAYER_POP`).
+            // Expressive gradient upsell CTA: closes settings and navigates directly to this server's Boost page.
             div()
                 .mt(px(4.))
                 .p(px(12.))
@@ -2260,6 +2260,7 @@ impl Root {
         draft: &Draft,
         guild: Id,
         role: Id,
+        locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::profile_editor::colour::Target;
@@ -2278,7 +2279,8 @@ impl Root {
                 .size(px(34.))
                 .rounded_full()
                 .bg(ring)
-                .cursor_pointer()
+                .when(!locked, |d| d.cursor_pointer())
+                .when(locked, |d| d.cursor_not_allowed())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2313,9 +2315,11 @@ impl Root {
                                 .text_color(ring),
                         ),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_role_colour(Target::RoleStop(index), value, cx);
-                }));
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_role_colour(Target::RoleStop(index), value, cx);
+                    }))
+                });
             self.with_tip(
                 format!("server-role-colour-stop-{index}"),
                 Tip::body(super::tooltip::Body::Text(label.into()), Side::Bottom),
@@ -2361,16 +2365,19 @@ impl Root {
                     gpui::linear_color_stop(rgb(colors[0]), 0.),
                     gpui::linear_color_stop(rgb(colors[1]), 1.),
                 ))
-                .cursor_pointer()
+                .when(!locked, |d| d.cursor_pointer())
+                .when(locked, |d| d.cursor_not_allowed())
                 .flex()
                 .items_center()
                 .justify_center()
                 .when(chosen, |this| {
                     this.child(Self::swatch_check(colors[0], 16.))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit_draft(guild, role, |draft| draft.set_gradient(colors), cx)
-                }))
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_draft(guild, role, |draft| draft.set_gradient(colors), cx)
+                    }))
+                })
         };
         let mut rows = div().flex().flex_col().gap(px(10.));
         for row in GRADIENT_PRESETS.chunks(6) {
@@ -2381,7 +2388,12 @@ impl Root {
                     .children(row.iter().map(|colors| preset(*colors, cx))),
             );
         }
-        div().flex().child(strip).child(rows).into_any_element()
+        div()
+            .flex()
+            .when(locked, |d| d.opacity(0.5))
+            .child(strip)
+            .child(rows)
+            .into_any_element()
     }
 
     /// Module 508274 `sk` without a gradient: Default, Custom Color (`nJ`, its popout to the right), then the 20
@@ -2391,6 +2403,7 @@ impl Root {
         draft: &Draft,
         guild: Id,
         role: Id,
+        locked: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use super::profile_editor::colour::Target;
@@ -2404,7 +2417,8 @@ impl Root {
                 .size(px(size))
                 .rounded(px(8.))
                 .bg(rgb(shown))
-                .cursor_pointer()
+                .when(!locked, |d| d.cursor_pointer())
+                .when(locked, |d| d.cursor_not_allowed())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2415,9 +2429,11 @@ impl Root {
                         if size > 30. { 25. } else { 16. },
                     ))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.edit_draft(guild, role, |draft| draft.set_solid(value), cx)
-                }))
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_draft(guild, role, |draft| draft.set_solid(value), cx)
+                    }))
+                })
         };
         let mut swatch_rows = div().flex().flex_col().gap(px(10.));
         for row in SWATCHES.chunks(10) {
@@ -2438,7 +2454,8 @@ impl Root {
             .h(px(50.))
             .rounded(px(8.))
             .border_1()
-            .cursor_pointer()
+            .when(!locked, |d| d.cursor_pointer())
+            .when(locked, |d| d.cursor_not_allowed())
             .flex()
             .items_center()
             .justify_center()
@@ -2456,12 +2473,15 @@ impl Root {
                 ),
             )
             .children(custom.map(|value| Self::swatch_check(value, 25.)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_role_colour(Target::RoleCustom, initial, cx);
-            }));
+            .when(!locked, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_role_colour(Target::RoleCustom, initial, cx);
+                }))
+            });
         div()
             .flex()
             .gap(px(10.))
+            .when(locked, |d| d.opacity(0.5))
             .child(self.with_tip(
                 "server-role-colour-default",
                 Tip::text(dc_intl::t("bBvAEH"), Side::Bottom),
@@ -2497,16 +2517,17 @@ impl Root {
             .map(|(_, field, _)| field.clone());
         let enhanced = self.enhanced_role_colors(guild);
         let style = draft.style(enhanced);
-        // GAP: a locked or managed role (`g` of `xG`) does not dim the cards, swatches and stops; a locked one's
-        // edits are dropped by `edit_draft`.
+        let locked = self.role_locked(guild, role).is_some();
         let (style_picker, colour_picker) = if everyone {
             (None, None)
         } else {
             (
-                Some(self.role_style_picker(guild, role, style, enhanced, cx)),
+                Some(self.role_style_picker(guild, role, style, enhanced, locked, cx)),
                 match style {
-                    RoleStyle::Solid => Some(self.role_solid_picker(draft, guild, role, cx)),
-                    RoleStyle::Gradient => Some(self.role_gradient_picker(draft, guild, role, cx)),
+                    RoleStyle::Solid => Some(self.role_solid_picker(draft, guild, role, locked, cx)),
+                    RoleStyle::Gradient => {
+                        Some(self.role_gradient_picker(draft, guild, role, locked, cx))
+                    }
                     RoleStyle::Holographic => None,
                 },
             )
@@ -2539,7 +2560,6 @@ impl Root {
         });
         let hoist = draft.hoist;
         let mentionable = draft.mentionable;
-        let locked = self.role_locked(guild, role).is_some();
         div()
             .pt(px(17.))
             .flex()
@@ -2556,10 +2576,8 @@ impl Root {
                             .px(px(12.))
                             .flex()
                             .items_center()
-                            // A locked role's name is shown, not edited (`xG`'s `disabled`); GAP: the disabled
-                            // input's dimming is not ported.
                             .when(locked, |this| {
-                                this.child(
+                                this.opacity(0.5).cursor_not_allowed().child(
                                     div()
                                         .w_full()
                                         .text_size(px(crate::editor::FONT_SIZE))
@@ -3109,6 +3127,33 @@ impl Root {
         });
     }
 
+    /// Filters `role_members` by the `"Search Members"` input against display name, username, global name, and nick.
+    fn filter_role_members<'a, F>(
+        members: &'a [dc_state::User],
+        nick_of: F,
+        query: &str,
+    ) -> Vec<&'a dc_state::User>
+    where
+        F: Fn(Id) -> Option<&'a str>,
+    {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return members.iter().collect();
+        }
+        members
+            .iter()
+            .filter(|user| {
+                user.display_name().to_lowercase().contains(&q)
+                    || user.username.to_lowercase().contains(&q)
+                    || user
+                        .global_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(&q))
+                    || nick_of(user.id).is_some_and(|nick| nick.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
     /// Manage Members (`xz`): search, Add Members, the members with the role or the empty line.
     fn role_members_tab(
         &self,
@@ -3134,6 +3179,12 @@ impl Root {
         else {
             return div().into_any_element();
         };
+        let member_query = state.member_search.read(cx).text().trim().to_owned();
+        let filtered = Self::filter_role_members(
+            members,
+            |uid| self.stores.members.get(guild, uid).and_then(|m| m.nick.as_deref()),
+            &member_query,
+        );
         div()
             .flex()
             .flex_col()
@@ -3209,7 +3260,7 @@ impl Root {
                     )
                 },
             )
-            .when(members.is_empty(), |this| {
+            .when(filtered.is_empty(), |this| {
                 this.child(
                     div()
                         .mt(px(32.))
@@ -3224,9 +3275,11 @@ impl Root {
                                 .line_height(px(18.))
                                 .font_weight(FontWeight(500.))
                                 .text_color(color("--text-muted"))
-                                // `xB`: a locked list drops the Add members link (its hook renders nothing).
-                                .when(members_locked, |this| this.child("No members were found. "))
-                                .when(!members_locked, |this| {
+                                // `xB`: a locked list (or non-empty search) drops the Add members link (its hook renders nothing).
+                                .when(members_locked || !member_query.is_empty(), |this| {
+                                    this.child("No members were found. ")
+                                })
+                                .when(!members_locked && member_query.is_empty(), |this| {
                                     this.child(self.text_with_link(
                                         "server-role-members-empty",
                                         "No members were found. ",
@@ -3241,7 +3294,7 @@ impl Root {
                         ),
                 )
             })
-            .children(members.iter().enumerate().map(|(index, user)| {
+            .children(filtered.iter().enumerate().map(|(index, user)| {
                 let id = user.id;
                 let picture = self.images.get(&super::avatar_source(user).0).cloned();
                 // `memberRow_mssHMP`: 24px under the search, a 24px avatar, name, tag, and the X on hover.
@@ -3569,5 +3622,46 @@ mod tests {
         assert_eq!(gradient_stop_label(0, 2), "Custom Gradient Start Color");
         assert_eq!(gradient_stop_label(1, 2), "Custom Gradient End Color");
         assert_eq!(gradient_stop_label(2, 3), "Custom Gradient Color 3");
+    }
+
+    #[test]
+    fn filter_role_members_matches_username_global_name_and_nick() {
+        let alice = dc_state::User {
+            id: 1,
+            username: "alice_dev".to_owned(),
+            global_name: Some("Alice Wonder".to_owned()),
+            ..Default::default()
+        };
+        let bob = dc_state::User {
+            id: 2,
+            username: "bob_ops".to_owned(),
+            global_name: Some("Bob Builder".to_owned()),
+            ..Default::default()
+        };
+        let members = vec![alice, bob];
+        let nick_of = |uid: Id| (uid == 2).then_some("CaptainBob");
+
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "wonder")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            Root::filter_role_members(&members, nick_of, "captain")
+                .into_iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(Root::filter_role_members(&members, nick_of, "nobody").is_empty());
     }
 }

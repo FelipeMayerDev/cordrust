@@ -163,8 +163,17 @@ impl Root {
                 self.shop.feed_visible = next;
                 if let Some(sort @ (Sort::Recent | Sort::PriceLow)) = self.shop.feed_sort {
                     let limit = (self.shop.feed_visible + 8) as u32;
-                    let route = data::search_route(&Filters::default(), sort, 0, limit);
-                    let key = format!("shop:feed:{sort:?}:{limit}");
+                    let orbs = self.shop.tab == super::Tab::Orbs;
+                    let filters = Filters {
+                        orbs_eligible: orbs,
+                        ..Filters::default()
+                    };
+                    let route = data::search_route(&filters, sort, 0, limit);
+                    let key = if orbs {
+                        format!("shop:feed:orbs:{sort:?}:{limit}")
+                    } else {
+                        format!("shop:feed:{sort:?}:{limit}")
+                    };
                     self.shop_request(&key, route);
                     if let Some(body) = self.fetched.get(&key).cloned() {
                         let (ids, _) = data::parse_search(&body);
@@ -205,8 +214,8 @@ impl Root {
         }
         let app_id = application_id.to_owned();
         let storefront = self.shop.storefronts.get(application_id).cloned();
-        let bg_img = background_image_url.and_then(|u| self.shop_img(u));
-        let logo_img = logo_url.and_then(|u| self.shop_img(u));
+        let bg_img = background_image_url.and_then(|u| self.shop_img_box(u, section, 280.));
+        let logo_img = logo_url.and_then(|u| self.shop_img_box(u, 220., 32.));
         let parsed_grad = (gradient_colors.len() >= 2)
             .then(|| {
                 let parse_hex = |s: &str| -> Option<gpui::Rgba> {
@@ -259,7 +268,7 @@ impl Root {
                 let art = listing
                     .and_then(|l| l.card_image.as_deref())
                     .map(|asset| super::game_shop::asset_url(application_id, asset, 512))
-                    .and_then(|u| self.shop_img(&u));
+                    .and_then(|u| self.shop_img_box(&u, 280., 164.));
                 let open_app = app_id.clone();
                 div()
                     .id(SharedString::from(format!("shop-sl-promo-sku-{i}-{sku}")))
@@ -1116,7 +1125,7 @@ impl Root {
         section: f32,
     ) -> AnyElement {
         let art = self.shop_cover_at(banner, section, 141., (0., 0.5));
-        let logo = logo.and_then(|url| self.shop_img(url));
+        let logo = logo.and_then(|url| self.shop_img_box(url, 96., 96.));
         div()
             .parity("shop-wide-banner")
             .relative()
@@ -1246,8 +1255,17 @@ impl Root {
                 if !matches!(sort, Sort::Popular | Sort::Recommended) {
                     // `limit: numVisibleItems + 8` (module 253782).
                     let limit = (this.shop.feed_visible + 8) as u32;
-                    let route = data::search_route(&Filters::default(), sort, 0, limit);
-                    let key = format!("shop:feed:{sort:?}:{limit}");
+                    let orbs = this.shop.tab == super::Tab::Orbs;
+                    let filters = Filters {
+                        orbs_eligible: orbs,
+                        ..Filters::default()
+                    };
+                    let route = data::search_route(&filters, sort, 0, limit);
+                    let key = if orbs {
+                        format!("shop:feed:orbs:{sort:?}:{limit}")
+                    } else {
+                        format!("shop:feed:{sort:?}:{limit}")
+                    };
                     this.shop.feed.clear();
                     this.shop_request(&key, route);
                     if let Some(body) = this.fetched.get(&key).cloned() {
@@ -1265,13 +1283,19 @@ impl Root {
                 this.shop.shuffle += 1;
                 // `randomize: true`, `limit: numVisibleItems + 32`.
                 let limit = this.shop.feed_visible + 32;
-                let key = format!("shop:feed:shuffle{}", this.shop.shuffle);
+                let orbs = this.shop.tab == super::Tab::Orbs;
+                let key = if orbs {
+                    format!("shop:feed:orbs:shuffle{}", this.shop.shuffle)
+                } else {
+                    format!("shop:feed:shuffle{}", this.shop.shuffle)
+                };
+                let extra = if orbs { "&orbs_eligible=true" } else { "" };
                 this.shop.feed_sort = Some(Sort::Relevance);
                 this.shop.feed.clear();
                 this.shop_request(
                     &key,
                     format!(
-                        "/shop/search?randomize=true&offset=0&limit={limit}&published_collections_only=true"
+                        "/shop/search?randomize=true&offset=0&limit={limit}&published_collections_only=true{extra}"
                     ),
                 );
                 cx.notify();

@@ -10,12 +10,59 @@ use super::{Root, color, icon};
 use crate::net::Request;
 use dc_state::premium::{self, Plan, PremiumType, Price, sku};
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, IntoElement, ScrollHandle, Window, canvas, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, rgba,
+    AnyElement, Context, FontWeight, Hsla, IntoElement, ScrollHandle, SharedString, Window, canvas,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgba,
 };
 use serde_json::Value;
 use std::cell::Cell;
 use std::rc::Rc;
+
+const YOUTUBE_PROMO_TERMS_URL: &str = "https://support.discord.com/hc/en-us/articles/39188406147479-Nitro-Rewards#h_01M28JF5GNHD4FAYCE01XS5GA1";
+
+#[derive(Clone, Copy)]
+enum BentoAction {
+    ThirdPartyPromo(super::third_party_promos::PartnerId),
+    Quests,
+    Profiles,
+    Appearance,
+}
+
+/// Unwraps `Request::Rest` responses (`{"ok", "status", "body"}`) for `"user-offer"`.
+pub(in crate::ui) fn normalize_user_offer_payload(body: &Value) -> Option<Value> {
+    if body.get("ok").is_some() && body.get("body").is_some() {
+        (body["ok"] == true).then(|| body["body"].clone())
+    } else {
+        Some(body.clone())
+    }
+}
+
+fn user_offer_discount(offer: &Value) -> Option<&Value> {
+    offer
+        .get("user_discount_offer")
+        .and_then(|d| d.get("discount"))
+        .filter(|v| v.is_object())
+        .or_else(|| offer.get("discount").filter(|v| v.is_object()))
+}
+
+fn user_offer_trial(offer: &Value) -> Option<&Value> {
+    offer
+        .get("user_trial_offer")
+        .and_then(|t| t.get("subscription_trial"))
+        .filter(|v| v.is_object())
+        .or_else(|| offer.get("subscription_trial").filter(|v| v.is_object()))
+}
+
+fn user_offer_discount_expires_at(offer: &Value) -> Option<&str> {
+    offer["user_discount_offer"]["expires_at"]
+        .as_str()
+        .or_else(|| offer["expires_at"].as_str())
+}
+
+fn user_offer_trial_expires_at(offer: &Value) -> Option<&str> {
+    offer["user_trial_offer"]["expires_at"]
+        .as_str()
+        .or_else(|| offer["expires_at"].as_str())
+}
 
 pub(in crate::ui) mod home;
 mod perk_card;
@@ -24,13 +71,22 @@ mod trinkets;
 
 pub(super) const NITRO_PREFIX: &str = "nitro:";
 const PLANS_KEY: &str = "nitro:plans:";
-const SOURCES_KEY: &str = "nitro:sources";
+pub(super) const SOURCES_KEY: &str = "nitro:sources";
 const COUNTRY_CODE_KEY: &str = "nitro:country-code";
 #[cfg(not(feature = "capture"))]
 const BILLING_HANDOFF_KEY: &str = "nitro:billing-handoff";
 const SUBSCRIPTIONS_KEY: &str = "nitro:subscriptions";
 const PAYMENTS_KEY: &str = "nitro:payments";
 const GIFT_CODES_KEY: &str = "nitro:gift-codes";
+pub(super) const GIFTABLE_ENTITLEMENTS_KEY: &str = "nitro:entitlements-gifts";
+pub(super) const OUTBOUND_PROMOTIONS_KEY: &str = "nitro:outbound-promotions";
+pub(super) const ENTITLEMENTS_KEY: &str = "nitro:entitlements";
+pub(super) const BOOST_SLOTS_KEY: &str = "nitro:boost-slots";
+pub(super) const BOOST_SUBS_KEY: &str = "nitro:boost-subs";
+pub(super) const GIFT_CODE_CREATE_KEY: &str = "nitro:gift-code:create";
+pub(super) const GIFT_CODE_REVOKE_PREFIX: &str = "nitro:gift-code:revoke:";
+pub(super) const PURCHASE_PREVIEW_KEY: &str = "nitro:purchase:preview";
+pub(super) const PURCHASE_SUBMIT_KEY: &str = "nitro:purchase:submit";
 
 /// `font-family` of the `nitro-md` text variants.
 pub(super) const NITRO_FONT: &str = "ABC Ginto Discord Nord";
@@ -132,6 +188,11 @@ pub(crate) struct NitroState {
     pub(super) billing_requested: bool,
     pub(super) payments: Option<Value>,
     pub(super) gift_codes: Option<Value>,
+    pub(super) giftable_entitlements: Option<Value>,
+    pub(super) outbound_promotions: Option<Value>,
+    pub(super) entitlements: Option<Value>,
+    pub(super) boost_slots: Option<Value>,
+    pub(super) boost_subscriptions: Option<Value>,
     pub(super) scroll: ScrollHandle,
     /// The last offset the page was drawn at, so a scroll redraws the nav bar and the floating bar.
     seen: Rc<Cell<f32>>,
@@ -181,10 +242,15 @@ impl Default for NitroState {
             billing_requested: false,
             payments: None,
             gift_codes: None,
+            giftable_entitlements: None,
+            outbound_promotions: None,
+            entitlements: None,
+            boost_slots: None,
+            boost_subscriptions: None,
             scroll: ScrollHandle::new(),
             seen: Rc::new(Cell::new(f32::NAN)),
             nitro_yearly: Some(true),
-            basic_yearly: None,
+            basic_yearly: Some(true),
             purchase: None,
             #[cfg(not(feature = "capture"))]
             handoff: None,
@@ -548,6 +614,12 @@ pub(super) fn format_nitro_terms(kind: &NitroTermsKind) -> gpui::StyledText {
     gpui::StyledText::new(text).with_highlights(highlights)
 }
 
+fn offer_expired(expires_at: Option<&str>) -> bool {
+    expires_at
+        .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+}
+
 impl Root {
     /// Resolves the `222719` trial/discount terms line for a plan card (`sku::TIER_0` or `sku::TIER_2`).
     pub(super) fn plan_card_terms(&self, sku_id: u64) -> Option<NitroTermsKind> {
@@ -576,7 +648,9 @@ impl Root {
                 });
             }
             if let Some(offer) = self.fetched.get("user-offer")
-                && let Some(pct) = offer["discount"]["amount"].as_u64()
+                && !offer_expired(user_offer_discount_expires_at(offer))
+                && let Some(discount) = user_offer_discount(offer)
+                && let Some(pct) = discount["amount"].as_u64()
             {
                 let is_yearly_t2 = sub
                     .premium_item()
@@ -594,10 +668,7 @@ impl Root {
                         renewal_date,
                     });
                 }
-                let num_months = offer["discount"]["user_usage_limit"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .max(1) as u32;
+                let num_months = discount["user_usage_limit"].as_u64().unwrap_or(1).max(1) as u32;
                 return Some(NitroTermsKind::ActiveMonthlyDiscount {
                     percent: pct as u32,
                     regular_price,
@@ -608,11 +679,11 @@ impl Root {
         if sku_id == sku::TIER_2
             && let Some(offer) = self.fetched.get("user-offer")
         {
-            if let Some(pct) = offer["discount"]["amount"].as_u64() {
-                let num_months = offer["discount"]["user_usage_limit"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .max(1) as u32;
+            if !offer_expired(user_offer_discount_expires_at(offer))
+                && let Some(discount) = user_offer_discount(offer)
+                && let Some(pct) = discount["amount"].as_u64()
+            {
+                let num_months = discount["user_usage_limit"].as_u64().unwrap_or(1).max(1) as u32;
                 let base_cents = self
                     .plan_price(sku_id, false)
                     .map(|p| p.amount)
@@ -626,8 +697,11 @@ impl Root {
                     regular_price,
                 });
             }
-            if offer.get("subscription_trial").is_some() || offer.get("user_trial_offer").is_some()
-            {
+            let has_trial = user_offer_trial(offer).is_some()
+                || offer
+                    .get("user_trial_offer")
+                    .is_some_and(|v| !v.is_null());
+            if has_trial && !offer_expired(user_offer_trial_expires_at(offer)) {
                 return Some(NitroTermsKind::EligibleTrial {
                     plan_name: "Nitro".to_owned(),
                     duration: "1 month".to_owned(),
@@ -690,6 +764,11 @@ impl Root {
             ),
             (PAYMENTS_KEY, "/users/@me/billing/payments?limit=20"),
             (GIFT_CODES_KEY, "/users/@me/entitlements/gift-codes"),
+            (GIFTABLE_ENTITLEMENTS_KEY, "/users/@me/entitlements/gifts"),
+            (OUTBOUND_PROMOTIONS_KEY, "/outbound-promotions"),
+            (ENTITLEMENTS_KEY, "/users/@me/entitlements?exclude_ended=true"),
+            (BOOST_SLOTS_KEY, "/users/@me/guilds/premium/subscription-slots"),
+            (BOOST_SUBS_KEY, "/users/@me/guilds/premium/subscriptions"),
             ("user-offer", "/users/@me/billing/user-offer"),
             // Module 579245 (`589152.b`): Nitro friends / affinity social proof banner.
             ("nitro:affinity", "/users/@me/billing/nitro-affinity"),
@@ -701,6 +780,63 @@ impl Root {
                 body: None,
             });
         }
+    }
+
+    pub(in crate::ui) fn refresh_subscriptions(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(SUBSCRIPTIONS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/billing/subscriptions?sync_level=1".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_payments(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(PAYMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/billing/payments?limit=20".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_gift_inventory(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(GIFT_CODES_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements/gift-codes".to_owned(),
+            body: None,
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(GIFTABLE_ENTITLEMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements/gifts".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_entitlements(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(ENTITLEMENTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/entitlements?exclude_ended=true".to_owned(),
+            body: None,
+        });
+    }
+
+    pub(in crate::ui) fn refresh_boost_slots(&mut self) {
+        let _ = self.requests.send(Request::Rest {
+            key: Some(BOOST_SLOTS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/guilds/premium/subscription-slots".to_owned(),
+            body: None,
+        });
+        let _ = self.requests.send(Request::Rest {
+            key: Some(BOOST_SUBS_KEY.to_owned()),
+            method: reqwest::Method::GET,
+            route: "/users/@me/guilds/premium/subscriptions".to_owned(),
+            body: None,
+        });
     }
 
     /// Re-fetches saved payment sources (and country code if still unset) after a browser billing handoff.
@@ -785,11 +921,57 @@ impl Root {
                 self.nitro.sources = Some(report["body"].clone());
                 self.request_payment_source_art();
                 self.shop_checkout_sources_updated(cx);
+                self.nitro_purchase_sources_updated(cx);
             }
         } else if key == GIFT_CODES_KEY {
             if report["ok"] == true {
                 self.nitro.gift_codes = Some(report["body"].clone());
             }
+        } else if key == GIFTABLE_ENTITLEMENTS_KEY {
+            if report["ok"] == true {
+                self.nitro.giftable_entitlements = Some(report["body"].clone());
+            }
+        } else if key == OUTBOUND_PROMOTIONS_KEY {
+            if report["ok"] == true {
+                self.nitro.outbound_promotions = Some(report["body"].clone());
+            }
+        } else if key == ENTITLEMENTS_KEY {
+            if report["ok"] == true {
+                self.nitro.entitlements = Some(report["body"].clone());
+            }
+        } else if key == BOOST_SLOTS_KEY {
+            if report["ok"] == true {
+                self.nitro.boost_slots = Some(report["body"].clone());
+            }
+        } else if key == BOOST_SUBS_KEY {
+            if report["ok"] == true {
+                self.nitro.boost_subscriptions = Some(report["body"].clone());
+            }
+        } else if key == GIFT_CODE_CREATE_KEY {
+            if report["ok"] == true {
+                self.show_success_toast("Gift link generated!".to_owned(), cx);
+                self.refresh_gift_inventory();
+            } else {
+                let msg = report["body"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to generate gift link.");
+                self.put_app_toast(msg.to_owned(), false, cx);
+            }
+        } else if key.starts_with(GIFT_CODE_REVOKE_PREFIX) {
+            if report["ok"] == true {
+                self.show_success_toast("Gift link revoked.".to_owned(), cx);
+                self.refresh_gift_inventory();
+            } else {
+                let msg = report["body"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Failed to revoke gift link.");
+                self.put_app_toast(msg.to_owned(), false, cx);
+            }
+        } else if key == PURCHASE_PREVIEW_KEY || key == PURCHASE_SUBMIT_KEY {
+            self.nitro_purchase_fetched(key, &report, cx);
+            return;
         } else if key == PAYMENTS_KEY {
             if report["ok"] == true {
                 self.nitro.payments = Some(report["body"].clone());
@@ -1150,10 +1332,29 @@ impl Root {
                         } else {
                             dc_intl::tr(link)
                         };
-                        div().text_color(color("--text-link")).child(link_label)
+                        let url = (item.id == "bento-youtube").then_some(YOUTUBE_PROMO_TERMS_URL);
+                        div()
+                            .id(SharedString::from(format!("{}-link", item.id)))
+                            .text_color(color("--text-link"))
+                            .when_some(url, |d, url| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(url);
+                                    }))
+                            })
+                            .child(link_label)
                     })),
             )
             .children(item.button.map(|label| {
+                let clickable = matches!(
+                    item.id,
+                    "bento-youtube" | "bento-cod" | "bento-orbs" | "bento-style" | "bento-space"
+                );
                 div()
                     .mt(px(24.))
                     .h(px(40.))
@@ -1162,6 +1363,10 @@ impl Root {
                     .w_auto()
                     .self_start()
                     .bg(color("--control-secondary-background-default"))
+                    .when(clickable, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(color("--control-secondary-background-hover")))
+                    })
                     .flex()
                     .items_center()
                     .text_size(px(16.))
@@ -1182,19 +1387,31 @@ impl Root {
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover)
             }));
-        let promo_partner = match item.id {
-            "bento-youtube" => Some(super::third_party_promos::PartnerId::YouTube),
-            "bento-cod" => Some(super::third_party_promos::PartnerId::CallOfDuty),
+        let bento_action = match item.id {
+            "bento-youtube" => Some(BentoAction::ThirdPartyPromo(
+                super::third_party_promos::PartnerId::YouTube,
+            )),
+            "bento-cod" => Some(BentoAction::ThirdPartyPromo(
+                super::third_party_promos::PartnerId::CallOfDuty,
+            )),
+            "bento-orbs" => Some(BentoAction::Quests),
+            "bento-style" => Some(BentoAction::Profiles),
+            "bento-space" => Some(BentoAction::Appearance),
             _ => None,
         };
         div()
             .id(item.id)
             .relative()
             .flex_none()
-            .when_some(promo_partner, |el, partner| {
+            .when_some(bento_action, |el, action| {
                 el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_third_party_promo_modal(partner, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| match action {
+                        BentoAction::ThirdPartyPromo(partner) => {
+                            this.open_third_party_promo_modal(partner, cx);
+                        }
+                        BentoAction::Quests => this.open_quests(cx),
+                        BentoAction::Profiles => this.open_profile_editor(cx),
+                        BentoAction::Appearance => this.open_settings_section("Appearance", cx),
                     }))
             })
             .rounded(px(16.))
@@ -2361,7 +2578,14 @@ impl Root {
             .guild
             .and_then(|current| self.stores.guilds.iter().find(|guild| guild.id == current))
             .is_some_and(|guild| guild.emojis.iter().any(|emoji| id == emoji.id));
-        (!own && !tier.has(premium::Feature::EmojisEverywhere))
+        let channel_allows_external = self.guild.is_none()
+            || self
+                .autocomplete_channel()
+                .as_ref()
+                .is_none_or(|ch| {
+                    self.can_in_channel(ch, dc_state::permissions::USE_EXTERNAL_EMOJIS)
+                });
+        (!own && (!tier.has(premium::Feature::EmojisEverywhere) || !channel_allows_external))
             || (animated && !tier.has(premium::Feature::AnimatedEmojis))
     }
 
@@ -2867,5 +3091,59 @@ mod tests {
             two,
             dc_intl::format("c7ETJH", &[("username", "Alice".into())])
         );
+    }
+
+    #[test]
+    fn user_offer_wrapper_normalization_and_nested_parsing() {
+        let raw_discount = serde_json::json!({
+            "user_discount_offer": {
+                "id": "d1",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "discount": { "amount": 30, "user_usage_limit": 2 }
+            }
+        });
+        let rest_ok = serde_json::json!({
+            "ok": true,
+            "status": 200,
+            "body": raw_discount
+        });
+        let rest_err = serde_json::json!({
+            "ok": false,
+            "status": 500,
+            "body": { "message": "error" }
+        });
+        assert_eq!(
+            normalize_user_offer_payload(&rest_ok).as_ref(),
+            Some(&raw_discount)
+        );
+        assert_eq!(
+            normalize_user_offer_payload(&raw_discount).as_ref(),
+            Some(&raw_discount)
+        );
+        assert!(normalize_user_offer_payload(&rest_err).is_none());
+
+        let disc = user_offer_discount(&raw_discount).unwrap();
+        assert_eq!(disc["amount"].as_u64(), Some(30));
+        assert_eq!(disc["user_usage_limit"].as_u64(), Some(2));
+        assert_eq!(
+            user_offer_discount_expires_at(&raw_discount),
+            Some("2099-01-01T00:00:00Z")
+        );
+
+        let raw_trial = serde_json::json!({
+            "user_trial_offer": {
+                "id": "t1",
+                "expires_at": "2099-02-01T00:00:00Z",
+                "subscription_trial": { "sku_id": "521847234246082599", "interval": 1, "interval_count": 1 }
+            }
+        });
+        let trial = user_offer_trial(&raw_trial).unwrap();
+        assert_eq!(trial["sku_id"].as_str(), Some("521847234246082599"));
+        assert_eq!(
+            user_offer_trial_expires_at(&raw_trial),
+            Some("2099-02-01T00:00:00Z")
+        );
+        assert!(!offer_expired(user_offer_trial_expires_at(&raw_trial)));
+        assert!(offer_expired(Some("2020-01-01T00:00:00Z")));
     }
 }

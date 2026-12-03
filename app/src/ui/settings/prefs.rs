@@ -23,6 +23,10 @@ pub(super) const LOCAL: &[(&str, bool)] = &[
     ("enable_switch_icons", false),
     ("os_minimize_to_tray", false),
     ("os_start_minimized", false),
+    // Not in the pinned client: Linux's "Use your desktop's title bar" (`window_frame.rs`).
+    (crate::window_frame::SYSTEM_TITLE_BAR, false),
+    // Not in the pinned client: Linux's "Remember the window's size and position" (`window_state.rs`).
+    (crate::window_state::REMEMBER, false),
     // `enableHardwareAcceleration` of the desktop settings. The window always renders on the GPU here, so the switch
     // is kept and applies to nothing.
     ("hardware_acceleration", false),
@@ -120,6 +124,7 @@ fn generic_choices(saved: &Value) -> HashMap<&'static str, Choice> {
     };
     page_keys()
         .keys()
+        .filter(|key| proto_spec(key).is_none() && local_spec(key).is_none())
         .filter_map(|key| {
             let value = map.get(*key)?;
             let choice = if let Some(on) = value.as_bool() {
@@ -327,6 +332,9 @@ impl Root {
         }
         if let Some((key, radio)) = local_spec(key) {
             save_local(key, if radio { json!(index) } else { json!(on) });
+            if key == crate::window_frame::SYSTEM_TITLE_BAR {
+                crate::window_frame::set_system_title_bar(on);
+            }
             return true;
         }
         // Rows no other module handles keep their value on this machine, so they come back after a restart.
@@ -535,5 +543,18 @@ mod tests {
         // Every option of such a radio has an enum value.
         let pages = include_str!("pages.rs");
         assert!(pages.contains("key: \"dm_spam_setting\""));
+    }
+
+    #[test]
+    fn generic_choices_skips_proto_and_local_prefs() {
+        let saved = json!({
+            "developer_mode": false,
+            "underline_links": true,
+            "hardware_acceleration": true,
+        });
+        let choices = generic_choices(&saved);
+        assert!(!choices.contains_key("developer_mode"));
+        assert!(!choices.contains_key("underline_links"));
+        assert!(!choices.contains_key("hardware_acceleration"));
     }
 }

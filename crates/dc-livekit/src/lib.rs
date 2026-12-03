@@ -15,6 +15,7 @@
 //! advertises its public address, so the client's own checks open the way through its NAT and the server-reflexive
 //! candidate only helps when they cannot.
 
+mod control;
 mod signal;
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub use control::{ControlConfig, ControlEvent, ControlSession, Participant, TOPIC as CONTROL_TOPIC, start as start_control};
 pub use dc_whip::{Failure, VideoFrame};
 use livekit_protocol::{
     JoinResponse, ParticipantInfo, SignalTarget, TrackInfo, UpdateParticipantMetadata,

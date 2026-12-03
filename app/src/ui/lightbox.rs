@@ -217,7 +217,89 @@ pub(super) fn items_of(message: &Message) -> Vec<Item> {
             });
         }
     }
+    for component in &message.extra.components {
+        collect_component_items(message.id, component, &mut items);
+    }
     items
+}
+
+fn component_media_item(key: String, media: &dc_state::components::Media) -> Item {
+    let proxy = media.source().to_owned();
+    let is_video = super::components::is_video_media(media);
+    let url = if media.url.is_empty() {
+        proxy.clone()
+    } else {
+        media.url.clone()
+    };
+    let name = filename_of(&url);
+    let filename = if name.is_empty() || name == "image" {
+        if is_video {
+            "video.mp4".to_owned()
+        } else {
+            "image.png".to_owned()
+        }
+    } else {
+        name
+    };
+    let animated = filename.to_ascii_lowercase().ends_with(".gif")
+        || url.contains("animated=true")
+        || proxy.contains("animated=true");
+    Item {
+        key,
+        url,
+        proxy,
+        width: media.width.max(1),
+        height: media.height.max(1),
+        filename,
+        animated,
+        is_video,
+        video_src: is_video.then(|| media.source().to_owned()),
+        gifv_src: None,
+        favorite: None,
+        details: None,
+    }
+}
+
+fn collect_component_items(
+    message_id: dc_state::Id,
+    component: &dc_state::components::Component,
+    items: &mut Vec<Item>,
+) {
+    use dc_state::components::Component;
+    match component {
+        Component::ActionRow { components, .. } | Component::Container { components, .. } => {
+            for inner in components {
+                collect_component_items(message_id, inner, items);
+            }
+        }
+        Component::Section {
+            components,
+            accessory,
+            ..
+        } => {
+            for inner in components {
+                collect_component_items(message_id, inner, items);
+            }
+            collect_component_items(message_id, accessory, items);
+        }
+        Component::Thumbnail { id, media, .. } => {
+            items.push(component_media_item(
+                super::components::media_key(message_id, id, 0),
+                media,
+            ));
+        }
+        Component::MediaGallery {
+            id, items: gallery, ..
+        } => {
+            for (index, item) in gallery.iter().enumerate() {
+                items.push(component_media_item(
+                    super::components::media_key(message_id, id, index),
+                    &item.media,
+                ));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn attachment_item(attachment: &Attachment) -> Item {
@@ -337,6 +419,76 @@ fn stamp(message: &Message) -> String {
         clock
     } else {
         format!("{} {clock}", local.format("%-m/%-d/%Y"))
+    }
+}
+
+/// Target proxy resolution for the unzoomed lightbox stage, scaled by DPI and clamped to the
+/// original asset dimensions and media proxy 4096 cap (module 515718 / 967758).
+pub(super) fn stage_target_pixels(
+    many: bool,
+    width: u32,
+    height: u32,
+    viewport: (f32, f32),
+    dpr: f32,
+) -> (u32, u32) {
+    let vp = if viewport.0 <= 0. || viewport.1 <= 0. {
+        (1280., 720.)
+    } else {
+        viewport
+    };
+    let (w, h) = (width.max(1), height.max(1));
+    let (sw, sh) = stage(many, w, h, vp);
+    let ratio = dpr.clamp(1.0, 4.0);
+    let tw = ((sw as f32 * ratio).round().max(1.) as u32)
+        .min(w)
+        .min(4096);
+    let th = ((sh as f32 * ratio).round().max(1.) as u32)
+        .min(h)
+        .min(4096);
+    (tw, th)
+}
+
+fn lightbox_fetch_target(
+    item: &Item,
+    many: bool,
+    zoomed: bool,
+    plain: bool,
+    viewport: (f32, f32),
+    dpr: f32,
+) -> Option<(String, String)> {
+    if item.is_video || item.gifv_src.is_some() || item.proxy.is_empty() {
+        return None;
+    }
+    let original_key = format!("lightbox:original:{}", item.key);
+    if plain {
+        return Some((original_key, item.proxy.clone()));
+    }
+    // Not in the pinned client: FixImagesQuality loads the original file (`plugin_hooks.rs`).
+    if let Some(fixed) = super::plugin_hooks::fixed_image_url(
+        &item.proxy,
+        (item.width, item.height),
+        item.animated,
+        true,
+    ) {
+        return Some((original_key, fixed));
+    }
+    if zoomed {
+        return Some((
+            original_key,
+            super::media_image::image_url(&item.proxy, item.animated, item.width, item.height),
+        ));
+    }
+    let (tw, th) = stage_target_pixels(many, item.width, item.height, viewport, dpr);
+    if tw >= item.width && th >= item.height {
+        Some((
+            original_key,
+            super::media_image::image_url(&item.proxy, item.animated, item.width, item.height),
+        ))
+    } else {
+        Some((
+            format!("lightbox:stage:{}", item.key),
+            super::media_image::image_url(&item.proxy, item.animated, tw, th),
+        ))
     }
 }
 
@@ -483,6 +635,7 @@ impl Root {
     }
 
     pub(super) fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         // Not in the pinned client: the picture runs back into its thumbnail first (`motion/media_open.rs`).
         let current = self
             .lightbox
@@ -505,10 +658,46 @@ impl Root {
 
     /// Closes the viewer at once.
     pub(super) fn close_lightbox_now(&mut self, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         super::motion::media_open::end();
         self.lightbox = None;
         self.release_lightbox_videos(None, cx);
         cx.notify();
+    }
+
+    /// Warms up the viewer-sized (stage) asset on hover or press so clicking opens crisp immediately.
+    pub(super) fn preload_lightbox_item(&mut self, message: &Message, key: &str) {
+        let items = items_of(message);
+        let many = items.len() > 1;
+        let Some(item) = items.iter().find(|item| item.key == key) else {
+            return;
+        };
+        if let Some((fetch_key, url)) = lightbox_fetch_target(
+            item,
+            many,
+            false,
+            false,
+            self.viewport,
+            super::media_image::pixel_ratio(),
+        ) {
+            self.request_image(fetch_key, url);
+        }
+    }
+
+    fn lightbox_request_original_current(&mut self) {
+        let Some(open) = self.lightbox.as_ref() else {
+            return;
+        };
+        if let Some((key, url)) = lightbox_fetch_target(
+            &open.items[open.index],
+            open.items.len() > 1,
+            true,
+            open.plain,
+            self.viewport,
+            super::media_image::pixel_ratio(),
+        ) {
+            self.request_image(key, url);
+        }
     }
 
     /// The pictures next to the open one load at the viewer's size; the open one first.
@@ -516,38 +705,21 @@ impl Root {
         let Some(open) = self.lightbox.as_ref() else {
             return;
         };
+        let dpr = super::media_image::pixel_ratio();
         let wanted: Vec<(String, String)> = [0i32, 1, -1]
             .iter()
             .filter(|delta| {
                 **delta == 0 || open.items.len() > 2 || (open.items.len() == 2 && **delta == 1)
             })
-            .map(|delta| {
+            .filter_map(|delta| {
                 let item = &open.items[step(open.index, open.items.len(), *delta)];
-                let key = format!("lightbox:original:{}", item.key);
-                if open.plain {
-                    return (key, item.proxy.clone());
-                }
-                // Not in the pinned client: FixImagesQuality loads the original file (`plugin_hooks.rs`).
-                let fixed = (!item.is_video)
-                    .then(|| {
-                        super::plugin_hooks::fixed_image_url(
-                            &item.proxy,
-                            (item.width, item.height),
-                            item.animated,
-                            true,
-                        )
-                    })
-                    .flatten();
-                (
-                    key,
-                    fixed.unwrap_or_else(|| {
-                        super::media_image::image_url(
-                            &item.proxy,
-                            item.animated,
-                            item.width,
-                            item.height,
-                        )
-                    }),
+                lightbox_fetch_target(
+                    item,
+                    open.items.len() > 1,
+                    open.zoomed && *delta == 0,
+                    open.plain,
+                    self.viewport,
+                    dpr,
                 )
             })
             .collect();
@@ -557,6 +729,7 @@ impl Root {
     }
 
     pub(super) fn lightbox_step(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.image_zoom_clear();
         self.video_hub.borrow_mut().pause_all();
         if let Some(open) = self.lightbox.as_mut() {
             open.index = step(open.index, open.items.len(), delta);
@@ -573,6 +746,9 @@ impl Root {
             open.zoomed = on;
             open.offset = Point::default();
             open.drag = None;
+        }
+        if on {
+            self.lightbox_images();
         }
         cx.notify();
     }
@@ -659,8 +835,10 @@ impl Root {
         let picture = self
             .images
             .get(&format!("lightbox:original:{}", item.key))
+            .or_else(|| self.images.get(&format!("lightbox:stage:{}", item.key)))
             .or_else(|| self.images.get(&item.key))
             .cloned();
+        let picture_for_zoom = (!item.is_video).then(|| picture.clone()).flatten();
         let avatar = self
             .images
             .get(&avatar_source(&open.message.author).0)
@@ -1005,20 +1183,6 @@ impl Root {
                                 cx.stop_propagation();
                             }),
                         )
-                        // Not in the pinned client: ImageZoom's lens and its probe (`plugin_hooks/image_zoom.rs`).
-                        .children(
-                            picture
-                                .clone()
-                                .and_then(|picture| {
-                                    self.image_zoom_lens(
-                                        picture,
-                                        width as f32 * scale,
-                                        height as f32 * scale,
-                                    )
-                                })
-                                .into_iter()
-                                .flatten(),
-                        )
                         // An animation plays in its own decoded tile (`gif_tiles`) or looping video (`inline_video`
                         // for GIFV embeds): the media viewer always plays it instead of freezing on a static frame.
                         .children(picture.map(|picture| {
@@ -1061,11 +1225,14 @@ impl Root {
                                 .min(item.height.max(1));
                             self.lightbox_inline_video(&item.key, src, (decode_w, decode_h), cx)
                         }))
+                        // Not in the pinned client: ImageZoom bounds probe (`plugin_hooks/image_zoom.rs`).
+                        .children(self.image_zoom_probe())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                                 // Not in the pinned client: ImageZoom's lens takes the press.
                                 if this.image_zoom_press(event.position, cx) {
+                                    this.lightbox_request_original_current();
                                     cx.stop_propagation();
                                     return;
                                 }
@@ -1085,7 +1252,12 @@ impl Root {
                         )
                         .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                             // Not in the pinned client: ImageZoom's lens follows the pointer.
-                            if this.image_zoom_move(event.position, cx) {
+                            if this.image_zoom_move(
+                                event.position,
+                                event.pressed_button == Some(MouseButton::Left),
+                                cx,
+                            ) {
+                                cx.stop_propagation();
                                 return;
                             }
                             if let Some(open) = this.lightbox.as_mut()
@@ -1177,6 +1349,32 @@ impl Root {
                     this.close_lightbox(cx);
                 }
             }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.image_zoom_move(
+                    event.position,
+                    event.pressed_button == Some(MouseButton::Left),
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.image_zoom_release(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                let delta = match event.delta {
+                    gpui::ScrollDelta::Lines(lines) => -lines.y * 100.,
+                    gpui::ScrollDelta::Pixels(pixels) => -f32::from(pixels.y),
+                };
+                if this.image_zoom_scroll(delta, event.modifiers.shift, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child({
                 // Not in the pinned client: with the shared transition the picture is not faded, and the controls
                 // fade in and out with the transition (`motion/media_open.rs`).
@@ -1202,7 +1400,8 @@ impl Root {
                             .children(open.more.then(|| self.lightbox_more_menu(cx)))
                             .child(close),
                     )
-            });
+            })
+            .children(picture_for_zoom.and_then(|picture| self.image_zoom_overlay(picture)));
         Some(deferred(layer).with_priority(2).into_any_element())
     }
 
@@ -1468,6 +1667,7 @@ impl Root {
             let picture = self
                 .images
                 .get(&format!("lightbox:original:{}", item.key))
+                .or_else(|| self.images.get(&format!("lightbox:stage:{}", item.key)))
                 .or_else(|| self.images.get(&item.key))
                 .cloned();
             match picture {
@@ -1672,5 +1872,95 @@ mod tests {
         assert_eq!(fav.url, "https://tenor.com/view/demo-gif-123");
         assert_eq!(fav.format, 2);
         assert_eq!((fav.width, fav.height), (498, 280));
+    }
+
+    #[test]
+    fn stage_target_and_fetch_key_scale_with_zoom_and_dpi() {
+        // Large 4000x3000 photo in 1280x720 at 1x scales down to fit the stage (736x552); at 2x gets 2x stage pixels.
+        let s1 = stage_target_pixels(false, 4000, 3000, (1280., 720.), 1.0);
+        assert_eq!(s1, (736, 552));
+        let s2 = stage_target_pixels(false, 4000, 3000, (1280., 720.), 2.0);
+        assert_eq!(s2, (1472, 1104));
+        // Small 400x300 photo never scales up beyond its native size.
+        assert_eq!(
+            stage_target_pixels(false, 400, 300, (1280., 720.), 2.0),
+            (400, 300)
+        );
+
+        let large = Item {
+            key: "attachment:1".into(),
+            url: "https://cdn.discordapp.com/attachments/1/2/photo.jpg".into(),
+            proxy: "https://media.discordapp.net/attachments/1/2/photo.jpg".into(),
+            width: 4000,
+            height: 3000,
+            filename: "photo.jpg".into(),
+            animated: false,
+            is_video: false,
+            video_src: None,
+            gifv_src: None,
+            favorite: None,
+            details: None,
+        };
+        let (unzoomed_key, unzoomed_url) =
+            lightbox_fetch_target(&large, false, false, false, (1280., 720.), 1.0).unwrap();
+        assert_eq!(unzoomed_key, "lightbox:stage:attachment:1");
+        assert!(unzoomed_url.contains("width=736&height=552"));
+        assert!(!unzoomed_url.contains("quality=lossless"));
+
+        let (zoomed_key, zoomed_url) =
+            lightbox_fetch_target(&large, false, true, false, (1280., 720.), 1.0).unwrap();
+        assert_eq!(zoomed_key, "lightbox:original:attachment:1");
+        assert!(zoomed_url.contains("width=4000&height=3000"));
+
+        let small = Item {
+            width: 400,
+            height: 300,
+            ..large
+        };
+        let (small_key, small_url) =
+            lightbox_fetch_target(&small, false, false, false, (1280., 720.), 1.0).unwrap();
+        assert_eq!(small_key, "lightbox:original:attachment:1");
+        assert!(small_url.contains("width=400&height=300"));
+    }
+
+    #[test]
+    fn components_v2_thumbnails_and_gallery_items_open_in_lightbox() {
+        let message = Message::from_value(&serde_json::json!({
+            "id": "900",
+            "channel_id": "200",
+            "content": "",
+            "flags": dc_state::components::FLAG_IS_COMPONENTS_V2,
+            "timestamp": "2026-11-20T12:00:00+00:00",
+            "author": {"id": "1", "username": "bot"},
+            "components": [
+                {
+                    "type": 17,
+                    "components": [
+                        {
+                            "type": 9,
+                            "components": [{"type": 10, "content": "hi"}],
+                            "accessory": {
+                                "type": 11,
+                                "media": {"url": "https://cdn.example/thumb.png", "width": 128, "height": 128}
+                            }
+                        },
+                        {
+                            "type": 12,
+                            "items": [
+                                {"media": {"url": "https://cdn.example/clip.mp4", "content_type": "video/mp4", "width": 640, "height": 360}},
+                                {"media": {"url": "https://cdn.example/photo.png", "width": 800, "height": 600}}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let items = items_of(&message);
+        assert_eq!(items.len(), 3);
+        assert!(!items[0].is_video);
+        assert!(items[1].is_video);
+        assert_eq!(items[1].video_src.as_deref(), Some("https://cdn.example/clip.mp4"));
+        assert!(!items[2].is_video);
     }
 }

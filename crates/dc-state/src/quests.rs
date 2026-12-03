@@ -52,9 +52,30 @@ pub mod feature {
     pub const PACKAGE_HOLIDAY_SEASON: u64 = 33;
     pub const PACKAGE_NEW_YEARS: u64 = 34;
     pub const CLOUD_GAMING_PROVIDER_NVIDIA: u64 = 43;
+    pub const DO_NOT_DISPLAY: u64 = 21;
     pub const NITRO_2_POINT_0_CTA: u64 = 39;
     pub const ORBS_MULTIPLIER_QUEST: u64 = 40;
     pub const XBOX_GAME_PASS_QUEST: u64 = 44;
+}
+
+/// `QuestContent` surface codes (`QUEST_CONTENT_TYPE`, module 696292).
+pub mod content {
+    pub const GIFT_INVENTORY_SETTINGS_BADGE: u64 = 0;
+    pub const QUEST_BAR: u64 = 1;
+    pub const QUESTS_EMBED: u64 = 3;
+    pub const ACTIVITY_PANEL: u64 = 4;
+    pub const QUEST_LIVE_STREAM: u64 = 5;
+    pub const QUEST_BAR_V2: u64 = 10;
+    pub const QUEST_HOME_DESKTOP: u64 = 11;
+    pub const QUEST_BAR_MOBILE: u64 = 13;
+}
+
+/// Bitflags in `user_status.dismissed_quest_content` (module 247512).
+pub mod dismiss_flag {
+    pub const GIFT_INVENTORY_SETTINGS_BADGE: u64 = 1 << 0;
+    pub const QUEST_BAR: u64 = 1 << 1;
+    pub const ACTIVITY_PANEL: u64 = 1 << 2;
+    pub const QUEST_LIVE_STREAM: u64 = 1 << 3;
 }
 
 /// `QuestRewardAssignmentMethod` & collectible `expirationMode` (module 417404).
@@ -264,6 +285,7 @@ pub struct UserStatus {
     pub claimed_tier: Option<u64>,
     pub orb_quantity_claimed: Option<u64>,
     pub stream_progress_seconds: f64,
+    pub dismissed_quest_content: u64,
     pub progress: BTreeMap<String, TaskProgress>,
 }
 
@@ -286,12 +308,13 @@ impl UserStatus {
             claimed_tier: value["claimed_tier"].as_u64(),
             orb_quantity_claimed: value["orb_quantity_claimed"].as_u64(),
             stream_progress_seconds: value["stream_progress_seconds"].as_f64().unwrap_or(0.),
+            dismissed_quest_content: value["dismissed_quest_content"].as_u64().unwrap_or(0),
             progress,
         }
     }
 }
 
-/// One task entry from `config.task_config_v2.tasks[type]` (module 792620).
+/// One task entry from `config.task_config_v2.tasks[type]` (module 792620 / 247512).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuestTask {
     pub kind: String,
@@ -301,10 +324,16 @@ pub struct QuestTask {
     pub task_description: Option<String>,
     pub video_title: Option<String>,
     pub account_link_instructions: Option<String>,
+    pub video_url: Option<String>,
+    pub video_low_res_url: Option<String>,
+    pub video_thumbnail: Option<String>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
 }
 
 impl QuestTask {
     fn from_value(key: &str, value: &Value) -> Self {
+        let opt_str = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let applications = value["applications"]
             .as_array()
             .map(|apps| {
@@ -313,6 +342,8 @@ impl QuestTask {
                     .collect()
             })
             .unwrap_or_default();
+        let video = &value["assets"]["video"];
+        let low_res = &value["assets"]["video_low_res"];
         Self {
             kind: value["type"].as_str().unwrap_or(key).to_owned(),
             target: value["target"].as_f64().unwrap_or(0.),
@@ -325,6 +356,11 @@ impl QuestTask {
             account_link_instructions: value["account_link_instructions"]
                 .as_str()
                 .map(str::to_owned),
+            video_url: opt_str(&video["url"]),
+            video_low_res_url: opt_str(&low_res["url"]),
+            video_thumbnail: opt_str(&video["thumbnail"]).or_else(|| opt_str(&low_res["thumbnail"])),
+            video_width: video["width"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            video_height: video["height"].as_u64().and_then(|n| u32::try_from(n).ok()),
         }
     }
 }
@@ -423,6 +459,7 @@ pub struct QuestConfig {
     pub rewards: Vec<QuestReward>,
     pub rewards_assignment_method: u64,
     pub rewards_expire_at: Option<String>,
+    pub reward_platforms: Vec<u64>,
     pub platforms: usize,
     pub features: Vec<u64>,
     pub cta_link: String,
@@ -435,13 +472,26 @@ pub struct QuestConfig {
     pub assets_game_tile: Option<String>,
     pub assets_reward_tile: Option<String>,
     pub assets_video_thumbnail: Option<String>,
+    /// `video_metadata.assets` (fallback for modern video quests that store video assets outside `task_config_v2`).
+    pub video_metadata_url: Option<String>,
+    pub video_metadata_low_res_url: Option<String>,
+    pub video_metadata_hls_url: Option<String>,
+    pub video_metadata_thumbnail: Option<String>,
+    pub video_metadata_width: Option<u32>,
+    pub video_metadata_height: Option<u32>,
 }
 
 impl QuestConfig {
     fn from_value(value: &Value) -> Self {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let opt_text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let task_details: BTreeMap<String, QuestTask> = value["task_config_v2"]["tasks"]
+        let task_cfg = value["task_config_v2"]
+            .get("tasks")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .map(|_| &value["task_config_v2"])
+            .unwrap_or(&value["task_config"]);
+        let task_details: BTreeMap<String, QuestTask> = task_cfg["tasks"]
             .as_object()
             .map(|tasks| {
                 tasks
@@ -455,6 +505,12 @@ impl QuestConfig {
             .map(|rewards| rewards.iter().map(QuestReward::from_value).collect())
             .unwrap_or_default();
         let assets = &value["assets"];
+        let vm_assets = &value["video_metadata"]["assets"];
+        let reward_platforms: Vec<u64> = value["rewards_config"]["platforms"]
+            .as_array()
+            .map(|list| list.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let platforms = reward_platforms.len();
         Self {
             starts_at: text(&value["starts_at"]),
             expires_at: text(&value["expires_at"]),
@@ -462,7 +518,8 @@ impl QuestConfig {
             game_title: text(&value["messages"]["game_title"]),
             game_publisher: text(&value["messages"]["game_publisher"]),
             application_id: opt_text(&value["application"]["id"]),
-            task_join_operator: opt_text(&value["task_config_v2"]["join_operator"]),
+            task_join_operator: opt_text(&task_cfg["join_operator"])
+                .or_else(|| opt_text(&value["task_config"]["join_operator"])),
             tasks: task_details.keys().cloned().collect(),
             task_details,
             reward_types: rewards.iter().map(|r| r.kind).collect(),
@@ -471,9 +528,8 @@ impl QuestConfig {
                 .as_u64()
                 .unwrap_or(1),
             rewards_expire_at: opt_text(&value["rewards_config"]["rewards_expire_at"]),
-            platforms: value["rewards_config"]["platforms"]
-                .as_array()
-                .map_or(0, Vec::len),
+            reward_platforms,
+            platforms,
             features: value["features"]
                 .as_array()
                 .map(|list| list.iter().filter_map(Value::as_u64).collect())
@@ -493,6 +549,16 @@ impl QuestConfig {
                     .and_then(|r| opt_text(&r["asset"]))
             }),
             assets_video_thumbnail: opt_text(&assets["video_player_thumbnail"]),
+            video_metadata_url: opt_text(&vm_assets["video_player_video"]["url"]),
+            video_metadata_low_res_url: opt_text(&vm_assets["video_player_video_low_res"]["url"]),
+            video_metadata_hls_url: opt_text(&vm_assets["video_player_video_hls"]["url"]),
+            video_metadata_thumbnail: opt_text(&vm_assets["video_player_thumbnail"]["url"]),
+            video_metadata_width: vm_assets["video_player_video"]["width"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
+            video_metadata_height: vm_assets["video_player_video"]["height"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok()),
         }
     }
 
@@ -506,6 +572,18 @@ impl QuestConfig {
 
     pub fn has_feature(&self, flag: u64) -> bool {
         self.features.contains(&flag)
+    }
+
+    /// Reward platform code sent on `POST /quests/{id}/claim-reward`: Desktop (`0`) when
+    /// allowed, else Console (`4`) when allowed, else the first listed reward platform.
+    pub fn claim_platform(&self) -> u64 {
+        if self.reward_platforms.contains(&0) {
+            0
+        } else if self.reward_platforms.contains(&4) {
+            4
+        } else {
+            self.reward_platforms.first().copied().unwrap_or(0)
+        }
     }
 
     /// `nj` of module 417404: the collectible reward entry, if any.
@@ -581,6 +659,76 @@ impl QuestConfig {
             .or_else(|| self.task_details.get(task::WATCH_VIDEO))
             .and_then(|t| t.video_title.as_deref())
     }
+
+    fn ordered_video_tasks(&self, prefer_mobile: bool) -> [Option<&QuestTask>; 2] {
+        let primary = if prefer_mobile {
+            task::WATCH_VIDEO_ON_MOBILE
+        } else {
+            task::WATCH_VIDEO
+        };
+        let secondary = if prefer_mobile {
+            task::WATCH_VIDEO
+        } else {
+            task::WATCH_VIDEO_ON_MOBILE
+        };
+        [
+            self.task_details.get(primary),
+            self.task_details.get(secondary),
+        ]
+    }
+
+    /// Video asset path from `task_config_v2.tasks[].assets` (`video.url`, falling back to
+    /// `video_low_res.url`), then `video_metadata.assets`.
+    pub fn video_asset_path(&self, prefer_mobile: bool) -> Option<&str> {
+        for task in self.ordered_video_tasks(prefer_mobile).into_iter().flatten() {
+            if let Some(url) = task.video_url.as_deref().filter(|s| !s.is_empty()) {
+                return Some(url);
+            }
+            if let Some(url) = task.video_low_res_url.as_deref().filter(|s| !s.is_empty()) {
+                return Some(url);
+            }
+        }
+        self.video_metadata_url
+            .as_deref()
+            .or(self.video_metadata_low_res_url.as_deref())
+            .or(self.video_metadata_hls_url.as_deref())
+    }
+
+    /// Video poster asset path from the watch-video task, falling back to `video_metadata` and `config.assets`.
+    pub fn video_thumbnail_path(&self, prefer_mobile: bool) -> Option<&str> {
+        for task in self.ordered_video_tasks(prefer_mobile).into_iter().flatten() {
+            if let Some(thumb) = task.video_thumbnail.as_deref().filter(|s| !s.is_empty()) {
+                return Some(thumb);
+            }
+        }
+        self.video_metadata_thumbnail
+            .as_deref()
+            .or_else(|| {
+                self.assets_video_thumbnail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| self.assets_hero.as_deref().filter(|s| !s.is_empty()))
+    }
+
+    /// Display dimensions for the watch-video task, if reported.
+    pub fn video_dimensions(&self, prefer_mobile: bool) -> Option<(u32, u32)> {
+        for task in self.ordered_video_tasks(prefer_mobile).into_iter().flatten() {
+            if let (Some(w), Some(h)) = (task.video_width, task.video_height)
+                && w > 0
+                && h > 0
+            {
+                return Some((w, h));
+            }
+        }
+        if let (Some(w), Some(h)) = (self.video_metadata_width, self.video_metadata_height)
+            && w > 0
+            && h > 0
+        {
+            return Some((w, h));
+        }
+        None
+    }
 }
 
 /// A quest (`rO` of module 247512).
@@ -588,6 +736,9 @@ impl QuestConfig {
 pub struct Quest {
     pub id: String,
     pub preview: bool,
+    pub targeted_content: Vec<u64>,
+    pub metadata_sealed: Option<String>,
+    pub traffic_metadata_sealed: Option<String>,
     pub config: QuestConfig,
     pub user_status: Option<UserStatus>,
 }
@@ -598,9 +749,20 @@ impl Quest {
         if value["config"]["config_version"].as_u64() != Some(2) {
             return None;
         }
+        let opt_str = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let metadata_sealed = opt_str(&value["metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["metadata_sealed"]));
+        let traffic_metadata_sealed = opt_str(&value["traffic_metadata_sealed"])
+            .or_else(|| opt_str(&value["config"]["traffic_metadata_sealed"]));
         Some(Quest {
             id: value["id"].as_str()?.to_owned(),
             preview: value["preview"].as_bool().unwrap_or(false),
+            targeted_content: value["targeted_content"]
+                .as_array()
+                .map(|list| list.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default(),
+            metadata_sealed,
+            traffic_metadata_sealed,
             config: QuestConfig::from_value(&value["config"]),
             user_status: value["user_status"]
                 .is_object()
@@ -643,6 +805,58 @@ impl Quest {
     /// `Y.GR` of module 710969: finished but not yet claimed.
     pub fn awaits_claim(&self) -> bool {
         self.is_completed() && !self.is_claimed()
+    }
+
+    /// `M(e)` of module 378187: enrolled, not completed, and not expired.
+    pub fn is_actively_enrolled(&self, now_ms: i64) -> bool {
+        !self.is_expired(now_ms) && self.is_enrolled() && !self.is_completed()
+    }
+
+    pub fn is_dismissed_for(&self, flag: u64) -> bool {
+        self.user_status
+            .as_ref()
+            .is_some_and(|status| (status.dismissed_quest_content & flag) != 0)
+    }
+
+    pub fn is_bar_dismissed(&self) -> bool {
+        self.is_dismissed_for(dismiss_flag::QUEST_BAR)
+    }
+
+    pub fn is_do_not_display(&self) -> bool {
+        self.config.has_feature(feature::DO_NOT_DISPLAY)
+    }
+
+    pub fn allows_quest_bar(&self) -> bool {
+        !self.is_do_not_display()
+            && !self.is_bar_dismissed()
+            && (self.is_enrolled()
+                || self.is_completed()
+                || self.targeted_content.is_empty()
+                || self.targeted_content.contains(&content::QUEST_BAR)
+                || self.targeted_content.contains(&content::QUEST_BAR_V2))
+    }
+
+    fn task_application_ids(&self, task_key: &str) -> Vec<String> {
+        if let Some(apps) = self
+            .config
+            .task_details
+            .get(task_key)
+            .map(|t| &t.applications)
+            .filter(|apps| !apps.is_empty())
+        {
+            return apps.clone();
+        }
+        self.config.application_id.iter().cloned().collect()
+    }
+
+    /// `pU` of module 792620 / 378187: desktop application IDs eligible for `PLAY_ON_DESKTOP`.
+    pub fn play_on_desktop_application_ids(&self) -> Vec<String> {
+        self.task_application_ids(task::PLAY_ON_DESKTOP)
+    }
+
+    /// `a2` of module 792620 / 378187: desktop application IDs eligible for `STREAM_ON_DESKTOP`.
+    pub fn stream_on_desktop_application_ids(&self) -> Vec<String> {
+        self.task_application_ids(task::STREAM_ON_DESKTOP)
     }
 
     // ---- Official task predicates (modules 792620, 814793) ----
@@ -1377,24 +1591,97 @@ pub struct QuestRequest {
 /// `QuestContent.QUEST_HOME_DESKTOP` (module 696292): the `location` of requests made from this page.
 pub const QUEST_HOME_DESKTOP: u64 = 11;
 
+/// `GET /quests/decision` (`QUEST_FETCH_QUEST_TO_DELIVER`, `fetchQuestToDeliver` of module 343559): the server picks
+/// the one quest a placement shows, or none.
+pub const DECISION_ROUTE: &str = "/quests/decision";
+
+/// Ad placements (module 252313): where a decided quest is shown.
+pub mod placement {
+    /// The Quest Bar above the account panel.
+    pub const DESKTOP_ACCOUNT_PANEL_AREA: u64 = 1;
+}
+
+/// The decision route for `placement`, with the servers the rail shows (at most 50, as the official client sends).
+pub fn decision_route(placement: u64, visible_guild_ids: &[crate::Id]) -> String {
+    let mut route = format!("{DECISION_ROUTE}?placement={placement}");
+    for id in visible_guild_ids.iter().take(50) {
+        route.push_str(&format!("&visible_guild_ids={id}"));
+    }
+    route
+}
+
+/// The answer of [`DECISION_ROUTE`]: the quest to show, if any, and how long the answer holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decision {
+    pub quest: Option<Quest>,
+    pub ttl_seconds: Option<u64>,
+}
+
+impl Decision {
+    /// `creative.creative_type` 1 (`QUEST`) carries the quest's config in `creative_content` and the user's status
+    /// beside it; 4 (`NO_FILL`), a bounty or a playable shows no quest here. An answer without a creative may carry
+    /// the config as `quest`.
+    pub fn from_value(value: &Value) -> Self {
+        const QUEST: u64 = 1;
+        let config = match &value["creative"] {
+            Value::Null => &value["quest"],
+            creative if creative["creative_type"].as_u64() == Some(QUEST) => {
+                &creative["creative_content"]
+            }
+            _ => &Value::Null,
+        };
+        let quest = config["id"].as_str().and_then(|id| {
+            let status = &value["user_status"];
+            let status = (status["quest_id"].as_str() == Some(id)).then(|| status.clone());
+            Quest::from_value(&serde_json::json!({
+                "id": id,
+                "config": config,
+                "user_status": status,
+            }))
+        });
+        Self {
+            quest,
+            ttl_seconds: value["response_ttl_seconds"].as_u64(),
+        }
+    }
+}
+
 /// Enrol in a quest: `POST /quests/{id}/enroll` (`enrollInQuest`, module 343559). The body is the location, the
-/// ad-decision fields (`Kc` of module 710969, `{is_targeted: false}` without a decision) and the two sealed blobs,
-/// null here because this page has no ad decision.
+/// ad-decision fields (`Kc` of module 710969, `{is_targeted: false}` without a decision) and the two sealed blobs.
 pub fn enroll_request(quest_id: &str, location: u64) -> QuestRequest {
+    enroll_request_with_metadata(quest_id, location, None, None)
+}
+
+pub fn enroll_request_with_metadata(
+    quest_id: &str,
+    location: u64,
+    metadata_sealed: Option<&str>,
+    traffic_metadata_sealed: Option<&str>,
+) -> QuestRequest {
     QuestRequest {
         method: "POST",
         route: format!("/quests/{quest_id}/enroll"),
         body: Some(json!({
             "location": location,
             "is_targeted": false,
-            "metadata_sealed": null,
-            "traffic_metadata_sealed": null,
+            "metadata_sealed": metadata_sealed,
+            "traffic_metadata_sealed": traffic_metadata_sealed,
         })),
     }
 }
 
 /// Claim a reward: `POST /quests/{id}/claim-reward` (`claimQuestReward`), the same body plus the `platform`.
 pub fn claim_reward_request(quest_id: &str, platform: u64, location: u64) -> QuestRequest {
+    claim_reward_request_with_metadata(quest_id, platform, location, None, None)
+}
+
+pub fn claim_reward_request_with_metadata(
+    quest_id: &str,
+    platform: u64,
+    location: u64,
+    metadata_sealed: Option<&str>,
+    traffic_metadata_sealed: Option<&str>,
+) -> QuestRequest {
     QuestRequest {
         method: "POST",
         route: format!("/quests/{quest_id}/claim-reward"),
@@ -1402,8 +1689,8 @@ pub fn claim_reward_request(quest_id: &str, platform: u64, location: u64) -> Que
             "platform": platform,
             "location": location,
             "is_targeted": false,
-            "metadata_sealed": null,
-            "traffic_metadata_sealed": null,
+            "metadata_sealed": metadata_sealed,
+            "traffic_metadata_sealed": traffic_metadata_sealed,
         })),
     }
 }
@@ -1450,6 +1737,32 @@ pub fn heartbeat_request_with_terminal(
     }
 }
 
+/// Progress of a desktop play/stream task including optional `executable_path`: `POST /quests/{id}/heartbeat`.
+pub fn heartbeat_request_desktop(
+    quest_id: &str,
+    stream_key: Option<&str>,
+    application_id: Option<&str>,
+    executable_path: Option<&str>,
+    terminal: bool,
+) -> QuestRequest {
+    let mut body = serde_json::Map::new();
+    if let Some(stream_key) = stream_key.filter(|s| !s.is_empty()) {
+        body.insert("stream_key".to_owned(), Value::from(stream_key));
+    }
+    if let Some(application_id) = application_id.filter(|s| !s.is_empty()) {
+        body.insert("application_id".to_owned(), Value::from(application_id));
+    }
+    if let Some(executable_path) = executable_path.filter(|s| !s.is_empty()) {
+        body.insert("executable_path".to_owned(), Value::from(executable_path));
+    }
+    body.insert("terminal".to_owned(), Value::Bool(terminal));
+    QuestRequest {
+        method: "POST",
+        route: format!("/quests/{quest_id}/heartbeat"),
+        body: Some(Value::Object(body)),
+    }
+}
+
 /// Progress of a video task: `POST /quests/{id}/video-progress` with `{timestamp}` in seconds.
 pub fn video_progress_request(quest_id: &str, timestamp: f64) -> QuestRequest {
     QuestRequest {
@@ -1461,12 +1774,20 @@ pub fn video_progress_request(quest_id: &str, timestamp: f64) -> QuestRequest {
 
 /// Dismiss a quest surface (`343559.g5`): `POST /quests/{questId}/dismissible-content/{questContent}/dismiss`.
 pub fn dismiss_content_request(quest_id: &str, quest_content: u64) -> QuestRequest {
+    dismiss_content_request_with_metadata(quest_id, quest_content, None)
+}
+
+pub fn dismiss_content_request_with_metadata(
+    quest_id: &str,
+    quest_content: u64,
+    traffic_metadata_sealed: Option<&str>,
+) -> QuestRequest {
     QuestRequest {
         method: "POST",
         route: format!("/quests/{quest_id}/dismissible-content/{quest_content}/dismiss"),
         body: Some(json!({
             "is_targeted": false,
-            "traffic_metadata_sealed": null,
+            "traffic_metadata_sealed": traffic_metadata_sealed,
         })),
     }
 }
@@ -1822,6 +2143,61 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_reads_the_quest_it_delivers_or_none() {
+        let config = quest(
+            "q",
+            "2026-01-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            &[],
+            &[4],
+        )["config"]
+            .clone();
+        let delivered = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "q", "dismissed_quest_content": 2},
+            "response_ttl_seconds": 300,
+        }));
+        let quest = delivered.quest.unwrap();
+        assert_eq!(quest.id, "q");
+        assert!(quest.is_dismissed_for(dismiss_flag::QUEST_BAR));
+        assert_eq!(delivered.ttl_seconds, Some(300));
+
+        // Another quest's status is not this one's.
+        let other = Decision::from_value(&json!({
+            "creative": {"creative_type": 1, "creative_content": config},
+            "user_status": {"quest_id": "other", "dismissed_quest_content": 2},
+        }));
+        assert!(other.quest.unwrap().user_status.is_none());
+
+        let legacy = Decision::from_value(&json!({"quest": config}));
+        assert_eq!(legacy.quest.unwrap().id, "q");
+
+        let no_fill = Decision::from_value(&json!({
+            "creative": {"creative_type": 4, "creative_content": {"ad_content_id": "x"}},
+            "response_ttl_seconds": 60,
+        }));
+        assert_eq!(no_fill.quest, None);
+        assert_eq!(no_fill.ttl_seconds, Some(60));
+        assert_eq!(Decision::from_value(&json!({})).quest, None);
+    }
+
+    #[test]
+    fn the_decision_route_names_the_placement_and_up_to_50_servers() {
+        assert_eq!(decision_route(1, &[]), "/quests/decision?placement=1");
+        assert_eq!(
+            decision_route(1, &[5, 6]),
+            "/quests/decision?placement=1&visible_guild_ids=5&visible_guild_ids=6"
+        );
+        let many: Vec<crate::Id> = (0..80).collect();
+        assert_eq!(
+            decision_route(1, &many)
+                .matches("visible_guild_ids")
+                .count(),
+            50
+        );
+    }
+
+    #[test]
     fn the_balance_is_fetched_once_and_reads_zero_until_it_arrives() {
         let mut balance = VirtualCurrencyStore::default();
         assert!(balance.should_fetch() && balance.shown() == 0);
@@ -1904,5 +2280,222 @@ mod tests {
         let video = video_progress_request("42", 12.5);
         assert_eq!(video.route, "/quests/42/video-progress");
         assert_eq!(video.body, Some(json!({"timestamp": 12.5})));
+
+        let desktop_beat = heartbeat_request_desktop(
+            "42",
+            None,
+            Some("1124351860434010172"),
+            Some("game.exe"),
+            false,
+        );
+        assert_eq!(desktop_beat.route, "/quests/42/heartbeat");
+        assert_eq!(
+            desktop_beat.body,
+            Some(json!({
+                "application_id": "1124351860434010172",
+                "executable_path": "game.exe",
+                "terminal": false,
+            }))
+        );
+    }
+
+    #[test]
+    fn quest_preserves_reward_platforms_and_sealed_metadata() {
+        let with_platforms = |platforms: Value, meta: Value| -> Quest {
+            Quest::from_value(&json!({
+                "id": "99",
+                "metadata_sealed": meta["m"],
+                "traffic_metadata_sealed": meta["t"],
+                "config": {
+                    "config_version": 2,
+                    "starts_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                    "rewards_config": {
+                        "rewards": [],
+                        "platforms": platforms
+                    }
+                }
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(with_platforms(json!([0]), json!({})).config.claim_platform(), 0);
+        assert_eq!(with_platforms(json!([4]), json!({})).config.claim_platform(), 4);
+        assert_eq!(with_platforms(json!([1, 4]), json!({})).config.claim_platform(), 4);
+        assert_eq!(with_platforms(json!([2]), json!({})).config.claim_platform(), 2);
+        assert_eq!(with_platforms(json!([]), json!({})).config.claim_platform(), 0);
+
+        let sealed = with_platforms(
+            json!([4]),
+            json!({"m": "sealed-meta-blob", "t": "sealed-traffic-blob"}),
+        );
+        assert_eq!(sealed.metadata_sealed.as_deref(), Some("sealed-meta-blob"));
+        assert_eq!(
+            sealed.traffic_metadata_sealed.as_deref(),
+            Some("sealed-traffic-blob")
+        );
+
+        let enroll = enroll_request_with_metadata(
+            &sealed.id,
+            QUEST_HOME_DESKTOP,
+            sealed.metadata_sealed.as_deref(),
+            sealed.traffic_metadata_sealed.as_deref(),
+        );
+        assert_eq!(enroll.body.as_ref().unwrap()["metadata_sealed"], json!("sealed-meta-blob"));
+        assert_eq!(
+            enroll.body.as_ref().unwrap()["traffic_metadata_sealed"],
+            json!("sealed-traffic-blob")
+        );
+
+        let claim = claim_reward_request_with_metadata(
+            &sealed.id,
+            sealed.config.claim_platform(),
+            QUEST_HOME_DESKTOP,
+            sealed.metadata_sealed.as_deref(),
+            sealed.traffic_metadata_sealed.as_deref(),
+        );
+        assert_eq!(claim.body.as_ref().unwrap()["platform"], json!(4));
+        assert_eq!(claim.body.as_ref().unwrap()["metadata_sealed"], json!("sealed-meta-blob"));
+        assert_eq!(
+            claim.body.as_ref().unwrap()["traffic_metadata_sealed"],
+            json!("sealed-traffic-blob")
+        );
+    }
+
+    #[test]
+    fn desktop_play_app_ids_and_video_task_assets_parse_cleanly() {
+        let play_quest = Quest::from_value(&json!({
+            "id": "play_1",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "application": {"id": "fallback_app"},
+                "messages": {"quest_name": "Play", "game_title": "Game", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "PLAY_ON_DESKTOP": {
+                            "type": "PLAY_ON_DESKTOP",
+                            "target": 900,
+                            "applications": [{"id": "app_a"}, {"id": "app_b"}]
+                        }
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            },
+            "user_status": {
+                "quest_id": "play_1",
+                "enrolled_at": "2026-01-02T00:00:00Z",
+                "completed_at": null,
+                "claimed_at": null
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            play_quest.play_on_desktop_application_ids(),
+            vec!["app_a".to_owned(), "app_b".to_owned()]
+        );
+        assert!(play_quest.is_actively_enrolled(1_767_312_000_000));
+
+        let watch_quest = Quest::from_value(&json!({
+            "id": "watch_1",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Watch", "game_title": "Trailer", "game_publisher": "Pub"},
+                "task_config_v2": {
+                    "tasks": {
+                        "WATCH_VIDEO": {
+                            "type": "WATCH_VIDEO",
+                            "target": 45,
+                            "assets": {
+                                "video": {"url": "hd.mp4", "width": 1920, "height": 1080, "thumbnail": "thumb.jpg"},
+                                "video_low_res": {"url": "sd.mp4", "width": 1280, "height": 720}
+                            },
+                            "messages": {"video_title": "Launch"}
+                        },
+                        "WATCH_VIDEO_ON_MOBILE": {
+                            "type": "WATCH_VIDEO_ON_MOBILE",
+                            "target": 45,
+                            "assets": {
+                                "video": {"url": "mobile.mp4", "width": 1080, "height": 1920}
+                            },
+                            "messages": {"video_title": "Mobile"}
+                        }
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(watch_quest.config.video_asset_path(false), Some("hd.mp4"));
+        assert_eq!(watch_quest.config.video_asset_path(true), Some("mobile.mp4"));
+        assert_eq!(watch_quest.config.video_thumbnail_path(false), Some("thumb.jpg"));
+        assert_eq!(watch_quest.config.video_dimensions(false), Some((1920, 1080)));
+
+        let metadata_quest = Quest::from_value(&json!({
+            "id": "watch_meta",
+            "config": {
+                "config_version": 2,
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "MetaWatch", "game_title": "Trailer", "game_publisher": "Pub"},
+                "task_config": {
+                    "tasks": {
+                        "WATCH_VIDEO": {"type": "WATCH_VIDEO", "target": 30}
+                    }
+                },
+                "video_metadata": {
+                    "assets": {
+                        "video_player_video": {"url": "meta.mp4", "width": 1280, "height": 720},
+                        "video_player_thumbnail": {"url": "meta_thumb.jpg"}
+                    }
+                },
+                "rewards_config": {"rewards": [], "platforms": [1]}
+            }
+        }))
+        .unwrap();
+        assert!(metadata_quest.is_watch_video());
+        assert_eq!(metadata_quest.config.video_asset_path(false), Some("meta.mp4"));
+        assert_eq!(metadata_quest.config.video_thumbnail_path(false), Some("meta_thumb.jpg"));
+        assert_eq!(metadata_quest.config.video_dimensions(false), Some((1280, 720)));
+    }
+
+    #[test]
+    fn parses_dismissed_content_and_gates_quest_bar() {
+        let mut hidden = Quest::from_value(&json!({
+            "id": "q_dismissed",
+            "targeted_content": [content::QUEST_BAR_V2],
+            "config": {
+                "config_version": 2,
+                "id": "q_dismissed",
+                "starts_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "messages": {"quest_name": "Box", "game_title": "Box", "game_publisher": "Pub"},
+                "task_config_v2": {"tasks": {"PLAY_ON_DESKTOP": {"type": "PLAY_ON_DESKTOP", "target": 900}}},
+                "rewards_config": {"rewards": [], "platforms": [0]}
+            },
+            "user_status": {
+                "quest_id": "q_dismissed",
+                "dismissed_quest_content": dismiss_flag::QUEST_BAR
+            }
+        }))
+        .unwrap();
+        assert!(hidden.is_bar_dismissed());
+        assert!(!hidden.allows_quest_bar());
+
+        hidden.user_status.as_mut().unwrap().dismissed_quest_content = 0;
+        assert!(hidden.allows_quest_bar());
+
+        hidden.targeted_content = vec![content::QUEST_HOME_DESKTOP];
+        assert!(!hidden.allows_quest_bar());
+
+        hidden.user_status.as_mut().unwrap().enrolled_at = Some("2026-02-01T00:00:00Z".into());
+        assert!(hidden.allows_quest_bar());
+
+        hidden.config.features.push(feature::DO_NOT_DISPLAY);
+        assert!(hidden.is_do_not_display());
+        assert!(!hidden.allows_quest_bar());
     }
 }

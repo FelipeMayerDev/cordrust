@@ -1465,17 +1465,22 @@ impl Root {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let games: Vec<String> = entries
+            let mut games: Vec<String> = Vec::new();
+            let mut seen_games = std::collections::HashSet::new();
+            for app in entries
                 .iter()
-                .filter_map(|entry| entry["extra"]["application_id"].as_str().map(str::to_owned))
-                .collect();
-            // 692969 reads each game's record (`shouldOpenGameProfile`) for the cards' badges and links.
-            for game in &games {
-                self.request_game_record(game);
+                .filter_map(|entry| entry["extra"]["application_id"].as_str())
+            {
+                if seen_games.insert(app) {
+                    games.push(app.to_owned());
+                }
             }
+            // 692969 reads each game's record (`shouldOpenGameProfile`) for the cards' badges and links.
+            self.request_game_records_batch(&games);
             if !games.is_empty() {
                 let query: Vec<String> = games
                     .iter()
+                    .take(20)
                     .map(|id| format!("application_ids={id}"))
                     .collect();
                 let _ = self.requests.send(Request::Fetch {
@@ -2765,8 +2770,9 @@ impl Root {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    this.full_profile = None;
                     if gift_cta {
-                        this.shop_open_gift(&sku_cta, cx);
+                        this.shop_open_gift(&sku_cta, Some(user), cx);
                     } else {
                         this.shop_open_product(&sku_cta, cx);
                     }

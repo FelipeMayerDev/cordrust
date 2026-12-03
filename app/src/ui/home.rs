@@ -1,7 +1,7 @@
 //! Home: the DM sidebar, the friends panel and direct messages. Geometry is from `design/dom/home/friends-darker-cozy.json`.
 
 use super::tooltip::{Body, Side, Tip};
-use super::{Root, avatar_source, color, icon, motion};
+use super::{Root, color, icon, motion};
 use crate::parity::Parity;
 use dc_state::{Id, PrivateChannel};
 use gpui::{
@@ -65,6 +65,7 @@ pub(super) fn home_sidebar_scroll() -> gpui::ScrollHandle {
 impl Root {
     pub(super) fn select_home(&mut self, channel: Option<Id>) {
         let same_channel = channel == self.channel;
+        self.gift_menu_open = false;
         self.better_backreading_save_current();
         // `CHANNEL_SELECT` of module 578818: opening the system DM clears the urgent message flag.
         self.urgent_message_channel_selected(channel);
@@ -100,10 +101,19 @@ impl Root {
         if channel != self.channel {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
+            self.picker = None;
+            self.plus_menu = false;
         }
         self.guild = None;
         self.channel = channel;
+        if channel.is_some() {
+            self.keys.pending_composer_focus = true;
+        }
+        if !same_channel {
+            self.pins_loading_more = false;
+        }
         // A message menu and the delete question act on the channel that was open when they were asked.
+        self.clear_transient_hovers();
         self.menu = None;
         self.submenu = None;
         self.confirm_delete = None;
@@ -275,11 +285,9 @@ impl Root {
                         })
                         .bg(color("--interactive-background-selected"))
                     })
-                    // `.interactive_zln_tS:hover` and `:active` (834050).
-                    .when(!selected, |this| {
-                        this.hover(|style| style.bg(color("--interactive-background-hover")))
-                            .active(|style| style.bg(color("--interactive-background-selected")))
-                    })
+                    // `.interactive_zln_tS:hover` and `:active` (834050) override `.interactiveSelected_zln_tS`.
+                    .hover(|style| style.bg(color("--interactive-background-hover")))
+                    .active(|style| style.bg(color("--interactive-background-selected")))
                     .child(icon(name, 20., tint))
                     .child(
                         div()
@@ -333,8 +341,10 @@ impl Root {
             return Some(self.group_list_row(channel, cx));
         }
         let recipient = self.stores.dm_recipient(channel)?.clone();
+        let blocked = self.is_blocked(recipient.id);
+        let ignored = self.stores.is_ignored(recipient.id);
         // Blocked or ignored people carry their mark where the close button would be.
-        let marked = self.is_blocked(recipient.id) || self.stores.is_ignored(recipient.id);
+        let marked = blocked || ignored;
         let id = channel.id;
         // 181254 `eY`: `t.isSystemDM()` (the system account's DM).
         let system = self.stores.is_system_dm(channel);
@@ -353,7 +363,6 @@ impl Root {
             .as_ref()
             .is_some_and(|open| open.target == super::context_menu::Target::Dm(id));
         let row_selected = selected || context_menu_open;
-        let avatar = self.images.get(&avatar_source(&recipient).0).cloned();
         // Module 935154: a Twitch or YouTube stream shows as the streaming status.
         let status = self.display_status(recipient.id, None);
         let look = row_look_with_menu(
@@ -378,6 +387,7 @@ impl Root {
         let group = SharedString::from(format!("dm-row-{id}"));
         // `Pinned` (flag 2048 of the "@me" channel override, `xl` of module 816662).
         let pinned = self.stores.guild_settings.channel(0, id).flags & 2048 != 0;
+        let accessory = dm_right_accessory(hovered, blocked, ignored, pinned);
         // 181254 `eY`: `e1 = null != x && (s || b || eo)` (shown when selected, hovered, context-menu open, or AlwaysAnimate).
         let show_nameplate = recipient.nameplate.is_some()
             && (row_selected
@@ -393,9 +403,13 @@ impl Root {
             .flatten();
         let row_banner = self.banners_everywhere_layer(&recipient, None, hovered, row_selected, cx);
         // Not in the pinned client: MessagePeek's age of the last message (`plugin_hooks/message_peek.rs`). The row's
-        // right end holds the call's time or the blocked mark while those show.
-        let (peek_time, peek_inline) =
-            match self.message_peek_time(id, hovered, row_selected, timer.is_some() || marked) {
+        // right end holds the call's time, pin icon, or blocked mark while those show.
+        let (peek_time, peek_inline) = match self.message_peek_time(
+            id,
+            hovered,
+            row_selected,
+            timer.is_some() || marked || pinned,
+        ) {
                 Some((time, true)) => (None, Some(time)),
                 Some((time, false)) => (Some(time), None),
                 None => (None, None),
@@ -429,8 +443,11 @@ impl Root {
                 .pt(px(1.))
                 .pl(px(9.))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_home(Some(id));
+                    if this.composer_reachable() {
+                        this.focus_composer(window, cx);
+                    }
                     cx.notify();
                 }))
                 .children(look.pill.then(|| unread_pill(look.dimmed)))
@@ -451,42 +468,42 @@ impl Root {
                         .gap(px(12.))
                         .text_color(color(tint))
                         // `.interactive_zln_tS:hover`, `:active` and `.interactiveSelected_zln_tS` (834050; `s || eo` in
-                        // 181254): a pressed or menu-open row looks like the selected one.
+                        // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
                             this.bg(color("--interactive-background-selected"))
                         })
-                        .when(!row_selected, |this| {
-                            this.hover(|style| style.bg(color("--interactive-background-hover")))
-                                .active(|style| {
-                                    style.bg(color("--interactive-background-selected"))
-                                })
-                        })
+                        .hover(|style| style.bg(color("--interactive-background-hover")))
+                        .active(|style| style.bg(color("--interactive-background-selected")))
                         .child(
                             div()
                                 .relative()
                                 .size(px(32.))
                                 // `.muted_TBNqol .avatar_TBNqol`.
                                 .when(look.dimmed, |avatar| avatar.opacity(0.3))
-                                .children(self.live_avatar(&recipient, 32., hovered, cx).or_else(
-                                    || {
-                                        if avatar.is_none() {
-                                            let (k, u) = super::avatar_source(&recipient);
-                                            self.want_image(k, u, cx);
-                                        }
-                                        avatar.map(|image| {
-                                            img(image)
-                                                .size(px(32.))
-                                                .rounded_full()
-                                                .into_any_element()
-                                        })
-                                    },
-                                ))
-                                // `r.isSystemUser() || (n = ...)`: the system account's avatar has no status.
-                                .when(!system || typing, |this| {
-                                    this.child(super::typing_avatar::status_corner(
-                                        &status,
+                                .child(self.decorated_avatar_custom(
+                                    &recipient,
+                                    super::member_avatars::AvatarOptions {
+                                        guild: None,
+                                        status: if system && !typing {
+                                            super::member_avatars::HIDDEN_STATUS
+                                        } else {
+                                            &status
+                                        },
+                                        size: super::member_avatars::Size::Member,
+                                        probe: false,
+                                        hovered: hovered || row_selected,
+                                        only_animate_decoration_on_hover: true,
                                         typing,
-                                        "--background-base-lowest",
+                                        avatar_override: None,
+                                        decoration_override: None,
+                                        speaking_ring: None,
+                                        tile_scope: "dm-row",
+                                    },
+                                    cx,
+                                ))
+                                .when(typing, |this| {
+                                    this.child(super::typing_avatar::typing_pill_overlay(
+                                        &status,
                                         32.,
                                         motion::key(&("dm-row-avatar", id)),
                                         super::typing_avatar::css_dots(&self.stores.experiments),
@@ -649,24 +666,31 @@ impl Root {
                                 .pr(px(8.))
                                 .child(self.elapsed_timer(start, cx).parity("dm-call-timer"))
                         }))
-                        .when(marked && !hovered, |this| {
-                            // `favoriteIcon_zln_tS`: the blocked (or ignored) mark, 16px with 8px after it.
-                            this.child(div().mr(px(8.)).child(icon(
-                                if self.is_blocked(recipient.id) {
-                                    "blocked"
-                                } else {
-                                    "eye_slash"
-                                },
-                                16.,
-                                "--text-default",
-                            )))
-                        })
-                        .when(hovered || (!marked && timer.is_none()), |this| {
-                            // `closeButton_zln_tS` replaces the call timer / favorite mark on row hover.
-                            this.child(
-                                // `closeButton_zln_tS` "Close DM": 18px, 8px from the right, at 0.7 while the row is
-                                // hovered. `closePrivateChannel`: DELETE /channels/{id}?silent=false, then Friends if it
-                                // was open.
+                        .children(match accessory {
+                            // `favoriteIcon_zln_tS`: blocked / ignored / pinned mark, 16px with 8px after it (`181254` `ez`/`eF`/`eH`).
+                            DmRightAccessory::Blocked => Some(
+                                div()
+                                    .mr(px(8.))
+                                    .flex_none()
+                                    .child(icon("blocked", 16., tint))
+                                    .into_any_element(),
+                            ),
+                            DmRightAccessory::Ignored => Some(
+                                div()
+                                    .mr(px(8.))
+                                    .flex_none()
+                                    .child(icon("eye_slash", 16., tint))
+                                    .into_any_element(),
+                            ),
+                            DmRightAccessory::Pinned => Some(
+                                div()
+                                    .mr(px(8.))
+                                    .flex_none()
+                                    .child(icon("pin", 16., tint))
+                                    .into_any_element(),
+                            ),
+                            DmRightAccessory::Close => Some(
+                                // `closeButton_zln_tS` "Close DM": 18px (24px plated), 8px from the right, only visible on row hover.
                                 div()
                                     .id(SharedString::from(format!("dm-close-{id}")))
                                     .mr(px(8.))
@@ -679,12 +703,7 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    // A pinned DM keeps the button at rest (frame menus2/dm-pinned: the row's own
-                                    // text colour at 0.7); the others show it under the pointer.
-                                    .opacity(if pinned { 0.7 } else { 0. })
-                                    .group_hover(group, |style| {
-                                        style.opacity(if show_nameplate { 0.9 } else { 0.7 })
-                                    })
+                                    .opacity(if show_nameplate { 0.9 } else { 0.7 })
                                     .hover(move |style| {
                                         let style = style.opacity(1.);
                                         if show_nameplate {
@@ -697,8 +716,10 @@ impl Root {
                                         cx.stop_propagation();
                                         this.close_dm(id, cx);
                                     }))
-                                    .child(icon("friend_ignore", 16., tint)),
-                            )
+                                    .child(icon("friend_ignore", 16., tint))
+                                    .into_any_element(),
+                            ),
+                            DmRightAccessory::None => None,
                         }),
                 )
                 .into_any_element(),
@@ -743,6 +764,9 @@ impl Root {
     pub(super) fn close_dm_with(&mut self, channel: Id, silent: bool, cx: &mut Context<Self>) {
         // Not in the pinned client: RelationshipNotifier keeps quiet about a group you leave.
         super::plugin_hooks::relationship_removed_by_you(None, None, Some(channel));
+        if self.hovered_dm == Some(channel) {
+            self.hovered_dm = None;
+        }
         self.stores
             .private_channels
             .retain(|known| known.id != channel);
@@ -1479,12 +1503,56 @@ pub(super) fn unread_pill(dimmed: bool) -> AnyElement {
         .into_any_element()
 }
 
+/// Trailing icon of a DM row in the sidebar (`iconsContainer_zln_tS`, module 181254).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DmRightAccessory {
+    None,
+    Close,
+    Blocked,
+    Ignored,
+    Pinned,
+}
+
+/// Resolves the trailing icon of a DM row (`181254` `eK ? eH() : eQ ? eF() : eY ? ez() : null`, with `.closeButton_zln_tS`
+/// replacing it on hover).
+pub(super) fn dm_right_accessory(
+    hovered: bool,
+    blocked: bool,
+    ignored: bool,
+    pinned: bool,
+) -> DmRightAccessory {
+    if hovered {
+        DmRightAccessory::Close
+    } else if blocked {
+        DmRightAccessory::Blocked
+    } else if ignored {
+        DmRightAccessory::Ignored
+    } else if pinned {
+        DmRightAccessory::Pinned
+    } else {
+        DmRightAccessory::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::name_styles::Display;
     use super::{
-        DM_BOLD_FONT_OPACITY, dm_name_display, rail_icon_crop, row_look, row_look_with_menu,
+        DM_BOLD_FONT_OPACITY, DmRightAccessory, dm_name_display, dm_right_accessory,
+        rail_icon_crop, row_look, row_look_with_menu,
     };
+
+    #[test]
+    fn dm_right_accessory_matches_hover_blocked_ignored_pinned_precedence() {
+        assert_eq!(dm_right_accessory(false, false, false, false), DmRightAccessory::None);
+        assert_eq!(dm_right_accessory(true, false, false, false), DmRightAccessory::Close);
+        assert_eq!(dm_right_accessory(false, false, false, true), DmRightAccessory::Pinned);
+        assert_eq!(dm_right_accessory(true, false, false, true), DmRightAccessory::Close);
+        assert_eq!(dm_right_accessory(false, true, false, true), DmRightAccessory::Blocked);
+        assert_eq!(dm_right_accessory(false, false, true, true), DmRightAccessory::Ignored);
+        assert_eq!(dm_right_accessory(false, true, true, false), DmRightAccessory::Blocked);
+        assert_eq!(dm_right_accessory(true, true, true, true), DmRightAccessory::Close);
+    }
 
     #[test]
     fn dm_row_name_display_matches_official_states() {

@@ -10,7 +10,9 @@
 //! Nothing here runs in a harness run: the scan thread is never started and [`presence_refused`] stops every
 //! presence update, so a capture can neither detect a game nor change the test account's status.
 
+use dc_detect::matcher::{CURRENT_OS, RawBlocklist, RawDetectableEntry, parse_raw_games_for_os};
 use dc_detect::{Blocklist, Candidate, DetectableGame, Detectables, Detected};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -61,7 +63,7 @@ pub enum DueFetch {
 
 #[derive(Default)]
 struct Shared {
-    lists: Detectables,
+    lists: Arc<Detectables>,
     generation: u64,
     games_from_net: bool,
     non_games_from_net: bool,
@@ -366,13 +368,15 @@ impl Runtime {
             _ => self.meta.non_games = entry,
         }
         if let Ok(mut shared) = self.shared.lock() {
+            let owned_games = Arc::try_unwrap(games).unwrap_or_else(|arc| (*arc).clone());
+            let lists = Arc::make_mut(&mut shared.lists);
             match known {
                 GAMES_KEY => {
-                    shared.lists.games = (*games).clone();
+                    lists.games = owned_games;
                     shared.games_from_net = true;
                 }
                 _ => {
-                    shared.lists.non_games = (*games).clone();
+                    lists.non_games = owned_games;
                     shared.non_games_from_net = true;
                 }
             }
@@ -411,17 +415,26 @@ impl Runtime {
             _ => self.meta.blocklist = entry,
         }
         if let Ok(mut shared) = self.shared.lock() {
+            let lists = Arc::make_mut(&mut shared.lists);
             match known {
                 GAMES_KEY => {
-                    shared.lists.games = DetectableGame::list_from_json(body);
+                    let mut parsed = DetectableGame::list_from_json(body);
+                    for game in &mut parsed {
+                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                    }
+                    lists.games = parsed;
                     shared.games_from_net = true;
                 }
                 NON_GAMES_KEY => {
-                    shared.lists.non_games = DetectableGame::list_from_json(body);
+                    let mut parsed = DetectableGame::list_from_json(body);
+                    for game in &mut parsed {
+                        game.executables.retain(|exe| exe.os == CURRENT_OS);
+                    }
+                    lists.non_games = parsed;
                     shared.non_games_from_net = true;
                 }
                 _ => {
-                    shared.lists.blocklist = Blocklist::from_json(body);
+                    lists.blocklist = Blocklist::from_json(body);
                     shared.blocklist_from_net = true;
                 }
             }
@@ -444,7 +457,7 @@ impl Runtime {
     /// `setGameCandidateOverrides`: the games added by hand, as `(path, name)`.
     pub fn set_overrides(&self, overrides: Vec<(String, String)>) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.lists.overrides = overrides;
+            Arc::make_mut(&mut shared.lists).overrides = overrides;
             shared.generation = shared.generation.wrapping_add(1);
         }
         notify_wake(&self.wake);
@@ -463,18 +476,17 @@ impl Runtime {
             .name("game-scan".into())
             .spawn(move || {
                 let mut seen_generation = u64::MAX;
-                let mut cached_lists = Detectables::default();
+                let mut cached_lists = Arc::new(Detectables::default());
                 let mut cached_index = dc_detect::Index::default();
                 loop {
                     let seq = wake.0.lock().map_or(0, |s| *s);
                     if let Ok(guard) = shared.lock()
                         && guard.generation != seen_generation
                     {
-                        cached_lists = guard.lists.clone();
+                        cached_lists = Arc::clone(&guard.lists);
                         seen_generation = guard.generation;
                         drop(guard);
-                        cached_index =
-                            dc_detect::Index::build(&cached_lists, dc_detect::matcher::WINDOWS);
+                        cached_index = dc_detect::Index::build(&cached_lists, CURRENT_OS);
                     }
                     let scan = scan_with(&cached_lists, &cached_index);
                     if updates
@@ -496,55 +508,98 @@ impl Runtime {
     }
 }
 
-fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
-    let value = {
-        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
-        cache_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null)
-    };
-    if !value.is_object() {
-        return;
+#[derive(Deserialize, Default)]
+struct DiskCachePart<T> {
+    at: Option<u64>,
+    etag: Option<String>,
+    #[serde(default)]
+    cdn: bool,
+    body: Option<T>,
+}
+
+impl<T> DiskCachePart<T> {
+    fn to_meta(&self) -> Option<MetaEntry> {
+        Some(MetaEntry {
+            at: self.at?,
+            etag: self.etag.clone(),
+            cdn: self.cdn,
+        })
     }
-    let meta = CacheMeta::from_value(&value);
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DiskCacheDoc {
+    games: Option<DiskCachePart<Vec<RawDetectableEntry>>>,
+    non_games: Option<DiskCachePart<Vec<RawDetectableEntry>>>,
+    blocklist: Option<DiskCachePart<RawBlocklist>>,
+}
+
+fn load_disk_cache_into(shared: &Mutex<Shared>, wake: &WakeSignal) {
+    let bytes = {
+        let _guard = CACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        cache_path().and_then(|path| std::fs::read(path).ok())
+    };
+    let Some(bytes) = bytes else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_slice::<DiskCacheDoc>(&bytes) else {
+        return;
+    };
+    drop(bytes);
+
+    let meta = CacheMeta {
+        games: doc.games.as_ref().and_then(DiskCachePart::to_meta),
+        non_games: doc.non_games.as_ref().and_then(DiskCachePart::to_meta),
+        blocklist: doc.blocklist.as_ref().and_then(DiskCachePart::to_meta),
+    };
     if !meta_path().is_some_and(|p| p.exists()) {
         meta.write();
     }
-    let games = value
-        .get("games")
-        .and_then(|e| e.get("body"))
-        .map(DetectableGame::list_from_json);
-    let non_games = value
-        .get("nonGames")
-        .and_then(|e| e.get("body"))
-        .map(DetectableGame::list_from_json);
-    let blocklist = value
-        .get("blocklist")
-        .and_then(|e| e.get("body"))
-        .map(Blocklist::from_json);
+
+    let games = doc
+        .games
+        .and_then(|part| part.body)
+        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+    let non_games = doc
+        .non_games
+        .and_then(|part| part.body)
+        .map(|raw| parse_raw_games_for_os(raw, Some(CURRENT_OS)));
+    let blocklist = doc
+        .blocklist
+        .and_then(|part| part.body)
+        .map(RawBlocklist::into_blocklist);
+
     let mut updated = false;
     if let Ok(mut guard) = shared.lock() {
-        if !guard.games_from_net
+        let Shared {
+            lists,
+            games_from_net,
+            non_games_from_net,
+            blocklist_from_net,
+            generation,
+        } = &mut *guard;
+        let lists = Arc::make_mut(lists);
+        if !*games_from_net
             && let Some(games) = games
         {
-            guard.lists.games = games;
+            lists.games = games;
             updated = true;
         }
-        if !guard.non_games_from_net
+        if !*non_games_from_net
             && let Some(non_games) = non_games
         {
-            guard.lists.non_games = non_games;
+            lists.non_games = non_games;
             updated = true;
         }
-        if !guard.blocklist_from_net
+        if !*blocklist_from_net
             && let Some(blocklist) = blocklist
         {
-            guard.lists.blocklist = blocklist;
+            lists.blocklist = blocklist;
             updated = true;
         }
         if updated {
-            guard.generation = guard.generation.wrapping_add(1);
+            *generation = generation.wrapping_add(1);
         }
     }
     if updated {
@@ -558,22 +613,89 @@ pub(crate) fn parse_and_cache_cdn(
     etag: Option<&str>,
     bytes: &[u8],
 ) -> Option<Arc<Vec<DetectableGame>>> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    if !value.is_array() {
-        return None;
+    let parsed = DetectableGame::list_from_bytes_for_os(bytes, Some(CURRENT_OS))?;
+    let games = Arc::new(parsed);
+    if !cfg!(test) {
+        let key_owned = key.to_owned();
+        let etag_owned = etag.map(str::to_owned);
+        let bytes_owned = bytes.to_vec();
+        let now = now_ms();
+        let _ = std::thread::Builder::new()
+            .name("detectables-cdn-save".into())
+            .spawn(move || {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes_owned)
+                    && value.is_array()
+                {
+                    persist_cache_part(&key_owned, now, etag_owned.as_deref(), true, Some(&value));
+                }
+            });
     }
-    let games = Arc::new(DetectableGame::list_from_json(&value));
-    persist_cache_part(key, now_ms(), etag, true, Some(&value));
     Some(games)
 }
 
-fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
-    let Ok(processes) = dc_detect::running_processes() else {
-        return GameScan::default();
-    };
-    let windows = dc_detect::visible_window_pids();
-    let scan = lists.scan_with_index(&processes, dc_detect::matcher::WINDOWS, index);
-    let candidates = lists.candidates(&processes, &windows, &scan, dc_detect::matcher::WINDOWS);
+fn normalize_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn append_steam_detected_games(
+    lists: &Detectables,
+    index: &dc_detect::Index,
+    games: &mut Vec<Detected>,
+    steam_app_ids: &[u32],
+    window_titles: &std::collections::HashMap<u32, String>,
+) {
+    for &app_id in steam_app_ids {
+        let Some(game) = index.match_steam_app_id(app_id, lists) else {
+            continue;
+        };
+        if lists.non_games.iter().any(|ng| ng.id == game.id) {
+            continue;
+        }
+        if games.iter().any(|existing| {
+            existing.id.as_deref() == Some(game.id.as_str())
+                || existing.name.eq_ignore_ascii_case(&game.name)
+        }) {
+            continue;
+        }
+        let game_norm = normalize_title(&game.name);
+        let matched_pid = if game_norm.len() >= 4 {
+            window_titles.iter().find_map(|(pid, title)| {
+                let title_norm = normalize_title(title);
+                (!title_norm.is_empty()
+                    && (title_norm == game_norm
+                        || (game_norm.len() >= 5 && title_norm.contains(&game_norm))))
+                .then_some(*pid)
+            })
+        } else {
+            None
+        };
+        let pid = matched_pid.unwrap_or(0x8000_0000 | (app_id & 0x7FFF_FFFF));
+        games.push(Detected {
+            pid,
+            exe_path: format!("steam://rungameid/{app_id}"),
+            exe_name: format!("steam_app_{app_id}"),
+            id: Some(game.id.clone()),
+            name: game.name.clone(),
+            is_launcher: false,
+            elevated: false,
+        });
+    }
+}
+
+fn scan_with_inputs(
+    lists: &Detectables,
+    index: &dc_detect::Index,
+    processes: &[dc_detect::Process],
+    windows: &std::collections::HashSet<u32>,
+    steam_app_ids: &[u32],
+    window_titles: &std::collections::HashMap<u32, String>,
+    foreground: Option<u32>,
+) -> GameScan {
+    let scan = lists.scan_with_index(processes, dc_detect::matcher::WINDOWS, index);
+    let candidates = lists.candidates(processes, windows, &scan, dc_detect::matcher::WINDOWS);
     let streamer_tools = scan
         .observed
         .iter()
@@ -587,7 +709,8 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         })
         .count();
     let mut games = scan.games;
-    dc_detect::matcher::keep_windowed(&mut games, &windows);
+    dc_detect::matcher::keep_windowed(&mut games, windows);
+    append_steam_detected_games(lists, index, &mut games, steam_app_ids, window_titles);
     let spotify_running = scan.observed.iter().any(|(app, _)| app.name == "Spotify");
     // Prefer real game executables over launchers in visible-game selection.
     games.sort_by_key(|game| game.is_launcher);
@@ -596,8 +719,26 @@ fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
         streamer_tools,
         games,
         candidates,
-        foreground: dc_detect::foreground_pid(),
+        foreground,
     }
+}
+
+fn scan_with(lists: &Detectables, index: &dc_detect::Index) -> GameScan {
+    let Ok(processes) = dc_detect::running_processes() else {
+        return GameScan::default();
+    };
+    let windows = dc_detect::visible_window_pids();
+    let steam_app_ids = dc_detect::steam_running_app_ids();
+    let window_titles = dc_detect::window_titles_by_pid();
+    scan_with_inputs(
+        lists,
+        index,
+        &processes,
+        &windows,
+        &steam_app_ids,
+        &window_titles,
+        dc_detect::foreground_pid(),
+    )
 }
 
 /// `SelfPresenceStore`'s filter for the activities (module 894768 `V`, `kv` in module 674378): nothing is shared
@@ -1122,5 +1263,48 @@ mod tests {
         let list = shared_local_activities(&local, None, Some(other), true, "online");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["name"], "P.T. Silent Hills");
+    }
+
+    #[test]
+    fn steam_running_app_id_detects_steam_only_game_and_populates_presence() {
+        let lists = Detectables {
+            games: DetectableGame::list_from_json(&json!([
+                {
+                    "id": "1547094342005686332",
+                    "name": "Halloween: The Game",
+                    "executables": [],
+                    "third_party_skus": [{"distributor": "steam", "id": "3219630"}]
+                }
+            ])),
+            non_games: Vec::new(),
+            overrides: Vec::new(),
+            blocklist: Blocklist::default(),
+        };
+        let index = dc_detect::Index::build(&lists, dc_detect::matcher::WINDOWS);
+        let titles = std::collections::HashMap::from([(4242_u32, "Halloween: The Game".to_owned())]);
+        let scan = scan_with_inputs(
+            &lists,
+            &index,
+            &[],
+            &std::collections::HashSet::from([4242]),
+            &[3219630],
+            &titles,
+            Some(4242),
+        );
+        assert_eq!(scan.games.len(), 1);
+        assert_eq!(scan.games[0].pid, 4242);
+        assert_eq!(scan.games[0].id.as_deref(), Some("1547094342005686332"));
+        assert_eq!(scan.games[0].name, "Halloween: The Game");
+
+        let activity = json!({
+            "type": 0,
+            "name": scan.games[0].name,
+            "application_id": scan.games[0].id,
+            "timestamps": {"start": 1000}
+        });
+        let local = dc_state::local_activity::LocalActivityStore::default();
+        let out = shared_local_activities(&local, None, Some(activity), true, "online");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["application_id"], "1547094342005686332");
     }
 }

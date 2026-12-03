@@ -67,7 +67,13 @@ fn channel_title_parts(
     Some((thread.name.clone(), parent.map(|p| p.name.clone())))
 }
 
+#[cfg(test)]
 fn fallback_body(message: &Value) -> String {
+    fallback_body_with(message, &|span| span.source().to_owned())
+}
+
+/// [`fallback_body`], with each span of the content read by `text`: the window resolves mentions to names there.
+fn fallback_body_with(message: &Value, text: &dyn Fn(&dc_markdown::Span) -> String) -> String {
     if let Some(sticker) = message["sticker_items"]
         .as_array()
         .and_then(|items| items.first())
@@ -85,9 +91,17 @@ fn fallback_body(message: &Value) -> String {
         return format!("[poll] {question}");
     }
     if let Some(content) = message["content"].as_str().filter(|text| !text.is_empty()) {
+        use dc_markdown::Block;
         return dc_markdown::parse(content)
             .iter()
-            .map(super::block_text)
+            .map(|block| match block {
+                Block::Paragraph(spans)
+                | Block::Quote(spans)
+                | Block::Subtext(spans)
+                | Block::Heading { spans, .. }
+                | Block::ListItem { spans, .. } => spans.iter().map(text).collect(),
+                Block::Code { text, .. } => text.clone(),
+            })
             .collect::<Vec<_>>()
             .join("\n");
     }
@@ -162,11 +176,17 @@ impl Root {
         let user = self.stores.current_user.as_ref().map(|user| user.id);
         let disabled = !crate::notifications::switch_value("enable_unread_message_badge", user)
             .unwrap_or(true);
-        let requests = dc_state::unread::desktop_requests(&self.stores);
+        let requests = if super::plugin_hooks::hide_friend_request_count() {
+            0
+        } else {
+            dc_state::unread::desktop_requests(&self.stores)
+        };
         let count =
             dc_state::unread::badge_count(counts.high_mentions, requests, counts.unread, disabled);
-        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing.
-        if !crate::plugin_on!("NoSystemBadge") {
+        // Not in the pinned client: NoSystemBadge makes `setBadge` do nothing; clear any existing badge if toggled on.
+        if crate::plugin_on!("NoSystemBadge") {
+            self.notification_runtime.clear_badge_if_shown();
+        } else {
             self.notification_runtime.badge(count);
         }
         self.refresh_tray(dc_state::unread::tray_unread(
@@ -249,7 +269,95 @@ impl Root {
                 })
                 .collect();
         }
-        fallback_body(message)
+        let guild = message["guild_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Id>().ok())
+            .or_else(|| {
+                let channel = message["channel_id"].as_str()?.parse::<Id>().ok()?;
+                self.stores
+                    .guilds
+                    .iter()
+                    .find(|guild| {
+                        guild.channels.iter().any(|known| known.id == channel)
+                            || guild.threads.iter().any(|thread| thread.id == channel)
+                    })
+                    .map(|guild| guild.id)
+            });
+        fallback_body_with(message, &|span| {
+            self.notification_span_text(guild, message, span)
+        })
+    }
+
+    /// A span of a notification's text as the message shows it: a user mention is `@` and the name the server shows
+    /// (a nickname first), a role mention `@` and the role, a channel mention `#` and the channel, a custom emoji its
+    /// `:name:`. Anything the client does not know stays as written, as in a message.
+    fn notification_span_text(
+        &self,
+        guild: Option<Id>,
+        message: &Value,
+        span: &dc_markdown::Span,
+    ) -> String {
+        use dc_markdown::Kind;
+        let in_guild = self.guild_by_id(guild);
+        let named = match &span.kind {
+            Kind::User(id) => {
+                // The message names the users it mentions, with their server nickname: they need not be in the
+                // client's stores.
+                let mentioned = message["mentions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|user| user["id"].as_str() == Some(id.to_string().as_str()));
+                let nick = guild
+                    .and_then(|guild| self.stores.members.get(guild, *id))
+                    .and_then(|member| member.nick.clone())
+                    .or_else(|| {
+                        mentioned
+                            .and_then(|user| user["member"]["nick"].as_str())
+                            .map(str::to_owned)
+                    });
+                nick.or_else(|| {
+                    self.stores
+                        .users
+                        .get(id)
+                        .map(|user| self.guild_display_name_in(guild, user))
+                })
+                .or_else(|| {
+                    mentioned.and_then(|user| {
+                        user["global_name"]
+                            .as_str()
+                            .or_else(|| user["username"].as_str())
+                            .map(str::to_owned)
+                    })
+                })
+                .map(|name| format!("@{name}"))
+            }
+            Kind::Role(id) => in_guild
+                .and_then(|guild| guild.roles.get(id))
+                .map(|role| format!("@{role}")),
+            Kind::Channel(id) => self
+                .stores
+                .guilds
+                .iter()
+                .find_map(|guild| {
+                    guild
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == *id)
+                        .map(|channel| channel.name.clone())
+                        .or_else(|| {
+                            guild
+                                .threads
+                                .iter()
+                                .find(|thread| thread.id == *id)
+                                .map(|thread| thread.name.clone())
+                        })
+                })
+                .map(|name| format!("#{name}")),
+            Kind::Emoji { name, .. } => Some(format!(":{name}:")),
+            _ => None,
+        };
+        named.unwrap_or_else(|| span.source().to_owned())
     }
 
     pub(super) fn notify_message(&mut self, message: &Value, cx: &mut Context<Self>) {
@@ -264,13 +372,21 @@ impl Root {
         );
         // Not in the pinned client: OnePingPerDM's one sound per unread DM (`plugin_hooks.rs`).
         let decision = super::plugin_hooks::one_ping_per_dm(&self.stores, message, decision);
+        let overlay_handles = self.overlay_handles_text_notifications();
+        let msg_id = message["id"].as_str().and_then(|id| id.parse::<Id>().ok());
+        let (deliver_desktop, deliver_flash) = Self::should_deliver_desktop(
+            decision.desktop,
+            decision.flash,
+            self.notification_focused,
+            overlay_handles,
+        );
         // Not in the pinned client: PingNotifications (`plugin_hooks/ping_notifications.rs`).
         self.ping_notifications_dispatch(message, decision.desktop, cx);
         self.toast_notifications_on_message(message, cx);
         if let Some(sound) = decision.sound {
-            self.notification_sound(sound, cx);
+            self.notification_sound_for_message(msg_id, sound, cx);
         }
-        if decision.flash && !self.notification_focused {
+        if deliver_flash {
             self.notification_runtime.flash(true);
         }
         if let Some(channel) = message["channel_id"]
@@ -341,6 +457,9 @@ impl Root {
         self.overlay_text_notice(channel, &author, title.clone(), body.clone(), cx);
         // Not in the pinned client: XSOverlay VR notifications (`plugin_hooks/xs_overlay.rs`).
         self.xs_overlay_on_message(message, channel, &author, &title, &body, cx);
+        if !deliver_desktop {
+            return;
+        }
         // Module 534765 passes the author's avatar with `isUserAvatar`, and module 119622 waits for it before it shows
         // the notification: the server avatar first, then the account's, then the default one.
         let guild = self
@@ -428,6 +547,38 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    fn should_deliver_desktop(
+        decision_desktop: bool,
+        decision_flash: bool,
+        window_focused: bool,
+        overlay_handles: bool,
+    ) -> (bool, bool) {
+        (
+            decision_desktop && !overlay_handles,
+            decision_flash && !window_focused && !overlay_handles,
+        )
+    }
+
+    pub(in crate::ui) fn overlay_handles_text_notifications(&self) -> bool {
+        self.overlay.shown.is_some()
+            && !self.overlay_notification_disabled(dc_overlay::store::TEXT_CHAT)
+    }
+
+    pub(in crate::ui) fn notification_sound_for_message(
+        &mut self,
+        message_id: Option<Id>,
+        sound: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if message_id.is_some() && self.last_sound_message_id == message_id {
+            return;
+        }
+        if let Some(id) = message_id {
+            self.last_sound_message_id = Some(id);
+        }
+        self.notification_sound(sound, cx);
     }
 
     fn notification_sound(&mut self, sound: &'static str, cx: &mut Context<Self>) {
@@ -562,6 +713,15 @@ mod tests {
             "Sent a voice message"
         );
         assert_eq!(fallback_body(&json!({"content":"**hello**"})), "hello");
+        // The window reads each span: a mention comes out as its name, the rest as written.
+        let named = fallback_body_with(&json!({"content":"hi <@5>, see <#9>"}), &|span| match span
+            .kind
+        {
+            dc_markdown::Kind::User(5) => "@five".to_owned(),
+            dc_markdown::Kind::Channel(9) => "#nine".to_owned(),
+            _ => span.source().to_owned(),
+        });
+        assert_eq!(named, "hi @five, see #nine");
     }
 
     #[test]
@@ -572,5 +732,14 @@ mod tests {
         assert_eq!(icon.get_pixel(10, 10)[3], 255);
         assert_eq!(icon.get_pixel(0, 0)[3], 0);
         assert_eq!(icon.get_pixel(10, 10)[0], 10);
+    }
+
+    #[test]
+    fn overlay_suppresses_duplicate_desktop_toast_and_flash() {
+        assert_eq!(Root::should_deliver_desktop(true, true, false, false), (true, true));
+        assert_eq!(Root::should_deliver_desktop(true, true, true, false), (true, false));
+        assert_eq!(Root::should_deliver_desktop(true, true, false, true), (false, false));
+        assert_eq!(Root::should_deliver_desktop(false, true, false, false), (false, true));
+        assert_eq!(Root::should_deliver_desktop(false, true, false, true), (false, false));
     }
 }
