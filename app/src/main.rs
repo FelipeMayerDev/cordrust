@@ -840,6 +840,15 @@ fn run() -> Result<()> {
     dc_voice::shutdown();
     // A call still open leaves with the gateway's close.
     net::close_gateway_at_exit();
+    // Dropping a Tokio runtime waits for every `spawn_blocking` job. Give ordinary disk and decode work a short
+    // chance to finish, but do not let a stuck background worker keep the whole app alive for minutes.
+    let shutdown_started = std::time::Instant::now();
+    tracing::debug!("network runtime shutdown started");
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    tracing::info!(
+        elapsed_ms = shutdown_started.elapsed().as_millis() as u64,
+        "network runtime shutdown finished"
+    );
     Ok(())
 }
 
