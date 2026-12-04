@@ -1,6 +1,6 @@
 //! H.264 decoding of Annex B access units: the Windows Media Foundation decoder (`CLSID_MSH264DecoderMFT`, on its
-//! multi-threaded CPU path: see `mf.rs` for why not DXVA) first, openh264 when that is missing or fails to start. VP8
-//! frames go to libvpx (`vp8.rs`), behind the same [`Decoder`].
+//! multi-threaded CPU path: see `mf.rs` for why not DXVA) first, openh264 when that is missing, fails to start, or
+//! rejects a live stream. VP8 frames go to libvpx (`vp8.rs`), behind the same [`Decoder`].
 //!
 //! No threads live in here and nothing is shared: one [`Decoder`] per remote source, driven by whichever thread the
 //! caller picks. The hardware path keeps COM state on the thread that made it, so a `Decoder` is not `Send`; make it on
@@ -209,7 +209,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// Hardware when the machine has the Media Foundation decoder, openh264 otherwise.
+    /// Hardware when the machine has the Media Foundation decoder, openh264 otherwise or if it rejects a live stream.
     pub fn new() -> Result<Self> {
         Self::hardware().or_else(|error| {
             tracing::debug!("hardware H.264 decoder unavailable: {error}");
@@ -325,9 +325,29 @@ impl Decoder {
             .ok_or(DecodeError::Failed)?
             .decode(access_unit)
         {
+            Ok(None) if keyframe => {
+                // In live low-latency mode the first IDR should produce a picture immediately. If MF accepted the
+                // input but emitted none, try the same keyframe on openh264 before waiting for another PLI round.
+                #[cfg(windows)]
+                if self.codec == Codec::H264
+                    && matches!(self.inner.as_ref(), Some(Inner::Hardware(_)))
+                {
+                    return self.fallback_live(access_unit, keyframe);
+                }
+                None
+            }
             Ok(picture) => picture,
             Err(error) => {
                 tracing::debug!("{:?} decode failed: {error}", self.codec);
+                // A Media Foundation transform can start successfully yet reject a peer's H.264 profile or output
+                // format. Retrying that transform at every keyframe leaves the remote tile blank indefinitely.
+                // Switch to openh264 and retry this access unit if it is itself a keyframe.
+                #[cfg(windows)]
+                if self.codec == Codec::H264
+                    && matches!(self.inner.as_ref(), Some(Inner::Hardware(_)))
+                {
+                    return self.fallback_live(access_unit, keyframe);
+                }
                 self.needs_keyframe = true;
                 self.dirty = true;
                 return Err(DecodeError::Failed);
@@ -337,6 +357,50 @@ impl Decoder {
             self.needs_keyframe = false;
         }
         Ok(picture)
+    }
+
+    /// Switches a live Windows H.264 decoder to openh264 after Media Foundation rejects a stream. A keyframe can be
+    /// retried immediately; for any other picture, the receive loop asks the sender for the next keyframe.
+    #[cfg(windows)]
+    fn fallback_live(
+        &mut self,
+        access_unit: &[u8],
+        keyframe: bool,
+    ) -> std::result::Result<Option<Picture>, DecodeError> {
+        let software = match Inner::software() {
+            Ok(software) => software,
+            Err(error) => {
+                tracing::debug!("openh264 fallback could not start: {error}");
+                self.needs_keyframe = true;
+                self.dirty = true;
+                return Err(DecodeError::Failed);
+            }
+        };
+        tracing::warn!(
+            "Media Foundation H.264 decoder rejected a live stream; using openh264"
+        );
+        self.inner = Some(software);
+        self.backend = Backend::Software;
+        self.dirty = false;
+        self.needs_keyframe = true;
+        if !keyframe {
+            return Err(DecodeError::Failed);
+        }
+        match self.inner.as_mut().map(|decoder| decoder.decode(access_unit)) {
+            Some(Ok(picture)) => {
+                self.needs_keyframe = false;
+                Ok(picture)
+            }
+            Some(Err(error)) => {
+                tracing::debug!("openh264 rejected the keyframe too: {error}");
+                self.dirty = true;
+                Err(DecodeError::Failed)
+            }
+            None => {
+                self.dirty = true;
+                Err(DecodeError::Failed)
+            }
+        }
     }
 
     /// Feeds one VOD access unit with its container presentation timestamp (`100 ns` units) and returns reordered

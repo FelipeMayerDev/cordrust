@@ -489,6 +489,7 @@ fn lower_bound(lo: f32, hi: f32, pred: impl Fn(f32) -> bool) -> f32 {
 
 /// Where a row of `row_width` starts in the grid of a view `width` wide: centred in the space between the 8px paddings,
 /// a half pixel rounded up as Chromium paints it.
+#[cfg(test)]
 fn row_indent(width: f32, row_width: f32) -> f32 {
     ((width - 16. - row_width) / 2.).ceil().max(0.)
 }
@@ -1540,15 +1541,12 @@ impl Root {
         while !tiles.is_empty() {
             let take = layout.columns.min(tiles.len());
             let row: Vec<AnyElement> = tiles.drain(..take).collect();
-            // Chromium paints a row centred on a half pixel (582.5 for one 490px tile in 889) at the next whole one.
-            let row_width = take as f32 * layout.tile_width + (take as f32 - 1.) * TILE_GAP;
-            let indent = row_indent(width, row_width);
             rows.push(
                 div()
                     .flex()
                     .flex_none()
                     .w_full()
-                    .pl(px(indent))
+                    .justify_center()
                     .gap(px(TILE_GAP))
                     .children(row)
                     .into_any_element(),
