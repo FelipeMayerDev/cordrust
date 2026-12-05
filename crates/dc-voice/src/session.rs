@@ -881,6 +881,7 @@ pub(crate) async fn run(
             let delay = ws_resume_backoff(resume_attempts);
             resume_attempts += 1;
             debug!(
+                reason,
                 attempt = resume_attempts,
                 delay_ms = delay.as_millis() as u64,
                 "voice socket lost; scheduling in-place resume while keeping media alive"

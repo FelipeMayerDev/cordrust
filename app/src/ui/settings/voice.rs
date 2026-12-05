@@ -1181,10 +1181,17 @@ impl Root {
                 self.kb_sync_hooks();
             }
             self.voice.device_open = None;
-            self.voice.camera.open = false;
+            let camera_dialog =
+                matches!(self.voice.extra.dialog, Some(extra::Dialog::PreviewCamera));
+            if !camera_dialog {
+                self.voice.camera.open = false;
+            }
             self.voice_sync_select_flag();
-            // The incoming-call card's camera preview runs without this page.
-            if self.voice.camera.test.is_some() && self.dmc.incoming_preview.is_none() {
+            // The call dialog and the incoming-call card both preview outside this page.
+            if self.voice.camera.test.is_some()
+                && self.dmc.incoming_preview.is_none()
+                && !camera_dialog
+            {
                 self.camera_test_stop(cx);
             }
             // A drag of the marked sliders of the other pages (text size, spacing, zoom...) is not the voice page's.

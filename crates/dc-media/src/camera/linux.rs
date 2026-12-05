@@ -36,6 +36,16 @@ const DQBUF: u32 = 17;
 const STREAMON: u32 = 18;
 const STREAMOFF: u32 = 19;
 const S_PARM: u32 = 22;
+const G_CTRL: u32 = 27;
+const S_CTRL: u32 = 28;
+// V4L2_CID_EXPOSURE_AUTO_PRIORITY, exposed as exposure_dynamic_framerate by v4l2-ctl.
+const EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
+
+#[repr(C)]
+struct Control {
+    id: u32,
+    value: i32,
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -167,6 +177,7 @@ struct Capture {
     mappings: Vec<Mapping>,
     pixels: Pixels,
     streaming: bool,
+    restore_exposure_priority: Option<Control>,
 }
 
 impl Drop for Capture {
@@ -174,6 +185,9 @@ impl Drop for Capture {
         if self.streaming {
             let mut kind = CAPTURE;
             let _ = control(&self.file, STREAMOFF, &mut kind);
+        }
+        if let Some(mut previous) = self.restore_exposure_priority.take() {
+            let _ = control(&self.file, S_CTRL, &mut previous);
         }
         // Unmapped before the file closes.
         self.mappings.clear();
@@ -346,6 +360,7 @@ fn configure(file: File, target: Target) -> std::result::Result<Capture, &'stati
         mappings: Vec::new(),
         pixels,
         streaming: false,
+        restore_exposure_priority: None,
     };
     let mut request = RequestBuffers {
         count: 3,
@@ -384,6 +399,26 @@ fn configure(file: File, target: Target) -> std::result::Result<Capture, &'stati
         capture.mappings.push(Mapping { address, length });
         control(&capture.file, QBUF, &mut buffer)
             .map_err(|_| "A camera buffer could not be queued")?;
+    }
+    // Let auto-exposure adjust brightness without slowing the camera below the requested rate.
+    // Cameras without this optional control continue with their own exposure policy.
+    let mut previous = Control {
+        id: EXPOSURE_AUTO_PRIORITY,
+        value: 0,
+    };
+    if control(&capture.file, G_CTRL, &mut previous).is_ok()
+        && previous.value != 0
+        && control(
+            &capture.file,
+            S_CTRL,
+            &mut Control {
+                id: EXPOSURE_AUTO_PRIORITY,
+                value: 0,
+            },
+        )
+        .is_ok()
+    {
+        capture.restore_exposure_priority = Some(previous);
     }
     let mut kind = CAPTURE;
     control(&capture.file, STREAMON, &mut kind)
