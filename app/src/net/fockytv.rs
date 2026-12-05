@@ -79,6 +79,7 @@ struct Mirror {
     sounds: mpsc::UnboundedSender<Out>,
     /// The P2P viewers' sessions, fed as the server's is. Dropped with the mirror, so they end with the stream.
     viewers: Arc<Mutex<Vec<Viewer>>>,
+    server_viewer_names: Mutex<Vec<String>>,
     /// When the stream's sound last spoke, for the guard that keeps an announced audio line from staying quiet
     /// while the soundshare has not started.
     last_real_audio: Mutex<Option<Instant>>,
@@ -135,6 +136,7 @@ pub(crate) fn go_live(
         previews: watch::channel(None).0,
         sounds,
         viewers: Arc::default(),
+        server_viewer_names: Mutex::default(),
         last_real_audio: Mutex::new(None),
     });
     controls.set_mirror(Some(mirror.clone()));
@@ -165,6 +167,24 @@ fn continuing(
     let live = locked(&LIVE).as_ref().and_then(Weak::upgrade)?;
     let key = dc_fockytv::stream_key(&share.username).ok()?;
     (live.key == key && live.channel == share.channel).then_some(live)
+}
+
+/// Connected viewers of our FockyTV live in this voice channel.
+pub(crate) fn viewer_presence(channel: u64) -> (Vec<String>, Vec<u64>) {
+    let Some(live) = locked(&LIVE)
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .filter(|live| live.channel == channel)
+    else {
+        return Default::default();
+    };
+    let names = locked(&live.server_viewer_names).clone();
+    let ids = locked(&live.viewers)
+        .iter()
+        .filter(|viewer| viewer.connected)
+        .filter_map(|viewer| viewer.nick.parse().ok())
+        .collect();
+    (names, ids)
 }
 
 /// A soundboard sound a live of ours played: it goes to the live, for its room. With no live going, the sound has
@@ -301,6 +321,15 @@ async fn live(
                 }
                 // The mirror's own requests are polled (`take_keyframe_request`); this one needs nothing here.
                 Some(dc_livekit::Event::KeyframeRequested) => {}
+                Some(dc_livekit::Event::ViewerPresence(names)) => {
+                    if let Some(live) = mirror.upgrade() {
+                        let mut current = locked(&live.server_viewer_names);
+                        if *current != names {
+                            *current = names;
+                            let _ = updates.send(Update::PluginFockyTvPresence);
+                        }
+                    }
+                }
                 Some(dc_livekit::Event::Viewers { before, after }) => {
                     server_viewers = after;
                     if connected {
@@ -341,6 +370,10 @@ async fn live(
         }
     }
     p2p.switched(false);
+    if let Some(live) = mirror.upgrade() {
+        locked(&live.server_viewer_names).clear();
+        let _ = updates.send(Update::PluginFockyTvPresence);
+    }
 }
 
 /// A live's P2P side (protocol v1, `dc_fockytv::jam`): the room's members, whether the live takes offers, and its way

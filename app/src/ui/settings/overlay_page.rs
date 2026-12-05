@@ -534,6 +534,10 @@ impl Root {
         let me = self.stores.current_user.clone().unwrap_or_default();
         let mine = self.images.get(&crate::ui::avatar_source(&me).0).cloned();
         let person = |id: u64, name: String, avatar| Row {
+            local_mute: false,
+            video_disabled: false,
+            watching: false,
+            streaming: false,
             id,
             name,
             avatar,

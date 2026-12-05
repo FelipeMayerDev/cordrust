@@ -418,6 +418,10 @@ pub(super) struct Row {
     pub deaf: bool,
     pub server_deaf: bool,
     pub video: bool,
+    pub local_mute: bool,
+    pub video_disabled: bool,
+    pub watching: bool,
+    pub streaming: bool,
     /// This account (`M`): it never shows the joined pill.
     pub current: bool,
 }
@@ -2181,12 +2185,11 @@ pub(super) fn overlay_admin_warning_needed(
 
 // ----- drawing the voice widget -----
 
-/// The voice icons of a row (`Kc`, module 293277): the microphone (server or local mute shows the deny icon), then
-/// the headphones (server deafened: the deny icon), then the camera.
+/// Voice row icons in display order: microphone, headphones, camera and the viewer’s eye.
 pub(super) fn voice_icons(row: &Row) -> Vec<&'static str> {
     let mut icons = Vec::new();
-    if row.mute || row.server_mute {
-        icons.push(if row.server_mute {
+    if row.mute || row.server_mute || row.local_mute {
+        icons.push(if row.server_mute || row.local_mute {
             "overlay_server_muted"
         } else {
             "voice_member_muted"
@@ -2200,7 +2203,14 @@ pub(super) fn voice_icons(row: &Row) -> Vec<&'static str> {
         });
     }
     if row.video {
-        icons.push("voice_member_camera");
+        icons.push(if row.video_disabled {
+            "overlay_video_slash"
+        } else {
+            "voice_member_camera"
+        });
+    }
+    if row.watching {
+        icons.push("clips_eye");
     }
     icons
 }
@@ -2258,7 +2268,7 @@ fn voice_row(
     let opacity = voice::row_opacity(look.locked, row.speaking, just);
     let name_shown = voice::name_shown(look.locked || look.preview, look.names, row.speaking);
     let icons = voice_icons(row);
-    let icon_row = (!icons.is_empty()).then(|| {
+    let icon_row = (!icons.is_empty() || row.streaming).then(|| {
         div()
             .flex()
             .gap(px(voice::ICON_GAP))
@@ -2271,6 +2281,7 @@ fn voice_row(
                     .text_color(gpui::white())
                     .opacity(0.5)
             }))
+            .when(row.streaming, |this| this.child(super::voice_invite::live_pill()))
     });
     let name = div()
         .whitespace_nowrap()
@@ -2561,6 +2572,11 @@ impl Root {
             self.overlay.connected = (Some(channel), HashMap::new());
             self.overlay.rows_mounted.clear();
         }
+        let discord_viewers = self
+            .own_stream()
+            .map(|info| info.viewer_ids)
+            .unwrap_or_default();
+        let (fockytv_names, fockytv_ids) = crate::net::fockytv::viewer_presence(channel);
         let mut rows = Vec::new();
         for state in &states {
             let user = self
@@ -2590,20 +2606,33 @@ impl Root {
             if !self.images.contains_key(&key) {
                 self.request_image(key.clone(), url);
             }
+            let current = Some(state.user_id) == me;
+            let streaming = self.goes_live(state);
+            let watching = !current
+                && (discord_viewers.contains(&state.user_id)
+                    || fockytv_ids.contains(&state.user_id)
+                    || fockytv_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&user.username)));
             rows.push((
-                voice::sort_key(state.self_stream, &name, state.user_id),
+                voice::sort_key(streaming, &name, state.user_id),
                 Row {
                     id: state.user_id,
                     name,
                     avatar: self.images.get(&key).cloned(),
                     speaking: self.speaking.contains(&state.user_id)
                         || self.soundboard.user_playing(state.user_id),
-                    mute: state.self_mute,
+                    mute: super::voice_marks::Marks::of(state, false).mute,
                     server_mute: state.mute || state.suppress,
                     deaf: state.self_deaf,
                     server_deaf: state.deaf,
                     video: self.camera_badge(state),
-                    current: Some(state.user_id) == me,
+                    local_mute: !current
+                        && self.context.mix.get(&state.user_id).is_some_and(|mix| mix.1),
+                    video_disabled: !current && super::call_menus::video_disabled(state.user_id),
+                    watching,
+                    streaming,
+                    current,
                 },
             ));
         }
@@ -3340,6 +3369,10 @@ mod tests {
             deaf: false,
             server_deaf: false,
             video: false,
+            local_mute: false,
+            video_disabled: false,
+            watching: false,
+            streaming: false,
             current: false,
         }
     }
@@ -3445,7 +3478,16 @@ mod tests {
         let mut server_deaf = row(3);
         server_deaf.server_deaf = true;
         assert_eq!(voice_icons(&server_deaf), ["overlay_server_deafened"]);
-        assert!(voice_icons(&row(4)).is_empty());
+        let mut viewer = row(4);
+        assert!(voice_icons(&viewer).is_empty());
+        viewer.local_mute = true;
+        viewer.video = true;
+        viewer.video_disabled = true;
+        viewer.watching = true;
+        assert_eq!(
+            voice_icons(&viewer),
+            ["overlay_server_muted", "overlay_video_slash", "clips_eye"]
+        );
     }
 
     #[test]

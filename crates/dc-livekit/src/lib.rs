@@ -18,7 +18,7 @@
 mod control;
 mod signal;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +95,8 @@ pub enum Event {
     Connected,
     /// The number of active subscribers changed.
     Viewers { before: usize, after: usize },
+    /// Active viewer names from the publisher’s LiveKit room.
+    ViewerPresence(Vec<String>),
     /// The server asked for a keyframe (a viewer joined, or lost the picture). Also kept for
     /// [`Handle::take_keyframe_request`].
     KeyframeRequested,
@@ -592,6 +594,9 @@ async fn publishing(
                             if let Some((before, after)) = viewers.update(&update.participants) {
                                 let _ = events.send(Event::Viewers { before, after });
                             }
+                            if signals.connected.load(Ordering::Acquire) {
+                                let _ = events.send(Event::ViewerPresence(viewers.names()));
+                            }
                             Ok(())
                         }
                         signal_response::Message::Leave(leave) => break Err(signal::left(&leave)),
@@ -649,6 +654,7 @@ async fn publishing(
             // The chain opens on the first keyframe after the connection, and the encoder is asked for it.
             signals.wanted.store(true, Ordering::Release);
             let _ = events.send(Event::Connected);
+            let _ = events.send(Event::ViewerPresence(viewers.names()));
         }
         if std::mem::take(&mut out.keyframe) {
             signals.wanted.store(true, Ordering::Release);
@@ -901,17 +907,24 @@ fn answer(rtc: &mut Rtc, sdp: &str) -> Result<String, Failure> {
 /// Active viewers in a LiveKit room, excluding this connection and the publisher.
 struct Viewers {
     own_sid: Option<String>,
-    active: HashSet<String>,
+    active: HashMap<String, Option<String>>,
 }
 
 impl Viewers {
     fn new(join: &JoinResponse) -> Self {
         let mut viewers = Self {
             own_sid: join.participant.as_ref().map(|participant| participant.sid.clone()),
-            active: HashSet::new(),
+            active: HashMap::new(),
         };
         viewers.update(&join.other_participants);
         viewers
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.active.values().flatten().cloned().collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     fn update(&mut self, participants: &[ParticipantInfo]) -> Option<(usize, usize)> {
@@ -924,7 +937,12 @@ impl Viewers {
             }
             match participant.state() {
                 participant_info::State::Active => {
-                    self.active.insert(participant.sid.clone());
+                    // FockyTV assigns a random viewer identity and puts the username in the name claim.
+                    // Controller sessions share the room but do not represent viewers.
+                    let name = (!participant.identity.starts_with("controller-")
+                        && !participant.name.is_empty())
+                        .then(|| participant.name.to_ascii_lowercase());
+                    self.active.insert(participant.sid.clone(), name);
                 }
                 participant_info::State::Disconnected => {
                     self.active.remove(&participant.sid);
@@ -1406,18 +1424,27 @@ mod tests {
             state: state as i32,
             ..Default::default()
         };
-        let existing = participant("existing", State::Active);
+        let mut existing = participant("viewer-existing", State::Active);
+        existing.name = "Alice".to_owned();
         let own = participant("us", State::Active);
         let mut viewers = Viewers::new(&JoinResponse {
             participant: Some(own.clone()),
             other_participants: vec![existing.clone()],
             ..Default::default()
         });
+        assert_eq!(viewers.names(), ["alice"]);
         assert_eq!(viewers.update(&[existing, own, participant(PUBLISHER_IDENTITY, State::Active)]), None);
         assert_eq!(viewers.update(&[participant("new", State::Joining)]), None);
         assert_eq!(viewers.update(&[participant("new", State::Active)]), Some((1, 2)));
         assert_eq!(viewers.update(&[participant("new", State::Active)]), None);
         assert_eq!(viewers.update(&[participant("new", State::Disconnected)]), Some((2, 1)));
+
+        let mut controller = participant("controller-1", State::Active);
+        controller.name = "Bob".to_owned();
+        viewers.update(&[controller]);
+        assert_eq!(viewers.names(), ["alice"]);
+        viewers.update(&[participant("viewer-existing", State::Disconnected)]);
+        assert!(viewers.names().is_empty());
     }
 
     #[test]

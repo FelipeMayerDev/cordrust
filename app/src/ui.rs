@@ -2649,6 +2649,7 @@ impl Root {
             }
             Update::PluginFockyTvViewers { channel, before, after } => {
                 self.fockytv_publisher_viewer_sound(channel, before, after);
+                cx.notify();
             }
             Update::PluginFockyTvPresence => cx.notify(),
             // Not in the pinned client: a sound of FockyTV's live watch room, addressed to us.
