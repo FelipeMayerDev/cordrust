@@ -12,9 +12,11 @@
 //! run on a thread of its own (`Deep`).
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
+
+pub(crate) static DEEP_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 use std::time::{Duration, Instant};
 
 use sonora::{
@@ -452,6 +454,7 @@ pub(crate) struct Processor {
     /// WebRTC's AGC2, adaptive digital only, last in the chain.
     gain: Option<AudioProcessing>,
     settings: Option<Settings>,
+    suppressed_energy: f64,
 }
 
 fn webrtc(config: Config) -> AudioProcessing {
@@ -516,7 +519,12 @@ impl Processor {
             deep: None,
             gain: None,
             settings: None,
+            suppressed_energy: 0.0,
         }
+    }
+
+    pub(crate) fn take_suppressed_energy(&mut self) -> f64 {
+        std::mem::take(&mut self.suppressed_energy)
     }
 
     /// Follows the prefs: WebRTC's config when echo or Standard changes, DeepFilterNet loaded for Krisp and
@@ -628,6 +636,10 @@ impl Processor {
         if let Some(deep) = &mut self.deep {
             deep.process(frame);
         }
+        self.suppressed_energy += frame
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>();
         if let Some(gain) = &mut self.gain {
             for block in frame.as_chunks_mut::<BLOCK>().0 {
                 let mut output = [0.0; BLOCK];
