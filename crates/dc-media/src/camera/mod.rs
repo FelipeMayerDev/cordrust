@@ -422,13 +422,16 @@ impl Pipeline {
             });
         };
         let chroma = encoder.chroma();
+        let preview_bytes = preview
+            .cpu_bytes()
+            .ok_or_else(|| Error::failed("camera preview missing CPU bytes"))?;
         to_yuv420(
             Raw {
                 width,
                 height,
                 stride: width * 4,
                 order: PixelOrder::Rgba,
-                data: &preview.data,
+                data: preview_bytes,
             },
             width,
             height,

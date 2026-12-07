@@ -2058,6 +2058,7 @@ impl Render for RtcDebugWindow {
 
         let sidebar = render_sidebar(&entries, &active_section);
         let content = root_entity.update(cx, |root, _| {
+            root.video.debug_preview.set(None);
             render_active_section(
                 root,
                 &data,
@@ -2692,11 +2693,12 @@ fn render_rtp_section(
                 ContextKind::Stream => dc_voice::VideoSource::Stream(uid),
             };
             let key = (uid, source);
-            root.video_shown(key, crate::ui::video_tiles::Shown::Whole);
             let image = root.video.images.image(&key).cloned();
-            if image.is_none() && stream_id.is_none() {
+            if image.is_none() && stream_id.is_none() && !root.video_has_picture(&key) {
                 return None;
             }
+            root.video.debug_preview.set(Some(key));
+            root.video_shown_unmasked(key, super::super::video_tiles::Shown::Whole);
             let inner: AnyElement = match image {
                 Some(render_img) => img(render_img).size_full().into_any_element(),
                 None => div()

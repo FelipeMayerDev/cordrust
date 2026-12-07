@@ -348,7 +348,8 @@ mod tests {
         }
         let icon = shrink_icon(&rgba, 128, 128).unwrap();
         assert_eq!((icon.width, icon.height), (64, 64));
-        assert_eq!(&icon.data[..4], &[255, 0, 0, 255]);
-        assert_eq!(&icon.data[63 * 4..64 * 4], &[0, 0, 0, 0]);
+        let bytes = icon.cpu_bytes().unwrap();
+        assert_eq!(&bytes[..4], &[255, 0, 0, 255]);
+        assert_eq!(&bytes[63 * 4..64 * 4], &[0, 0, 0, 0]);
     }
 }

@@ -282,8 +282,14 @@ pub const PROTO_PREFS: &[ProtoPref] = &[
     // notify_friends_on_come_online 25, notify_server_members_on_go_live 26.
     // Notifications > "People I know start streaming in small servers" (`GO_LIVE_NOTIFICATIONS` of module 158935)
     // reads `voiceAndVideo.streamNotificationsEnabled` (module 253932 `ec`, on unless set): voice_and_video 5,
-    // stream_notifications_enabled 7. notify_friends_on_go_live (7.2) is not this switch.
+    // stream_notifications_enabled 7. notify_friends_on_go_live (7.2) is Go Live's Advanced > "Notify my friends in the
+    // server" checkbox (module 742527, `stream-option-notify`).
     pref("go_live_notifications", &[5, 7], 1),
+    pref("notify_friends_on_go_live", &[7, 2], 1),
+    // voice_and_video (5): always_preview_video 5 (BoolValue, off unless set), disable_stream_previews 10 (BoolValue,
+    // off unless set; inverted for Voice & Video > "Show Stream Previews").
+    pref("camera_preview_preference", &[5, 5], 1),
+    inverted("streaming_show_stream_previews", &[5, 10], 1),
     pref("friend_online_notifications", &[7, 12], 1),
     pref("friend_anniversary_notifications", &[7, 14], 1),
     pref("profile_updates_notifications", &[7, 16], 1),
@@ -898,14 +904,45 @@ pub fn recurring_dismissed(current: &[u8], content: u64, cooldown_ms: u64, now_m
     recurring_dismissed_at_ms(current, content).is_some_and(|at| now_ms < at + cooldown_ms)
 }
 
+/// `last_dismissed_version` (1, `uint32`) of a versioned content's state (`RecurringDismissibleContentState` of module
+/// 873298): `None` when the account holds no state for it, `Some(0)` when the state carries no version.
+pub fn versioned_dismissed_version(current: &[u8], content: u64) -> Option<u32> {
+    recurring_state(current, content)
+        .map(|state| u32::try_from(varint_of(state, 1).unwrap_or(0)).unwrap_or(u32::MAX))
+}
+
 /// `uh` of module 543862 (`N`): the content's state becomes `{lastDismissedVersion: 0, lastDismissedAtMs: now,
 /// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}` (`Y`). The patch carries the whole `user_content`.
 pub fn dismiss_recurring(current: &[u8], content: u64, now_ms: u64) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, 0, now_ms)
+}
+
+/// `$l` of module 543862 (`S`): the content's state becomes `{lastDismissedVersion: version, lastDismissedAtMs: now,
+/// lastDismissedObjectId: "0", numTimesDismissed: previous + 1}`. The patch carries the whole `user_content`.
+pub fn dismiss_versioned(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
+    put_recurring_state(current, content, version, now_ms)
+}
+
+fn put_recurring_state(
+    current: &[u8],
+    content: u64,
+    version: u32,
+    now_ms: u64,
+) -> (String, Vec<u8>) {
     let times = recurring_state(current, content)
         .and_then(|state| varint_of(state, 4))
         .unwrap_or(0)
         + 1;
     let mut state = Vec::new();
+    if version != 0 {
+        push_varint(&mut state, 1 << 3 | WIRE_VARINT);
+        push_varint(&mut state, u64::from(version));
+    }
     push_varint(&mut state, 2 << 3 | WIRE_VARINT);
     push_varint(&mut state, now_ms);
     push_varint(&mut state, 4 << 3 | WIRE_VARINT);
@@ -1923,6 +1960,19 @@ mod tests {
     }
 
     #[test]
+    fn a_versioned_dismissal_keeps_the_version_it_dismissed() {
+        let current = Vec::new();
+        assert_eq!(super::versioned_dismissed_version(&current, 422), None);
+        let (_, current) = super::dismiss_recurring(&current, 422, 1_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(0));
+        let (_, current) = super::dismiss_versioned(&current, 422, 7, 2_000);
+        assert_eq!(super::versioned_dismissed_version(&current, 422), Some(7));
+        assert_eq!(super::recurring_dismissed_at_ms(&current, 422), Some(2_000));
+        let state = super::recurring_state(&current, 422).unwrap();
+        assert_eq!(super::varint_of(state, 4), Some(2));
+    }
+
+    #[test]
     fn entrance_sound_is_the_guilds_own_or_the_one_for_everywhere() {
         let entry = |guild: u64, sound: bool| {
             let mut settings = Vec::new();
@@ -2754,5 +2804,49 @@ mod focus_mode_tests {
             &quiet_settings(true, Some(999)),
             1_000
         ));
+    }
+
+    #[test]
+    fn voice_stream_and_notify_prefs_match_official_fields() {
+        let previews = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "streaming_show_stream_previews")
+            .unwrap();
+        assert_eq!(
+            (previews.path, previews.field, previews.invert),
+            (&[5, 10][..], 1, true)
+        );
+        let (patch, updated) = set_pref(&[], previews, 1);
+        assert_eq!(varint_at(&patch, &[5, 10], 1), Some(1));
+
+        let always_preview = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "camera_preview_preference")
+            .unwrap();
+        assert_eq!(
+            (
+                always_preview.path,
+                always_preview.field,
+                always_preview.invert
+            ),
+            (&[5, 5][..], 1, false)
+        );
+        let (patch2, updated2) = set_pref(&updated, always_preview, 1);
+        assert_eq!(varint_at(&patch2, &[5, 10], 1), Some(1));
+        assert_eq!(varint_at(&patch2, &[5, 5], 1), Some(1));
+
+        let notify = PROTO_PREFS
+            .iter()
+            .find(|pref| pref.key == "notify_friends_on_go_live")
+            .unwrap();
+        assert_eq!(
+            (notify.path, notify.field, notify.invert),
+            (&[7, 2][..], 1, false)
+        );
+        let (patch3, updated3) = set_pref(&updated2, notify, 1);
+        assert_eq!(varint_at(&patch3, &[7, 2], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[5, 10], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[5, 5], 1), Some(1));
+        assert_eq!(varint_in(&updated3, &[7, 2], 1), Some(1));
     }
 }

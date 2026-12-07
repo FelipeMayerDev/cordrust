@@ -166,6 +166,11 @@ impl Root {
                 library: false,
             },
         );
+        let was_elsewhere = self.guild.is_some()
+            || self.shop_active()
+            || self.discover_active()
+            || self.quests_active()
+            || self.nitro_open;
         self.favorites_view = false;
         self.discover.open = false;
         self.shop.open = false;
@@ -175,7 +180,8 @@ impl Root {
         self.nitro_open = false;
         self.guild_guide_open = false;
         self.channel_browser_open = false;
-        if channel != self.channel {
+        let channel_changed = channel != self.channel;
+        if channel_changed {
             super::motion::arrival::clear();
             super::motion::reactions::clear();
             self.picker = None;
@@ -183,6 +189,9 @@ impl Root {
         }
         self.guild = None;
         self.channel = channel;
+        if channel_changed || was_elsewhere {
+            self.trim_offscreen_encoded_on_route_change();
+        }
         if channel.is_some() {
             self.keys.pending_composer_focus = true;
         }
@@ -434,7 +443,8 @@ impl Root {
             && !self.quests_active()
             && !self.message_requests_active()
             && !self.library_active();
-        let hovered = self.hovered_dm == Some(id);
+        let hovered =
+            self.hovered_dm == Some(id) || self.hover_popout.shown_for_dm_user(recipient.id);
         let context_menu_open = self
             .context
             .open
@@ -488,10 +498,10 @@ impl Root {
             row_selected,
             timer.is_some() || marked || pinned,
         ) {
-                Some((time, true)) => (None, Some(time)),
-                Some((time, false)) => (Some(time), None),
-                None => (None, None),
-            };
+            Some((time, true)) => (None, Some(time)),
+            Some((time, false)) => (Some(time), None),
+            None => (None, None),
+        };
         Some(
             div()
                 .id(SharedString::from(format!("dm-{id}")))
@@ -549,6 +559,9 @@ impl Root {
                         // 181254): hover overrides the selected fill and active restores it.
                         .when(row_selected, |this| {
                             this.bg(color("--interactive-background-selected"))
+                        })
+                        .when(hovered && !row_selected, |this| {
+                            this.bg(color("--interactive-background-hover"))
                         })
                         .hover(|style| style.bg(color("--interactive-background-hover")))
                         .active(|style| style.bg(color("--interactive-background-selected")))
@@ -641,11 +654,17 @@ impl Root {
                                                         }
                                                         .as_ref(),
                                                         self.smyn_dm_display_mode(
-                                                            dm_name_display(
-                                                                selected,
-                                                                hovered,
-                                                                context_menu_open,
-                                                            ),
+                                                            if super::plugin_hooks::always_animate(
+                                                                super::plugin_hooks::AnimatePart::ChatAndMemberGradients,
+                                                            ) {
+                                                                super::name_styles::Display::Animated
+                                                            } else {
+                                                                dm_name_display(
+                                                                    selected,
+                                                                    hovered,
+                                                                    context_menu_open,
+                                                                )
+                                                            },
                                                             hovered,
                                                             selected,
                                                         ),
@@ -1198,10 +1217,11 @@ impl Root {
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.open_shop(cx)))
                                         .relative()
-                                        // The NEW pill is gone once the page is open (the Shop capture has none).
-                                        .when(
-                                            !shop_selected && !quests_selected,
-                                            |row| {
+                                        // `fN` of module 596339: the marketing's badge, until the Shop is
+                                        // selected or its version is dismissed (module 352373).
+                                        .when_some(
+                                            self.shop_button_badge(),
+                                            |row, label| {
                                                 row.child(
                                                     div()
                                                         .parity("shop-new-badge")
@@ -1221,7 +1241,7 @@ impl Root {
                                                         .text_color(color(
                                                             "--badge-expressive-text",
                                                         ))
-                                                        .child(dc_intl::tr("NEW")),
+                                                        .child(label),
                                                 )
                                             },
                                         )
@@ -1358,7 +1378,8 @@ impl Root {
                             // `scroller_Bce46W`: padding-bottom so the last DM row clears the floating `user_panel`.
                             .child(div().flex_none().h(px(24.))),
                     )
-                    .child(self.dm_scroll.bar()),
+                    // `scroller_Bce46W::-webkit-scrollbar-track { margin-bottom: 16px }` (+4px clear above user panel).
+                    .child(self.dm_scroll.bar_with_bottom(20.)),
             )
             .child(
                 div()
@@ -1416,7 +1437,9 @@ impl Root {
             .w_full()
             .min_w(px(0.))
             .h_full()
-            .child(super::settings::client_theme::frame_border_row(super::settings::client_theme::BorderOver::Chat))
+            .child(super::settings::client_theme::frame_border_row(
+                super::settings::client_theme::BorderOver::Chat,
+            ))
             .child(self.friends_header(cx))
             .child(
                 div()
@@ -1680,14 +1703,38 @@ mod tests {
 
     #[test]
     fn dm_right_accessory_matches_hover_blocked_ignored_pinned_precedence() {
-        assert_eq!(dm_right_accessory(false, false, false, false), DmRightAccessory::None);
-        assert_eq!(dm_right_accessory(true, false, false, false), DmRightAccessory::Close);
-        assert_eq!(dm_right_accessory(false, false, false, true), DmRightAccessory::Pinned);
-        assert_eq!(dm_right_accessory(true, false, false, true), DmRightAccessory::Close);
-        assert_eq!(dm_right_accessory(false, true, false, true), DmRightAccessory::Blocked);
-        assert_eq!(dm_right_accessory(false, false, true, true), DmRightAccessory::Ignored);
-        assert_eq!(dm_right_accessory(false, true, true, false), DmRightAccessory::Blocked);
-        assert_eq!(dm_right_accessory(true, true, true, true), DmRightAccessory::Close);
+        assert_eq!(
+            dm_right_accessory(false, false, false, false),
+            DmRightAccessory::None
+        );
+        assert_eq!(
+            dm_right_accessory(true, false, false, false),
+            DmRightAccessory::Close
+        );
+        assert_eq!(
+            dm_right_accessory(false, false, false, true),
+            DmRightAccessory::Pinned
+        );
+        assert_eq!(
+            dm_right_accessory(true, false, false, true),
+            DmRightAccessory::Close
+        );
+        assert_eq!(
+            dm_right_accessory(false, true, false, true),
+            DmRightAccessory::Blocked
+        );
+        assert_eq!(
+            dm_right_accessory(false, false, true, true),
+            DmRightAccessory::Ignored
+        );
+        assert_eq!(
+            dm_right_accessory(false, true, true, false),
+            DmRightAccessory::Blocked
+        );
+        assert_eq!(
+            dm_right_accessory(true, true, true, true),
+            DmRightAccessory::Close
+        );
     }
 
     #[test]

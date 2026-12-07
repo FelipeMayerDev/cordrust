@@ -165,12 +165,12 @@ fn picture(image: &Image) -> Result<Picture> {
         pack_plane(&mut data, source, stride, row_bytes, rows)
             .ok_or_else(|| Error::failed("libvpx's planes are shorter than their strides say"))?;
     }
-    Ok(Picture {
-        width: width as u32,
-        height: height as u32,
-        layout: Layout::I420,
+    Ok(Picture::from_bytes(
+        width as u32,
+        height as u32,
+        Layout::I420,
         data,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -204,9 +204,10 @@ mod tests {
         for frame in frames {
             let picture = decoder.decode(frame).unwrap().unwrap();
             assert_eq!((picture.width, picture.height, picture.layout), (97, 49, Layout::I420));
-            assert_eq!(picture.data.len(), 97 * 49 + 2 * 49 * 25);
+            let bytes = picture.cpu_bytes().unwrap();
+            assert_eq!(bytes.len(), 97 * 49 + 2 * 49 * 25);
             // The gradient survives: luma rises along the first row.
-            assert!(picture.data[90] > picture.data[2], "{:?}", &picture.data[..97]);
+            assert!(bytes[90] > bytes[2], "{:?}", &bytes[..97]);
         }
         assert!(!decoder.needs_keyframe());
         assert_eq!(
