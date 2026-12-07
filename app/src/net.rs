@@ -33,8 +33,9 @@ pub enum Update {
     Rpc(dc_rpc::Event),
     /// One pass of the game scan (`games`).
     Games(Box<crate::games::GameScan>),
-    /// The foreground window changed (`dc_overlay::platform::watch`): the overlay follows the focused game.
-    OverlayFocus(Option<dc_overlay::decision::Foreground>),
+    /// The foreground window changed, or a window was moved (`dc_overlay::platform::watch`): the overlay follows the
+    /// focused game.
+    OverlayFocus(dc_overlay::decision::Watch),
     NotificationClicked(u64),
     Tray(crate::tray::Action),
     /// The updater's state changed (`updater::state`): the title bar button follows it.
@@ -668,12 +669,12 @@ pub enum Request {
         limit: u64,
         user_ids: Vec<u64>,
     },
-    /// Saves a file (a CDN URL, no authorization) into the user's Downloads folder under a free name.
-    Download {
+    /// Saves a file (a CDN URL, no authorization) at the path chosen in Save As, replacing a file there (the dialog
+    /// asked first). The outcome comes back as `Update::Fetched { key: done, body: {"ok": bool} }`.
+    SaveTo {
         url: String,
-        filename: String,
-        /// When set, the outcome comes back as `Update::Fetched { key, body: {"ok": bool} }`.
-        done: Option<String>,
+        path: std::path::PathBuf,
+        done: String,
     },
     /// Not in the pinned client: DownloadAllAttachments (`app/src/ui/plugin_hooks/download_all.rs`). Each file is
     /// fetched from its first source that answers (four at a time); one file is saved as it is, several as a stored
@@ -738,6 +739,44 @@ static IMAGE_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 static IMAGE_FETCHES_BG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
 /// Dedicated concurrency lane for chrome assets (server icons, badges, role icons) so bulk loads cannot starve them.
 static IMAGE_FETCHES_CHROME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+/// The GIF picker's own lane: a picker opening or scrolling asks for its tiles by the dozen, and on the shared
+/// background lane they queued behind the Shop's and every other bulk picture.
+static IMAGE_FETCHES_PICKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+/// The Shop's own lane. The official client asks for a Shop page's pictures all at once over one HTTP/2 connection;
+/// six at a time on the shared background lane, behind avatars and other bulk pictures, a page of fifty filled in for
+/// seconds.
+static IMAGE_FETCHES_SHOP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// The GIF picker's pictures: result and favourite tiles, category covers and collection covers.
+pub(crate) fn is_picker_image(key: &str) -> bool {
+    key.starts_with("gif:") || key.starts_with("gif-category:") || key.starts_with("gif-col:")
+}
+
+/// Whether a GIF provider's file at `url` never changes once published: Tenor and Giphy media, Klipy's static files,
+/// and Discord's signed proxy of them. A copy kept on disk is drawn without asking the provider again, however old.
+pub(crate) fn is_immutable_gif_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let path = parsed.path();
+    match host.as_str() {
+        "media.tenor.com" | "media1.tenor.com" | "c.tenor.com" | "static.klipy.com" => true,
+        _ if host.ends_with(".giphy.com") => path.starts_with("/media/"),
+        _ if host.starts_with("images-ext-") && host.ends_with(".discordapp.net") => {
+            path.starts_with("/external/")
+        }
+        _ => false,
+    }
+}
+
+/// Whether a picture found on disk is drawn without being fetched again.
+fn disk_copy_is_final(key: &str, url: &str, stale: bool) -> bool {
+    !stale || is_immutable_cdn_url(url) || (is_picker_image(key) && is_immutable_gif_url(url))
+}
 
 type InFlightImageResult = Result<Arc<Vec<u8>>, (String, u16)>;
 type InFlightImageMap =
@@ -1021,6 +1060,7 @@ pub(crate) fn disk_cacheable_raw_image_kind(key: &str, url: &str) -> bool {
         || key.starts_with(crate::ui::profile_effects::ART_PREFIX)
         || key.starts_with("gif:")
         || key.starts_with("gif-category:")
+        || key.starts_with("gif-col:")
         || key.starts_with("gifv:")
         || key.starts_with("attachment:")
         || key.starts_with("embed:")
@@ -1483,7 +1523,7 @@ impl Request {
             Request::RestWithContext { .. } => "RestWithContext",
             Request::SoundboardSounds { .. } => "SoundboardSounds",
             Request::GuildMembers { .. } => "GuildMembers",
-            Request::Download { .. } => "Download",
+            Request::SaveTo { .. } => "SaveTo",
             Request::DownloadAll { .. } => "DownloadAll",
             Request::BearerGet { .. } => "BearerGet",
             Request::Interaction { .. } => "Interaction",
@@ -1603,7 +1643,7 @@ impl Request {
             | Request::Save { .. }
             | Request::GuildSettings { .. }
             | Request::DmSettings { .. }
-            | Request::Download { .. }
+            | Request::SaveTo { .. }
             | Request::DownloadAll { .. }
             | Request::Interaction { .. }
             | Request::Pin { .. } => Inert::Deny,
@@ -2660,6 +2700,7 @@ fn dispatch_rest_request(
             None
         };
         let method_name = method.to_string();
+        let expected_method = method.clone();
         let outcome = match (captcha.as_ref(), context.as_ref()) {
             (Some(headers), Some(ctx)) => {
                 client
@@ -2700,7 +2741,9 @@ fn dispatch_rest_request(
                 let captcha_keys: Option<Vec<&str>> = body["captcha_key"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(Value::as_str).collect());
-                if let Some(code) = body["code"].as_u64() {
+                if expected_empty_reply(&expected_method, &route, status.as_u16()) {
+                    debug!("{} found nothing: {status}", dc_http::redact::url(&route));
+                } else if let Some(code) = body["code"].as_u64() {
                     warn!(
                         "{} failed: {status} (code {code}, msg={safe_msg:?})",
                         dc_http::redact::url(&route)
@@ -3394,23 +3437,21 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                     let _ = updates.send(Update::Fetched { key, body: report });
                 });
             }
-            Request::Download {
-                url,
-                filename,
-                done,
-            } => {
+            Request::SaveTo { url, path, done } => {
                 let updates = updates.clone();
                 tokio::spawn(async move {
-                    let saved = save_download(&url, &filename).await;
-                    if let Some(key) = done {
-                        let _ = updates.send(Update::Fetched {
-                            key,
-                            body: json!({
-                                "ok": saved.is_some(),
-                                "filename": saved,
-                            }),
-                        });
+                    let fetched = dc_http::download::get(&url, dc_http::download::Fetch::default())
+                        .await
+                        .map(|file| file.bytes)
+                        .map_err(|error| error.to_string());
+                    let saved = write_saved(&path, fetched);
+                    if let Err(error) = &saved {
+                        warn!("save failed: {error}");
                     }
+                    let _ = updates.send(Update::Fetched {
+                        key: done,
+                        body: json!({"ok": saved.is_ok()}),
+                    });
                 });
             }
             Request::DownloadAll {
@@ -3542,7 +3583,20 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             let _ = updates.send(Update::Fetched { key, body });
                         }
                         Err(error) => {
-                            warn!("fetch failed: {error}");
+                            let empty = matches!(
+                                &error,
+                                dc_http::Error::Status { status, .. }
+                                    if expected_empty_reply(
+                                        &reqwest::Method::GET,
+                                        &route,
+                                        status.as_u16(),
+                                    )
+                            );
+                            if empty {
+                                debug!("fetch found nothing: {error}");
+                            } else {
+                                warn!("fetch failed: {error}");
+                            }
                             let body = fetch_failure(&key, &error);
                             let _ = updates.send(Update::Fetched { key, body });
                         }
@@ -4416,7 +4470,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                     key: key.clone(),
                                     bytes: cached.bytes,
                                 });
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4431,9 +4485,8 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                         .ok()
                         .flatten();
                         if let Some(cached) = cached {
-                            let needs_mp4_decode = (key.starts_with("gif:")
-                                || key.starts_with("gif-category:"))
-                                && cached.bytes.get(4..8) == Some(b"ftyp");
+                            let needs_mp4_decode =
+                                is_picker_image(&key) && cached.bytes.get(4..8) == Some(b"ftyp");
                             let decoded = if lottie_still || needs_mp4_decode {
                                 let image_key = key.clone();
                                 let pool = if lottie_still {
@@ -4456,7 +4509,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                                     key: key.clone(),
                                     bytes,
                                 });
-                                if !cached.stale || is_immutable_cdn_url(&url) {
+                                if disk_copy_is_final(&key, &url, cached.stale) {
                                     return;
                                 }
                             }
@@ -4477,6 +4530,10 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             None
                         } else if is_chrome_priority_image(&key) {
                             Some(IMAGE_FETCHES_CHROME.acquire().await)
+                        } else if is_picker_image(&key) {
+                            Some(IMAGE_FETCHES_PICKER.acquire().await)
+                        } else if key.starts_with("shop:img:") {
+                            Some(IMAGE_FETCHES_SHOP.acquire().await)
                         } else {
                             Some(IMAGE_FETCHES_BG.acquire().await)
                         };
@@ -4688,7 +4745,7 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
                             }
                         }
                         Ok(bytes)
-                            if (key.starts_with("gif:") || key.starts_with("gif-category:"))
+                            if is_picker_image(&key)
                                 && bytes.len() >= 12
                                 && &bytes[4..8] == b"ftyp" =>
                         {
@@ -4773,6 +4830,29 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
 /// The body of an `Update::Fetched` for a failed `Request::Fetch`, one shape for every key: `fetch_failed` marks
 /// it, `status` is the HTTP status (0 for a transport error), `body` the response. The invite lookup and the two
 /// feeds that read their own flags keep them beside it.
+/// A 404 the official client takes as an empty result and does not report: a user with no note
+/// (`USER_NOTE_UPDATE` with no note), a guild with no welcome screen, an application command index that is not
+/// there, and the saved messages of an account without them (`SAVED_MESSAGES_UPDATE` with nothing).
+pub(crate) fn expected_empty_reply(method: &reqwest::Method, route: &str, status: u16) -> bool {
+    if status != 404 || method != reqwest::Method::GET {
+        return false;
+    }
+    let path = route.split('?').next().unwrap_or(route);
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        ["users", "@me", "notes", _]
+            | ["users", "@me", "saved-messages"]
+            | ["users", "@me", "application-command-index"]
+            | ["guilds", _, "welcome-screen"]
+            | [
+                "guilds" | "channels" | "applications",
+                _,
+                "application-command-index"
+            ]
+    )
+}
+
 pub(crate) fn fetch_failure(key: &str, error: &dc_http::Error) -> Value {
     let (status, body) = match error {
         dc_http::Error::Status { status, body, .. } => (status.as_u16(), body.clone()),
@@ -4898,31 +4978,10 @@ pub fn is_fetch_failure(body: &Value) -> bool {
     body["fetch_failed"] == true
 }
 
-/// Fetches `url` and writes it into the Downloads folder under a free name; returns the saved file name on success.
-async fn save_download(url: &str, filename: &str) -> Option<String> {
-    let folder = crate::storage::home_dir().map(|home| home.join("Downloads"))?;
-    let _ = std::fs::create_dir_all(&folder);
-    let bytes = match dc_http::download::get(url, dc_http::download::Fetch::default()).await {
-        Ok(file) => file.bytes,
-        Err(error) => {
-            warn!("download failed: {error}");
-            return None;
-        }
-    };
-    let target = free_name(&folder, filename, |path| path.exists());
-    match std::fs::write(&target, &bytes) {
-        Ok(()) => {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| filename.to_owned());
-            Some(name)
-        }
-        Err(error) => {
-            warn!("download not saved: {error}");
-            None
-        }
-    }
+/// Writes a fetched body at the path Save As returned, replacing what is there.
+fn write_saved(path: &std::path::Path, fetched: Result<Vec<u8>, String>) -> Result<(), String> {
+    let bytes = fetched?;
+    std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
 /// The first source of a file that answers with success.
@@ -5031,9 +5090,7 @@ fn cached_image_bytes(key: &str, lottie_still: bool, bytes: Vec<u8>) -> Option<V
     if lottie_still {
         return crate::lottie::first_frame_png(&bytes, 192);
     }
-    if (key.starts_with("gif:") || key.starts_with("gif-category:"))
-        && bytes.get(4..8) == Some(b"ftyp")
-    {
+    if is_picker_image(key) && bytes.get(4..8) == Some(b"ftyp") {
         // The raw disk cache keeps the source MP4, just as it arrived over HTTP. A cache hit must use the
         // same poster decoder as a download; feeding MP4 bytes to an image marks an undrawable tile as loaded.
         crate::video_clip::mp4_first_frame_png(&bytes)
@@ -6104,6 +6161,49 @@ async fn song_spotlight_http(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_notes_screens_and_indexes_are_not_failures() {
+        use super::expected_empty_reply as empty;
+        let get = reqwest::Method::GET;
+        assert!(empty(&get, "/users/@me/notes/1", 404));
+        assert!(empty(&get, "/guilds/1/welcome-screen", 404));
+        assert!(empty(&get, "/channels/1/application-command-index", 404));
+        assert!(empty(&get, "/guilds/1/application-command-index", 404));
+        assert!(empty(
+            &get,
+            "/users/@me/saved-messages?bookmark_ids=true",
+            404
+        ));
+        assert!(!empty(&get, "/users/@me/notes/1", 500));
+        assert!(!empty(&get, "/users/@me/notes/1", 403));
+        assert!(!empty(&get, "/channels/1/messages", 404));
+        assert!(!empty(
+            &reqwest::Method::PATCH,
+            "/guilds/1/welcome-screen",
+            404
+        ));
+    }
+
+    /// Save As writes the body at the chosen path, replacing an older file, and writes nothing when the fetch failed.
+    #[test]
+    fn save_to_writes_the_chosen_path_only_after_a_fetch() {
+        let dir = std::env::temp_dir().join(format!("gv-save-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"old").unwrap();
+        super::write_saved(&path, Ok(b"new body".to_vec())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new body");
+
+        let missing = dir.join("never.txt");
+        assert!(super::write_saved(&missing, Err("404".into())).is_err());
+        assert!(!missing.exists());
+
+        let unwritable = dir.join("no-such-folder").join("a.txt");
+        assert!(super::write_saved(&unwritable, Ok(vec![1])).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// DownloadAllAttachments' path: first source that answers, the stored ZIP of what came, one file alone.
     #[test]
     fn download_all_saves_what_answered_as_a_zip_or_one_file() {
@@ -6226,6 +6326,51 @@ Connection: close
         );
         // A picture cut short on disk is fetched again instead of drawn.
         assert!(super::cached_image_bytes("gif:cut", false, b"GIF89a".to_vec()).is_none());
+    }
+
+    #[test]
+    fn gif_picker_pictures_have_their_own_lane_and_stay_on_disk() {
+        for key in ["gif:abc", "gif-category:cats", "gif-col:Saved"] {
+            assert!(super::is_picker_image(key));
+            assert!(!super::is_high_priority_image(key));
+            assert!(!super::is_chrome_priority_image(key));
+            assert!(super::disk_cacheable_raw_image_kind(
+                key,
+                "https://static.klipy.com/ii/abc/def.webp"
+            ));
+        }
+        assert!(!super::is_picker_image("gifv:1"));
+        assert!(!super::is_picker_image("shop:img:1"));
+        // Provider files are content-addressed: a copy on disk is final, however old.
+        for url in [
+            "https://media.tenor.com/-Qe8uSRn7lUAAAAM/dance.gif",
+            "https://media1.tenor.com/m/a/meme.gif",
+            "https://c.tenor.com/x/y.gif",
+            "https://media1.giphy.com/media/v1.x/XYZ/200w.gif",
+            "https://media.giphy.com/media/1TOSaJsWtnhe0/giphy.gif",
+            "https://static.klipy.com/ii/abc/def/ghi.webp",
+            "https://images-ext-1.discordapp.net/external/sig/https/media.tenor.com/a/b.mp4",
+        ] {
+            assert!(super::is_immutable_gif_url(url), "{url}");
+            assert!(super::disk_copy_is_final("gif:1", url, true), "{url}");
+        }
+        for url in [
+            "https://klipy.com/gifs/life-saturday",
+            "https://giphy.com/gifs/abc",
+            "https://example.com/media/a.gif",
+            "not a url",
+        ] {
+            assert!(!super::is_immutable_gif_url(url), "{url}");
+        }
+        // Only the picker's own keys are trusted this way; a fresh copy is final for everything.
+        let tenor = "https://media.tenor.com/a/b.gif";
+        assert!(!super::disk_copy_is_final("embed:1", tenor, true));
+        assert!(super::disk_copy_is_final("embed:1", tenor, false));
+        assert!(!super::disk_copy_is_final(
+            "gif:1",
+            "https://example.com/a.gif",
+            true
+        ));
     }
 
     #[test]

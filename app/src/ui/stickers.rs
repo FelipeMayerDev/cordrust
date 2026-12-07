@@ -758,10 +758,7 @@ impl Root {
         {
             self.sticker_ui.staged = Some(id);
         } else {
-            let reply = self
-                .replying
-                .take()
-                .map(|message| (self.guild, message.id, self.reply_ping));
+            let reply = self.take_picker_reply(channel);
             self.start_local_sticker(channel, reply, id);
             // `STICKER_TRACK_USAGE`.
             self.stores.stickers.track(&[id], super::picker::now_ms());
@@ -1326,7 +1323,9 @@ impl Root {
             .w(px(48.))
             .h_full()
             .flex_none()
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .overflow_y_scroll()
             .p(px(8.))
             .flex()
@@ -1359,7 +1358,9 @@ impl Root {
             .h(px(48.))
             .flex_none()
             .px(px(16.))
-            .bg(color("--background-base-lower"))
+            .bg(super::settings::client_theme::solid(
+                "--background-base-lower",
+            ))
             .border_t_1()
             .border_color(color("--border-normal"))
             .flex()

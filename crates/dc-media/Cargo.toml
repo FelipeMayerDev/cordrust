@@ -19,6 +19,7 @@ sim = []
 [dependencies]
 openh264.workspace = true
 rav1d.workspace = true
+rtrb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zune-jpeg = "0.5"

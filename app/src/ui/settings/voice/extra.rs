@@ -603,7 +603,7 @@ impl Root {
                         .font_weight(FontWeight(600.))
                         .hover(|style| style.underline())
                         .on_click(cx.listener(|_, _, _, cx| cx.open_url(ERROR_CODES_ARTICLE)))
-                        .child(format!("Error: {NO_AUDIO_INPUT_CODE}")),
+                        .child(dc_intl::t!("ejOT95", errorCode = NO_AUDIO_INPUT_CODE)),
                 )
                 .child(
                     div()
@@ -1037,7 +1037,9 @@ impl Root {
             .flex_col()
             .gap(px(20.))
             .child(self.camera_preview_box())
-            .when(!on, |this| this.child(self.camera_select_row(true, cx)))
+            .when(!on, |this| {
+                this.child(div().flex_none().child(self.camera_select_row(true, cx)))
+            })
             .when(self.video_background_shown(), |this| {
                 this.child(self.video_background_modal_section(BODY_WIDTH, cx))
             })
@@ -1290,7 +1292,7 @@ impl Root {
                             .line_height(px(18.))
                             .font_weight(FontWeight(600.))
                             .text_color(color("--text-default"))
-                            .child(format!("Error: {code}"))
+                            .child(dc_intl::t!("ejOT95", errorCode = code))
                             .into_any_element(),
                     ),
                     buttons: vec![okay("voice-dialog-okay", Tone::Primary, close())],
@@ -1405,7 +1407,7 @@ impl Root {
                 this.voice.extra.dialog = None;
                 cx.notify();
             }))
-            .child(format!("Don't suggest {name} again"))
+            .child(dc_intl::t!("cwS3E6", device = name.as_str()))
             .into_any_element();
         let switch_name = name.clone();
         modal::render_with_input(

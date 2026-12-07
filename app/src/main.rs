@@ -25,6 +25,8 @@ mod logging;
 mod login_art;
 mod lottie;
 mod markup_preview;
+mod mem_report;
+mod mem_size;
 mod mp4_info;
 mod net;
 mod notifications;
@@ -34,6 +36,7 @@ mod parity;
 mod perf;
 mod plugins;
 mod provenance;
+mod relaunch;
 mod release_key;
 mod rive;
 mod rpc;
@@ -334,7 +337,11 @@ fn initial_start() -> shell::Start {
                 return shell::Start::Token(token);
             }
         }
-        if let Some(path) = find_upwards("secrets.toml")
+        // `GRAVECORD_SECRETS=<path>` names the file, for a run started from a worktree that has none of its own.
+        let named = std::env::var_os("GRAVECORD_SECRETS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = named.or_else(|| find_upwards("secrets.toml"))
             && let Ok(token) = dc_proto::secrets::load(&path)
         {
             return shell::Start::Token(token);
@@ -435,6 +442,10 @@ fn run() -> Result<()> {
     #[cfg(feature = "capture")]
     perf::start_heap_profile();
     #[cfg(feature = "capture")]
+    if perf::legacy("counts") {
+        dc_state::unread::FIXED_TTL.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "capture")]
     perf::checkpoint("main");
     // Read once by gpui's renderer. Set before any other thread exists.
     if std::env::var_os("GRAVECORD_TEXT_GAMMA").is_none() {
@@ -448,6 +459,8 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // A copy started by Reload waits for the old one to release the single instance.
+    relaunch::wait_for_predecessor();
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
@@ -549,11 +562,19 @@ fn run() -> Result<()> {
         && !storage::is_capture_run()
         && matches!(start, shell::Start::Token(_));
 
+    // The memory before any window or graphics device exists, so the report can tell what they add.
+    if let Some(path) = mem_report::requested_path() {
+        mem_report::write(&path, &[], false, "before the window");
+    }
     application()
         .with_assets(Assets { root: assets_root })
         .run(move |cx: &mut App| {
             // Chromium draws this UI with grayscale antialiasing.
             cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
+            // gpui's hide on typing is process-wide: it calls `SetCursor(NULL)` and every window of the process answers
+            // `WM_SETCURSOR` with no cursor until one of them sees the mouse move again. The pointer is never hidden here
+            // for typing or a keyboard shortcut.
+            cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
             // Keeps the decoded pictures within their budget (`ui/image_cache.rs`).
             ui::image_cache::start(cx);
             // Core faces (`gg sans` and `gg mono`) finish reading and register beside window creation and shell build,

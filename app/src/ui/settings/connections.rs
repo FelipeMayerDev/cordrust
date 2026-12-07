@@ -7,6 +7,7 @@
 
 use super::actions::Dialog;
 use super::button;
+use super::client_theme::solid;
 use crate::net::Request;
 use crate::ui::tooltip::{Body, Side, Tip};
 use crate::ui::{Root, color};
@@ -284,14 +285,14 @@ pub(in crate::ui) struct App {
 /// Maps Discord OAuth2 scopes to human-readable permission descriptions (`X.rY` in module 361328).
 pub(super) fn scope_description(scope: &str) -> String {
     match scope {
-        "identify" => "Access your username, avatar, and banner".to_owned(),
-        "email" => "Access your email address".to_owned(),
+        "identify" => dc_intl::tr("Access your username, avatar, and banner").to_owned(),
+        "email" => dc_intl::tr("Access your email address").to_owned(),
         "connections" => "Access third-party connections".to_owned(),
-        "guilds" => "Know what servers you're in".to_owned(),
-        "guilds.join" => "Join servers for you".to_owned(),
+        "guilds" => dc_intl::tr("Know what servers you're in").to_owned(),
+        "guilds.join" => dc_intl::tr("Join servers for you").to_owned(),
         "guilds.members.read" => "Read your server member info".to_owned(),
         "gdm.join" => "Add you to a group DM".to_owned(),
-        "bot" => "Add a bot to a server".to_owned(),
+        "bot" => dc_intl::tr("Add a bot to a server").to_owned(),
         "webhook.incoming" => "Create a webhook in a server".to_owned(),
         "applications.commands" => "Create commands in a server".to_owned(),
         "applications.commands.permissions.update" => {
@@ -396,7 +397,7 @@ fn card(id: SharedString) -> gpui::Stateful<gpui::Div> {
         .gap(px(16.))
         .p(px(16.))
         .rounded(px(8.))
-        .bg(color("--background-surface-high"))
+        .bg(solid("--background-surface-high"))
         .border_1()
         .border_color(color("--border-subtle"))
 }
@@ -437,8 +438,9 @@ impl Root {
     /// then one button per platform, 44px squares 8px apart.
     pub(super) fn connection_grid(&self, cx: &mut Context<Self>) -> AnyElement {
         let tiles = self.connection_tiles(false, cx);
+        // `baseSettingWrapper_4Z2WJy`: 8px above and below.
         div()
-            .pt(px(8.))
+            .py(px(8.))
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -488,7 +490,7 @@ impl Root {
                 .rounded(px(8.))
                 .cursor_pointer()
                 .when(in_dialog, |tile| {
-                    tile.bg(color("--background-base-lower"))
+                    tile.bg(solid("--background-base-lower"))
                         .hover(|style| style.bg(color("--background-mod-normal")))
                 })
                 .when(!in_dialog, |tile| {
@@ -537,6 +539,8 @@ impl Root {
                     button,
                     cx,
                 )
+                // `wrapper_jn4e52` stands 45px tall around the 44px button in the settings grid.
+                .when(!in_dialog, |wrapper| wrapper.h(px(45.)).flex_none())
                 .into_any_element(),
             );
         }
@@ -558,6 +562,8 @@ impl Root {
                     button,
                     cx,
                 )
+                // `wrapper_jn4e52` stands 45px tall around the 44px button in the settings grid.
+                .when(!in_dialog, |wrapper| wrapper.h(px(45.)).flex_none())
                 .into_any_element(),
             );
         }
@@ -692,14 +698,10 @@ impl Root {
             .collect();
         if rows.is_empty() {
             // `hh.SG` with `WenGZ2` and `aoLS84`.
-            // 10px more room under the grid than the apps list has under its description (captured positions).
-            return div()
-                .mt(px(10.))
-                .child(empty_state(
-                    dc_intl::tr("No Connections"),
-                    dc_intl::tr("Connect your accounts to unlock special Discord integrations"),
-                ))
-                .into_any_element();
+            return empty_state(
+                dc_intl::tr("No Connections"),
+                dc_intl::tr("Connect your accounts to unlock special Discord integrations"),
+            );
         }
         // `connectionList_yX-kzH`: a grid 24px apart, the count heading first.
         div()

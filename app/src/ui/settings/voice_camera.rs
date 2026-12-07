@@ -13,6 +13,7 @@ mod background;
 
 pub(in crate::ui) use background::BackgroundPage;
 
+use super::client_theme::solid;
 use super::{ButtonKind, Root, button, color, mask_icon};
 use crate::ui::video_tiles::render_image;
 use dc_media::Picture;
@@ -488,6 +489,7 @@ impl Root {
         let message = test.and_then(|test| test.error.clone());
         div()
             .relative()
+            .flex_none()
             .w(px(430.))
             .h(px(242.))
             .rounded(px(4.))

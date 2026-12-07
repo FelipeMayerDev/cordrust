@@ -2379,6 +2379,7 @@ dependencies = [
  "pkg-config",
  "png 0.17.16",
  "rav1d",
+ "rtrb",
  "thiserror 2.0.21",
  "tracing",
  "windows 0.62.2",
@@ -2529,6 +2530,7 @@ dependencies = [
 name = "dc-webhost"
 version = "0.1.0"
 dependencies = [
+ "dc-media",
  "rand 0.9.5",
  "raw-window-handle",
  "serde",

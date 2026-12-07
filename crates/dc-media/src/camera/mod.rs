@@ -26,10 +26,6 @@ mod frame;
 mod linux;
 #[cfg(windows)]
 mod windows;
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(windows)]
-use windows as platform;
 
 pub use format::{Mode, PixelFormat, Target};
 
@@ -101,11 +97,16 @@ pub(crate) fn parse_device_id(id: &str) -> Result<DeviceRef<'_>> {
     }
 }
 
-/// Lists capture devices without starting a capture stream.
+/// Lists capture devices (Media Foundation first, then DirectShow-only ones such as virtual cameras). Enumeration never
+/// opens a capture stream.
 pub fn devices() -> Result<Vec<CameraDevice>> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     {
-        platform::devices()
+        windows::devices()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::devices()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err(Error::Unsupported("camera capture"))
@@ -460,7 +461,7 @@ impl Pipeline {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn run(
     state: &State,
     device: Option<&str>,
@@ -470,21 +471,43 @@ fn run(
 ) -> Result<()> {
     let mut pipeline = Pipeline::new(target, state.preview_only)?;
     let device = device.map(parse_device_id).transpose()?;
-    #[cfg(target_os = "linux")]
-    let legacy_path;
-    #[cfg(target_os = "linux")]
-    let device = match device {
-        Some(DeviceRef::V4l2(index)) if index.bytes().all(|b| b.is_ascii_digit()) => {
-            legacy_path = format!("/dev/video{index}");
-            Some(legacy_path.as_str())
-        }
-        Some(DeviceRef::V4l2(path)) => Some(path),
-        None => None,
-        Some(_) => return Err(Error::invalid("not a Linux camera id")),
-    };
-    platform::run(
+    windows::run(
         &state.stop,
         device,
+        target,
+        &mut || {
+            let _ = opened.try_send(Ok(()));
+        },
+        &mut |rgba| {
+            if state.stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let frame = pipeline.process(rgba, state)?;
+            if !state.stop.load(Ordering::Acquire) {
+                on_frame(frame);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run(
+    state: &State,
+    device: Option<&str>,
+    target: Target,
+    mut on_frame: impl FnMut(CameraFrame),
+    opened: &mpsc::SyncSender<Result<()>>,
+) -> Result<()> {
+    let mut pipeline = Pipeline::new(target, state.preview_only)?;
+    let path = match device.map(parse_device_id).transpose()? {
+        Some(DeviceRef::V4l2(path)) => Some(path),
+        Some(_) => return Err(Error::invalid("not a Linux camera id")),
+        None => None,
+    };
+    linux::run(
+        &state.stop,
+        path,
         target,
         &mut || {
             let _ = opened.try_send(Ok(()));
