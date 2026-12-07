@@ -592,6 +592,7 @@ impl Root {
             && id(&data["channel_id"]).is_none()
             && id(&data["guild_id"]).unwrap_or(0) == call.guild
         {
+            info!("Discord gateway removed the current session from its voice channel");
             self.end_voice(false, cx);
             return;
         }

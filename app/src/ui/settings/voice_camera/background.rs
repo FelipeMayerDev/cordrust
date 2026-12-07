@@ -660,10 +660,19 @@ fn stored_list(key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Points the engine at the model folders, once per run.
+/// Built-in MediaPipe Selfie Segmentation models (Apache-2.0) used when no external model is supplied.
+const BUNDLED_GENERAL: &[u8] =
+    include_bytes!("../../../../assets/models/selfie_segmentation.tflite");
+const BUNDLED_LANDSCAPE: &[u8] =
+    include_bytes!("../../../../assets/models/selfie_segmentation_landscape.tflite");
+
+/// Points the engine at the bundled fallback models and model folders, once per run.
 fn ensure_model_dirs() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| engine::set_model_dirs(model_dirs()));
+    ONCE.call_once(|| {
+        engine::set_bundled_models(Some(BUNDLED_GENERAL), Some(BUNDLED_LANDSCAPE));
+        engine::set_model_dirs(model_dirs());
+    });
 }
 
 impl Root {
@@ -1257,6 +1266,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
+            .flex_none()
             .mt(px(24.))
             .flex()
             .flex_col()
@@ -2344,5 +2354,11 @@ mod tests {
                 .iter()
                 .all(|p| *p == [0, 200, 0, 255])
         );
+    }
+
+    #[test]
+    fn bundled_segmentation_models_load() {
+        ensure_model_dirs();
+        assert!(engine::available());
     }
 }

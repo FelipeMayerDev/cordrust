@@ -58,6 +58,7 @@ struct Setting {
     background: Mutex<Background>,
     generation: AtomicU64,
     dirs: Mutex<Vec<PathBuf>>,
+    bundled: Mutex<(Option<&'static [u8]>, Option<&'static [u8]>)>,
     /// The outcome of the one load since the folders were set: `Some(None)` is a load that found nothing usable.
     models: Mutex<Option<Option<Arc<Models>>>>,
 }
@@ -68,6 +69,7 @@ fn setting() -> &'static Setting {
         background: Mutex::new(Background::None),
         generation: AtomicU64::new(0),
         dirs: Mutex::new(Vec::new()),
+        bundled: Mutex::new((None, None)),
         models: Mutex::new(None),
     })
 }
@@ -95,6 +97,13 @@ pub fn set_model_dirs(dirs: Vec<PathBuf>) {
     *lock(&setting.models) = None;
 }
 
+/// Built-in fallback model bytes used when no model file is found in [`set_model_dirs`].
+pub fn set_bundled_models(general: Option<&'static [u8]>, landscape: Option<&'static [u8]>) {
+    let setting = setting();
+    *lock(&setting.bundled) = (general, landscape);
+    *lock(&setting.models) = None;
+}
+
 /// The model files found, if any.
 pub fn model_paths() -> Vec<PathBuf> {
     let dirs = lock(&setting().dirs).clone();
@@ -115,26 +124,35 @@ pub struct Models {
 }
 
 impl Models {
-    fn load(dirs: &[PathBuf]) -> Option<Self> {
-        let read = |name: &str| -> Option<Arc<tflite::Model>> {
-            let path = dirs
+    fn load(dirs: &[PathBuf], bundled: (Option<&'static [u8]>, Option<&'static [u8]>)) -> Option<Self> {
+        let read = |name: &str, fallback: Option<&'static [u8]>| -> Option<Arc<tflite::Model>> {
+            if let Some(path) = dirs
                 .iter()
                 .map(|dir| dir.join(name))
-                .find(|path| path.is_file())?;
-            match std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| tflite::Model::parse(&bytes).map_err(|e| e.0))
+                .find(|path| path.is_file())
             {
+                match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| tflite::Model::parse(&bytes).map_err(|e| e.0))
+                {
+                    Ok(model) => return Some(Arc::new(model)),
+                    Err(error) => {
+                        tracing::warn!("segmentation model {} refused: {error}", path.display());
+                    }
+                }
+            }
+            let bytes = fallback?;
+            match tflite::Model::parse(bytes) {
                 Ok(model) => Some(Arc::new(model)),
                 Err(error) => {
-                    tracing::warn!("segmentation model {} refused: {error}", path.display());
+                    tracing::warn!("bundled segmentation model {name} refused: {error}");
                     None
                 }
             }
         };
         let models = Self {
-            general: read(MODEL_GENERAL),
-            landscape: read(MODEL_LANDSCAPE),
+            general: read(MODEL_GENERAL, bundled.0),
+            landscape: read(MODEL_LANDSCAPE, bundled.1),
         };
         (models.general.is_some() || models.landscape.is_some()).then_some(models)
     }
@@ -158,8 +176,9 @@ fn models() -> Option<Arc<Models>> {
         return loaded.clone();
     }
     let dirs = lock(&setting.dirs).clone();
+    let bundled = *lock(&setting.bundled);
     // A file that is not what its name says must not take the application down: a parser fault is a failed load.
-    let loaded = std::panic::catch_unwind(|| Models::load(&dirs))
+    let loaded = std::panic::catch_unwind(|| Models::load(&dirs, bundled))
         .ok()
         .flatten()
         .map(Arc::new);
@@ -681,6 +700,23 @@ mod tests {
         let mut pixels = frame([5, 6, 7]);
         assert!(!processor.apply_with(&Background::Blur, &mut pixels, W, H));
         assert_eq!(pixels, frame([5, 6, 7]));
+    }
+
+    #[test]
+    fn bundled_models_parse_and_pick_by_aspect() {
+        let general = include_bytes!("../../../../app/assets/models/selfie_segmentation.tflite");
+        let landscape =
+            include_bytes!("../../../../app/assets/models/selfie_segmentation_landscape.tflite");
+        let loaded = Models::load(&[], (Some(general), Some(landscape)))
+            .expect("bundled MediaPipe models should parse");
+        let wide = loaded.pick(1280, 720).expect("landscape model");
+        assert_eq!(wide.input_size(), (144, 256));
+        let square = loaded.pick(640, 480).expect("general model");
+        assert_eq!(square.input_size(), (256, 256));
+        let mut interp = tflite::Interpreter::new(wide);
+        let mask = interp.run(&vec![0.5; 144 * 256 * 3]);
+        assert_eq!(mask.len(), 144 * 256);
+        assert!(mask.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
     /// Milliseconds per frame `apply_with` takes on the capture thread at `fw` x `fh`, the mask coming from a stand-in

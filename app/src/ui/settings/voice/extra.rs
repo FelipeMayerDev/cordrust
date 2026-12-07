@@ -987,6 +987,7 @@ impl Root {
         if matches!(self.voice.extra.dialog, Some(Dialog::PreviewCamera)) {
             self.camera_test_stop(cx);
             self.voice.camera.open = false;
+            self.voice_sync_select_flag();
             // Closed without its button: the background it previewed is dropped.
             self.video_background_drop_pending(cx);
         }
@@ -1036,7 +1037,9 @@ impl Root {
             .flex_col()
             .gap(px(20.))
             .child(self.camera_preview_box())
-            .when(!on, |this| this.child(self.camera_select_row(true, cx)))
+            .when(!on, |this| {
+                this.child(div().flex_none().child(self.camera_select_row(true, cx)))
+            })
             .when(self.video_background_shown(), |this| {
                 this.child(self.video_background_modal_section(BODY_WIDTH, cx))
             })

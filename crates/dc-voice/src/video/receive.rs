@@ -786,6 +786,7 @@ impl Decoders {
                     }
                 };
                 tracing::debug!(backend = ?decoder.backend(), "video decoder started");
+                let mut reported_backend = decoder.backend();
                 // Access units wait here for their playout time, less what a decode takes, using a high-resolution
                 // waitable timer so waits don't round up to Windows' 15.6 ms system clock tick.
                 let mut held: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
@@ -848,6 +849,14 @@ impl Decoders {
                             flag.store(true, Ordering::Release);
                         }
                         Err(DecodeError::Invalid) => {}
+                    }
+                    if decoder.backend() != reported_backend {
+                        reported_backend = decoder.backend();
+                        *decoder_stats
+                            .backend
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("{reported_backend:?}"));
                     }
                     cost = (cost * 7 + decoding.elapsed()) / 8;
                     if decoder.needs_keyframe() {

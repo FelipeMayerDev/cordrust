@@ -25,7 +25,7 @@ use gpui::{
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REPAINT: Duration = Duration::from_millis(100);
+const REPAINT: Duration = Duration::from_millis(16);
 
 /// A running Test Video.
 pub(in crate::ui) struct Test {
@@ -114,8 +114,8 @@ impl Root {
                     if crate::inert::skip("camera") {
                         return Err(dc_media::Error::Unsupported("camera capture"));
                     }
-                    Camera::start(device.as_deref(), move |frame| {
-                        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.preview);
+                    Camera::start_preview(device.as_deref(), move |picture| {
+                        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
                     })
                 })
                 .await;
@@ -462,13 +462,22 @@ impl Root {
             .into_any_element()
     }
 
-    /// The live picture of the preview modal: 430x242 (module 308229), fed by the same worker as Test Video.
+    /// The modal uses the test camera until the call owns the device, then shows the call’s local camera image.
     pub(in crate::ui) fn camera_preview_box(&self) -> AnyElement {
         let test = self.voice.camera.test.as_ref();
-        let image = test.and_then(|test| test.image.clone());
+        let image = if self.call.as_ref().is_some_and(|call| call.camera) {
+            self.stores.current_user.as_ref().and_then(|user| {
+                let key = (user.id, dc_voice::VideoSource::Camera);
+                self.video_shown(key, crate::ui::video_tiles::Shown::Contain(430., 242.));
+                self.video.images.image(&key).cloned()
+            })
+        } else {
+            self.camera_test_image()
+        };
         let message = test.and_then(|test| test.error.clone());
         div()
             .relative()
+            .flex_none()
             .w(px(430.))
             .h(px(242.))
             .rounded(px(4.))

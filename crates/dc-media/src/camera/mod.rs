@@ -121,6 +121,7 @@ struct State {
     /// The rate the sender asks for, or 0 for [`BITRATE`].
     bitrate: AtomicU32,
     max_bitrate: u32,
+    preview_only: bool,
 }
 
 impl State {
@@ -133,6 +134,7 @@ impl State {
             backend: AtomicU8::new(0),
             bitrate: AtomicU32::new(0),
             max_bitrate: max_bitrate.max(MIN_BITRATE),
+            preview_only: false,
         }
     }
 }
@@ -174,6 +176,25 @@ impl Camera {
         target: Target,
         on_frame: impl FnMut(CameraFrame) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_capture(device_id, target, false, on_frame)
+    }
+
+    /// Opens the camera for a local preview without starting a video encoder.
+    pub fn start_preview(
+        device_id: Option<&str>,
+        mut on_picture: impl FnMut(Picture) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_capture(device_id, Target::DEFAULT, true, move |frame| {
+            on_picture(frame.preview);
+        })
+    }
+
+    fn start_capture(
+        device_id: Option<&str>,
+        target: Target,
+        preview_only: bool,
+        on_frame: impl FnMut(CameraFrame) + Send + 'static,
+    ) -> Result<Self> {
         if !target.is_valid() {
             return Err(Error::invalid(
                 "camera target dimensions must be even, bounded, and non-zero",
@@ -181,7 +202,7 @@ impl Camera {
         }
         #[cfg(feature = "sim")]
         if crate::sim::active() {
-            return Self::start_simulated(target, on_frame);
+            return Self::start_simulated(target, preview_only, on_frame);
         }
         if let Some(id) = device_id {
             parse_device_id(id)?;
@@ -189,7 +210,10 @@ impl Camera {
         if !cfg!(any(windows, target_os = "linux")) {
             return Err(Error::Unsupported("camera capture"));
         }
-        let state = Arc::new(State::new(max_bitrate_for(target)));
+        let state = Arc::new(State {
+            preview_only,
+            ..State::new(max_bitrate_for(target))
+        });
         state.keyframe.store(true, Ordering::Release);
         let (opened_send, opened) = mpsc::sync_channel::<Result<()>>(1);
         let worker = state.clone();
@@ -231,9 +255,13 @@ impl Camera {
     #[cfg(feature = "sim")]
     fn start_simulated(
         target: Target,
+        preview_only: bool,
         mut on_frame: impl FnMut(CameraFrame) + Send + 'static,
     ) -> Result<Self> {
-        let state = Arc::new(State::new(max_bitrate_for(target)));
+        let state = Arc::new(State {
+            preview_only,
+            ..State::new(max_bitrate_for(target))
+        });
         state.keyframe.store(true, Ordering::Release);
         let worker = state.clone();
         let (opened_send, opened) = mpsc::sync_channel::<Result<()>>(1);
@@ -241,7 +269,7 @@ impl Camera {
             .name("dc-media-sim-camera".into())
             .spawn(move || {
                 // The encoder holds COM state on Windows, so it is made on the thread that uses it.
-                let mut pipeline = match Pipeline::new(target) {
+                let mut pipeline = match Pipeline::new(target, preview_only) {
                     Ok(pipeline) => {
                         let _ = opened_send.send(Ok(()));
                         pipeline
@@ -355,19 +383,25 @@ fn camera_config(target: Target) -> Config {
 struct Pipeline {
     width: usize,
     height: usize,
-    encoder: Encoder,
+    encoder: Option<Encoder>,
     yuv: Vec<u8>,
     origin: Instant,
     background: crate::background::Processor,
 }
 
 impl Pipeline {
-    fn new(target: Target) -> Result<Self> {
+    fn new(target: Target, preview_only: bool) -> Result<Self> {
         Ok(Self {
             width: target.width,
             height: target.height,
-            encoder: Encoder::new(camera_config(target))?,
-            yuv: vec![0; target.width * target.height * 3 / 2],
+            encoder: (!preview_only)
+                .then(|| Encoder::new(camera_config(target)))
+                .transpose()?,
+            yuv: if preview_only {
+                Vec::new()
+            } else {
+                vec![0; target.width * target.height * 3 / 2]
+            },
             origin: Instant::now(),
             background: crate::background::Processor::new(),
         })
@@ -381,7 +415,13 @@ impl Pipeline {
         let preview = Picture::rgba(width as u32, height as u32, rgba).ok_or_else(|| {
             Error::failed(format!("camera did not provide a {width}x{height} picture"))
         })?;
-        let chroma = self.encoder.chroma();
+        let Some(encoder) = self.encoder.as_mut() else {
+            return Ok(CameraFrame {
+                preview,
+                encoded: None,
+            });
+        };
+        let chroma = encoder.chroma();
         to_yuv420(
             Raw {
                 width,
@@ -397,12 +437,12 @@ impl Pipeline {
         )?;
         let wanted = state.bitrate.load(Ordering::Acquire);
         if wanted != 0 {
-            self.encoder.set_bitrate(wanted)?;
+            encoder.set_bitrate(wanted)?;
         }
         let force = state.keyframe.swap(false, Ordering::AcqRel);
-        let output = self.encoder.encode(&self.yuv, chroma, force)?;
+        let output = encoder.encode(&self.yuv, chroma, force)?;
         state.backend.store(
-            match self.encoder.backend() {
+            match encoder.backend() {
                 Backend::Hardware => 1,
                 Backend::Software => 2,
             },
@@ -429,7 +469,7 @@ fn run(
     mut on_frame: impl FnMut(CameraFrame),
     opened: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
-    let mut pipeline = Pipeline::new(target)?;
+    let mut pipeline = Pipeline::new(target, state.preview_only)?;
     let device = device.map(parse_device_id).transpose()?;
     windows::run(
         &state.stop,
@@ -459,7 +499,7 @@ fn run(
     mut on_frame: impl FnMut(CameraFrame),
     opened: &mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
-    let mut pipeline = Pipeline::new(target)?;
+    let mut pipeline = Pipeline::new(target, state.preview_only)?;
     let path = match device.map(parse_device_id).transpose()? {
         Some(DeviceRef::V4l2(path)) => Some(path),
         Some(_) => return Err(Error::invalid("not a Linux camera id")),
@@ -544,7 +584,7 @@ mod tests {
         let mut pipeline = Pipeline {
             width: target.width,
             height: target.height,
-            encoder: Encoder::software(camera_config(target)).unwrap(),
+            encoder: Some(Encoder::software(camera_config(target)).unwrap()),
             yuv: vec![0; WIDTH * HEIGHT * 3 / 2],
             origin: Instant::now(),
             background: crate::background::Processor::new(),
