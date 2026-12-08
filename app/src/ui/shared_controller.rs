@@ -19,6 +19,7 @@ pub(super) struct State {
     session: Option<Session>,
     joining: Option<(Uuid, u64)>,
     status: Option<(String, Instant)>,
+    retry_after: Option<(u64, Instant)>,
 }
 
 struct Session {
@@ -116,7 +117,7 @@ impl Root {
                     settings
                         .value("FockyTV", "updateBranch")
                         .as_str()
-                        .unwrap_or("main"),
+                        .unwrap_or(dc_fockytv::INSIDER),
                 )
                 .to_owned()
             })
@@ -189,6 +190,8 @@ impl Root {
         }
         self.shared_controller.joining = Some((id, host));
         self.shared_controller.status = None;
+        self.shared_controller.retry_after = None;
+        tracing::info!(host, hosting = (host == me), room = %room, server = %server, "shared controller: joining");
         cx.notify();
         cx.spawn(async move |root, cx| {
             let Ok((transport, mut events)) = receiver.await else {
@@ -244,10 +247,29 @@ impl Root {
         .detach();
     }
 
-    fn controller_stop(&mut self, status: &str, cx: &mut Context<Self>) {
+    fn controller_clear(&mut self, cx: &mut Context<Self>) {
         self.shared_controller.joining = None;
         if let Some(session) = self.shared_controller.session.take() {
             session.end();
+        }
+        cx.notify();
+    }
+
+    fn controller_stop(&mut self, status: &str, cx: &mut Context<Self>) {
+        let ended_host = self
+            .shared_controller
+            .session
+            .as_ref()
+            .filter(|s| !s.hosting())
+            .map(|s| s.host)
+            .or_else(|| self.shared_controller.joining.map(|(_, host)| host));
+        self.shared_controller.joining = None;
+        if let Some(session) = self.shared_controller.session.take() {
+            tracing::info!(host = session.host, hosting = session.hosting(), status, "shared controller: stopped");
+            session.end();
+        }
+        if let Some(host) = ended_host {
+            self.shared_controller.retry_after = Some((host, Instant::now() + Duration::from_secs(5)));
         }
         let now = Instant::now();
         self.shared_controller.status = Some((status.into(), now));
@@ -357,8 +379,24 @@ impl Root {
         }
         for _ in 0..64 {
             match events.try_recv() {
-                Ok(ControlEvent::Connected { identity }) => session.identity = Some(identity),
+                Ok(ControlEvent::Connected { identity }) => {
+                    tracing::info!(
+                        host = session.host,
+                        hosting = session.hosting(),
+                        identity = %identity,
+                        participants = session.participants.len(),
+                        "shared controller: connected"
+                    );
+                    session.identity = Some(identity);
+                }
                 Ok(ControlEvent::Participants(participants)) => {
+                    tracing::debug!(
+                        host = session.host,
+                        hosting = session.hosting(),
+                        count = participants.len(),
+                        ?participants,
+                        "shared controller: participants updated"
+                    );
                     if session.pairing.as_ref().is_some_and(|pair| {
                         !participants
                             .iter()
@@ -761,8 +799,69 @@ impl Root {
             .as_ref()
             .is_some_and(|me| me.id != owner)
         {
-            self.controller_join(owner, cx);
+            if self.shared_controller.joining.is_none() && self.shared_controller.session.is_none() {
+                self.controller_join(owner, cx);
+            } else {
+                self.controller_sync(cx);
+            }
         }
+    }
+
+    /// Keeps a viewer's controller session aligned with the watched FockyTV stream (preferring the focused stream
+    /// tile when watching multiple streams, and rejoining after a transient disconnect or after another stream ends).
+    pub(super) fn controller_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(me) = self.stores.current_user.as_ref().map(|me| me.id) else {
+            return;
+        };
+        // Never interrupt our own hosted controller session or an in-progress pairing/request/grant.
+        if let Some(session) = &self.shared_controller.session
+            && (session.hosting()
+                || session.active
+                || session.pairing.is_some()
+                || session.requested_host.is_some()
+                || session.offer.is_some()
+                || session.request.is_some())
+        {
+            return;
+        }
+        if let Some((_, joining_host)) = self.shared_controller.joining
+            && joining_host == me
+        {
+            return;
+        }
+        let focused = match self.vv.focus.tile {
+            Some((owner, super::video_tiles::TileKind::Stream)) if owner != me => Some(owner),
+            _ => None,
+        };
+        let desired = focused
+            .filter(|owner| self.controller_streams().any(|(stream_owner, _)| stream_owner == *owner))
+            .or_else(|| {
+                self.controller_streams()
+                    .find(|(stream_owner, _)| *stream_owner != me)
+                    .map(|(stream_owner, _)| stream_owner)
+            });
+        let Some(target_host) = desired else {
+            return;
+        };
+        if let Some(session) = &self.shared_controller.session {
+            if session.host == target_host {
+                return;
+            }
+            // Switched focus to another watched FockyTV stream while idle: silently move to its room.
+            self.controller_clear(cx);
+        } else if let Some((_, joining_host)) = self.shared_controller.joining {
+            if joining_host == target_host {
+                return;
+            }
+            self.controller_clear(cx);
+        }
+        if let Some((failed_host, until)) = self.shared_controller.retry_after
+            && failed_host == target_host
+            && Instant::now() < until
+        {
+            return;
+        }
+        self.controller_join(target_host, cx);
     }
 
     pub(super) fn controller_host_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -831,23 +930,24 @@ impl Root {
             return None;
         };
         let target = host.identity.clone();
-        let requested = session.requested_host.is_some();
+        let active_or_pending =
+            session.requested_host.is_some() || session.pairing.is_some() || session.active;
+        let tip = if session.active {
+            "Encerrar controle compartilhado"
+        } else if active_or_pending {
+            "Cancelar controle compartilhado"
+        } else {
+            "Solicitar controle ao anfitrião"
+        };
         let watched = session.host;
         Some(
             self.with_tip(
                 "controller-request-tip",
-                super::tooltip::Tip::text(
-                    if requested {
-                        "Cancelar controle compartilhado"
-                    } else {
-                        "Solicitar controle ao anfitrião"
-                    },
-                    super::tooltip::Side::Top,
-                ),
+                super::tooltip::Tip::text(tip, super::tooltip::Side::Top),
                 div()
                     .id("controller-request")
-                    .size(px(24.))
-                    .rounded(px(4.))
+                    .size(px(40.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -856,14 +956,14 @@ impl Root {
                     .child(super::icon(
                         "system_game_controller",
                         20.,
-                        if requested {
+                        if active_or_pending {
                             "--green-300"
                         } else {
-                            "--channels-default"
+                            "--white"
                         },
                     ))
                     .on_click(cx.listener(move |root, _, _, cx| {
-                        if requested {
+                        if active_or_pending {
                             root.controller_stop("Solicitação encerrada.", cx);
                             root.controller_join(watched, cx);
                         } else if let Some(session) = root.shared_controller.session.as_mut()

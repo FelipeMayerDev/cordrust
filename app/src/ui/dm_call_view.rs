@@ -410,6 +410,7 @@ impl Root {
                 })
                 .when(in_call && !video, |this| {
                     this.child(self.call_bar(0, channel, shown, cx))
+                        .children(self.shared_controller_panel(cx))
                 })
                 .when(!video, |this| {
                     this.children(self.voice_menus(channel, width, height, cx))

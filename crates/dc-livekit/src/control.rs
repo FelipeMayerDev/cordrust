@@ -117,6 +117,11 @@ async fn run(
         Ok(None) => Ok(()),
         Err(failure) => Err(failure),
     };
+    if let Err(failure) = &result {
+        tracing::warn!(room = config.room, ?failure, "livekit: controller ended with error");
+    } else {
+        debug!(room = config.room, "livekit: controller ended");
+    }
     let _ = stopped.finished.send_replace(true);
     result
 }
@@ -254,6 +259,7 @@ async fn session(
                         _ => Ok(()),
                     }
                     .and(subscriber.input(Input::Timeout(Instant::now()), &mut sub_events).await)
+                    .and(publisher.input(Input::Timeout(Instant::now()), &mut pub_events).await)
                 }
                 Err(failure) => break Err(failure),
             },
@@ -298,6 +304,11 @@ async fn session(
         }
         if pub_up && sub_up && reliable.is_some() && !told_connected {
             told_connected = true;
+            info!(
+                identity = %identity,
+                participants = participants.len(),
+                "livekit: controller connected"
+            );
             let _ = events.send(ControlEvent::Connected {
                 identity: identity.clone(),
             });

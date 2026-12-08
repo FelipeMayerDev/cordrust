@@ -1118,6 +1118,7 @@ impl Root {
                 let Ok(keep) = this.update(cx, |this, cx| {
                     let keep = this.call.is_some();
                     this.fockytv_sync_cameras();
+                    this.controller_sync(cx);
                     if !keep {
                         this.vv.ticking = false;
                     }
@@ -4385,6 +4386,7 @@ impl Root {
                         .into_any_element()
                     }),
                     self.controller_host_button(cx),
+                    self.controller_request_button(cx),
                     Some(
                         div()
                             .id("call-activity-hover")
@@ -4773,8 +4775,7 @@ impl Root {
                                 }),
                         )
                     })
-                    .gap(px(8.))
-                    .children(self.controller_request_button(cx)),
+                    .gap(px(8.)),
             )
             .child(
                 div()
