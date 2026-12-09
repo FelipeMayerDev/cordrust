@@ -40,6 +40,9 @@ pub enum Suppression {
     Standard,
     /// `NONE`.
     None,
+    /// Not in the official client: RNNoise, the engine of werman's noise-suppression-for-voice, through
+    /// nnnoiseless (its pure Rust port).
+    RNNoise,
 }
 
 impl Suppression {
@@ -48,12 +51,14 @@ impl Suppression {
             Suppression::DeepFilterNet => 0,
             Suppression::Standard => 1,
             Suppression::None => 2,
+            Suppression::RNNoise => 3,
         }
     }
     fn from_u8(value: u8) -> Self {
         match value {
             0 => Suppression::DeepFilterNet,
             1 => Suppression::Standard,
+            3 => Suppression::RNNoise,
             _ => Suppression::None,
         }
     }
@@ -835,6 +840,7 @@ pub(crate) struct Processor {
     webrtc: AudioProcessing,
     room: Option<crate::dereverb::Dereverb>,
     deep: Option<Deep>,
+    rnnoise: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     /// WebRTC's AGC2, adaptive digital only, last in the chain.
     gain: Option<AudioProcessing>,
     settings: Option<Settings>,
@@ -930,6 +936,7 @@ impl Processor {
             webrtc: webrtc(Config::default()),
             room: None,
             deep: None,
+            rnnoise: None,
             gain: None,
             settings: None,
             suppressed: 0.0,
@@ -972,6 +979,11 @@ impl Processor {
         } else if self.room.is_none() {
             self.room = Some(crate::dereverb::Dereverb::new());
         }
+        if settings.suppression != Suppression::RNNoise {
+            self.rnnoise = None;
+        } else if self.rnnoise.is_none() {
+            self.rnnoise = Some(nnnoiseless::DenoiseState::new());
+        }
         if settings.suppression == Suppression::DeepFilterNet {
             if self.deep.is_none() {
                 self.deep = Deep::start();
@@ -992,6 +1004,9 @@ impl Processor {
         }
         if let Some(deep) = &mut self.deep {
             deep.reset();
+        }
+        if self.rnnoise.is_some() {
+            self.rnnoise = Some(nnnoiseless::DenoiseState::new());
         }
     }
 
@@ -1035,6 +1050,15 @@ impl Processor {
             }
             if let Some(room) = &mut self.room {
                 room.block(block);
+            }
+            // RNNoise takes 480 samples (BLOCK) on the 16 bit scale, 10 ms behind.
+            if let Some(rnnoise) = &mut self.rnnoise {
+                let input: [f32; BLOCK] = std::array::from_fn(|i| block[i] * 32768.0);
+                let mut output = [0.0; BLOCK];
+                rnnoise.process_frame(&mut output, &input);
+                for (sample, out) in block.iter_mut().zip(output) {
+                    *sample = out / 32768.0;
+                }
             }
         }
         if let Some(deep) = &mut self.deep {
@@ -1332,6 +1356,35 @@ mod tests {
     }
 
     /// Standard is WebRTC's suppressor: steady noise comes out quieter once it has learned it.
+    #[test]
+    fn rnnoise_turns_steady_noise_down() {
+        let prefs = ProcessingPrefs::new();
+        prefs.set_suppression(Suppression::RNNoise);
+        prefs.set_echo_cancellation(false);
+        prefs.set_automatic_gain_control(false);
+        assert_eq!(Suppression::from_u8(Suppression::RNNoise.to_u8()), Suppression::RNNoise);
+        let mut processor = Processor::new();
+        let mut seed = 1u32;
+        let noise: Vec<Frame> = (0..150)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.1 - 0.05
+                })
+            })
+            .collect();
+        let out: Vec<Frame> = noise
+            .iter()
+            .map(|frame| {
+                let mut frame = *frame;
+                processor.capture(&mut frame, &prefs);
+                frame
+            })
+            .collect();
+        let (before, after) = (energy(&noise[50..]), energy(&out[50..]));
+        assert!(after < before * 0.5, "noise left: {after} of {before}");
+    }
+
     #[test]
     fn standard_suppression_turns_steady_noise_down() {
         let prefs = ProcessingPrefs::new();

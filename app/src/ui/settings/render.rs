@@ -630,7 +630,7 @@ const SELECT_OPTIONS: &[(&str, &str, &[&str])] = &[
     (
         "voice_noise_suppression_setting",
         "voice_noise_suppression_setting/open",
-        &["DeepFilterNet", "Standard", "None"],
+        &["DeepFilterNet", "Standard", "None", "RNNoise"],
     ),
     // Module 158935 `nu`: `render_spoilers` ON_CLICK, ALWAYS, IF_MODERATOR.
     (
@@ -710,11 +710,19 @@ const NOISE_DESCRIPTION: Runs = &[
     (".", false),
 ];
 
-/// The select's option index as the processors take it: Krisp, Standard, None.
+/// With RNNoise chosen, the description names it instead.
+const RNNOISE_DESCRIPTION: Runs = &[
+    ("Reduces background noise from your mic. Powered by ", false),
+    ("RNNoise", true),
+    (".", false),
+];
+
+/// The select's option index as the processors take it: Krisp, Standard, None, then gravecord's RNNoise.
 pub(super) fn suppression(index: usize) -> dc_voice::Suppression {
     match index {
         0 => dc_voice::Suppression::DeepFilterNet,
         1 => dc_voice::Suppression::Standard,
+        3 => dc_voice::Suppression::RNNoise,
         _ => dc_voice::Suppression::None,
     }
 }
@@ -1550,7 +1558,11 @@ impl Root {
                 };
                 let select = self.settings_select(key, value, field, cx);
                 let description = if *key == "voice_noise_suppression_setting" {
-                    NOISE_DESCRIPTION
+                    if self.noise_suppression_index() == 3 {
+                        RNNOISE_DESCRIPTION
+                    } else {
+                        NOISE_DESCRIPTION
+                    }
                 } else {
                     description
                 };
@@ -2016,10 +2028,11 @@ mod voice_tests {
             .iter()
             .find(|(key, ..)| *key == "voice_noise_suppression_setting")
             .expect("the select opens");
-        assert_eq!(*options, ["DeepFilterNet", "Standard", "None"]);
+        assert_eq!(*options, ["DeepFilterNet", "Standard", "None", "RNNoise"]);
         assert_eq!(suppression(0), dc_voice::Suppression::DeepFilterNet);
         assert_eq!(suppression(1), dc_voice::Suppression::Standard);
         assert_eq!(suppression(2), dc_voice::Suppression::None);
+        assert_eq!(suppression(3), dc_voice::Suppression::RNNoise);
     }
 
     /// gravecord's switch sits right after Echo Cancellation, off unless turned on.
