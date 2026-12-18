@@ -118,6 +118,7 @@ static SWALLOW: Swallow = Swallow::new();
 const VK_SHIFT: u32 = 16;
 const VK_CONTROL: u32 = 17;
 const VK_MENU: u32 = 18;
+const VK_CAPITAL: u32 = 20;
 const VK_LSHIFT: u32 = 160;
 const VK_RSHIFT: u32 = 161;
 const VK_LCONTROL: u32 = 162;
@@ -314,13 +315,15 @@ fn peek_queued_altgr_rmenu() -> bool {
     )
 }
 
-/// Maps a keyboard VK to the modifier code forwarded to keybind recording taps.
+/// Maps a keyboard VK to the modifier/toggle code forwarded to keybind recording taps.
+/// Caps Lock (`VK_CAPITAL`) is included because GPUI reports it only via `ModifiersChanged`
+/// rather than `KeyDown`/`KeyUp`, so keybind recorders rely on the native tap for it too.
 fn record_modifier_vk(vk: u32) -> Option<u32> {
     match vk {
         16 => Some(VK_LSHIFT),
         17 => Some(VK_LCONTROL),
         18 => Some(VK_LMENU),
-        VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU => Some(vk),
+        VK_CAPITAL | VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU => Some(vk),
         _ => None,
     }
 }
@@ -391,11 +394,20 @@ fn resolve_side_modifiers(
 
 /// The modifier virtual keys whose physical state is sampled with each key event, in bit order.
 const MODIFIER_VKS: [u32; 11] = [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165];
+/// Keys tracked by [`ModifierTapEntry`]: [`MODIFIER_VKS`] plus `VK_CAPITAL` (bit 11).
+const TAP_VKS: [u32; 12] = [16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165, VK_CAPITAL];
 
 fn modifier_bit(vk: u32) -> Option<u16> {
     MODIFIER_VKS
         .iter()
         .position(|&modifier| modifier == vk)
+        .map(|at| 1 << at)
+}
+
+fn tap_bit(vk: u32) -> Option<u16> {
+    TAP_VKS
+        .iter()
+        .position(|&code| code == vk)
         .map(|at| 1 << at)
 }
 
@@ -743,6 +755,35 @@ fn queued_vk_down(vk: u32) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
 }
 
+fn resolve_key_with(
+    candidates: &[u32],
+    held: &[u32],
+    down: bool,
+    is_down: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    if candidates.len() <= 1 {
+        return candidates.first().copied();
+    }
+    if down {
+        candidates
+            .iter()
+            .copied()
+            .find(|&vk| !held.contains(&vk) && is_down(vk))
+            .or_else(|| candidates.iter().copied().find(|&vk| is_down(vk)))
+    } else {
+        candidates
+            .iter()
+            .copied()
+            .find(|&vk| held.contains(&vk) && !is_down(vk))
+    }
+}
+
+/// Resolves an ambiguous keystroke (e.g. numpad vs main-row digit or operator) using the calling
+/// thread's synchronous message-queue key state (`GetKeyState`).
+pub fn resolve_key_code(candidates: &[u32], held: &[u32], down: bool) -> Option<u32> {
+    resolve_key_with(candidates, held, down, queued_vk_down)
+}
+
 /// Resolves generic window modifier booleans to exact Windows left/right virtual-key codes,
 /// filtering out Windows' synthetic `VK_LCONTROL` injected for `AltGr` even when `WH_KEYBOARD_LL`
 /// has not observed the event.
@@ -862,7 +903,7 @@ fn raw_modifier_key_event(
         VK_MENU => {
             if extended { VK_RMENU } else { VK_LMENU }
         }
-        code @ (VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU) => code,
+        code @ (VK_CAPITAL | VK_LWIN | VK_RWIN | VK_LSHIFT..=VK_RMENU) => code,
         _ => return None,
     };
     Some((vk, down))
@@ -1034,7 +1075,7 @@ impl ModifierTapEntry {
         let Some(vk) = mapped else {
             return;
         };
-        let bit = modifier_bit(vk).unwrap_or(0);
+        let bit = tap_bit(vk).unwrap_or(0);
         if bit != 0 {
             self.skipped_raw_down_mask.fetch_and(!bit, Ordering::Relaxed);
         }
@@ -1057,7 +1098,7 @@ impl ModifierTapEntry {
         let Some(vk) = record_modifier_vk(code) else {
             return;
         };
-        let bit = modifier_bit(vk).unwrap_or(0);
+        let bit = tap_bit(vk).unwrap_or(0);
         if down {
             if bit != 0 && self.down_mask.load(Ordering::Relaxed) & bit != 0 {
                 return;
@@ -1093,7 +1134,7 @@ impl ModifierTapEntry {
         if prev_mask == 0 || self.closed.load(Ordering::Acquire) {
             return;
         }
-        for (at, &vk) in MODIFIER_VKS.iter().enumerate() {
+        for (at, &vk) in TAP_VKS.iter().enumerate() {
             if prev_mask & (1u16 << at) != 0 && !self.closed.load(Ordering::Acquire) {
                 (self.on_modifier)(vk, false);
             }
@@ -2442,6 +2483,85 @@ mod tests {
     }
 
     #[test]
+    fn resolve_key_with_distinguishes_numpad_from_main_keys_on_press_and_release() {
+        const MAIN_3: u32 = 51;
+        const NUMPAD_3: u32 = 99;
+        const CANDIDATES: &[u32] = &[NUMPAD_3, MAIN_3];
+
+        // Numpad 3 pressed alone, then released.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[], true, |vk| vk == NUMPAD_3),
+            Some(NUMPAD_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3], false, |_| false),
+            Some(NUMPAD_3)
+        );
+
+        // Main 3 pressed alone, then released.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[], true, |vk| vk == MAIN_3),
+            Some(MAIN_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[MAIN_3], false, |_| false),
+            Some(MAIN_3)
+        );
+
+        // Both held simultaneously: pressing main 3 while numpad 3 is held picks main 3,
+        // and releasing numpad 3 while main 3 stays held releases only numpad 3.
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3], true, |vk| matches!(
+                vk,
+                NUMPAD_3 | MAIN_3
+            )),
+            Some(MAIN_3)
+        );
+        assert_eq!(
+            resolve_key_with(CANDIDATES, &[NUMPAD_3, MAIN_3], false, |vk| vk == MAIN_3),
+            Some(NUMPAD_3)
+        );
+
+        // Neither down in queue state -> None so caller falls back to layout mapping.
+        assert_eq!(resolve_key_with(CANDIDATES, &[], true, |_| false), None);
+    }
+
+    #[test]
+    fn both_digits_can_be_held_and_released_in_either_order_in_the_window_queue() {
+        // This disposable thread has its own keyboard state. No system input
+        // or hook is used and no other window sees these synthetic keys.
+        std::thread::spawn(|| {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+            let set = |keys: &[u32]| {
+                let mut state = [0_u8; 256];
+                for key in keys {
+                    state[*key as usize] = 0x80;
+                }
+                // SAFETY: SetKeyboardState reads 256 bytes for this thread's queue.
+                assert_ne!(unsafe { SetKeyboardState(state.as_ptr()) }, 0);
+            };
+            for digit in 0..=9 {
+                let pair = [96 + digit, 48 + digit];
+                for [first, second] in [pair, [pair[1], pair[0]]] {
+                    set(&[first]);
+                    assert_eq!(resolve_key_code(&pair, &[], true), Some(first));
+                    set(&pair);
+                    assert_eq!(resolve_key_code(&pair, &[first], true), Some(second));
+                    set(&[second]);
+                    assert_eq!(resolve_key_code(&pair, &pair, false), Some(first));
+                    // Only the second key is ours now. A late release from
+                    // the other key must not end the shortcut still held.
+                    assert_eq!(resolve_key_code(&pair, &[second], false), None);
+                    set(&[]);
+                    assert_eq!(resolve_key_code(&pair, &[second], false), Some(second));
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn raw_modifier_key_event_maps_sides_and_filters_fake_packets() {
         let shift_map = |code| if code == 0x36 { VK_RSHIFT } else { VK_LSHIFT };
         assert_eq!(
@@ -2584,6 +2704,48 @@ mod tests {
         assert_eq!(
             *log.lock().unwrap(),
             vec![(VK_LSHIFT, true), (VK_LSHIFT, false)]
+        );
+    }
+
+    #[test]
+    fn modifier_tap_forwards_caps_lock_without_marking_it_a_modifier() {
+        assert!(!is_modifier_vk(VK_CAPITAL));
+        assert_eq!(record_modifier_vk(VK_CAPITAL), Some(VK_CAPITAL));
+        assert_eq!(
+            raw_modifier_key_event(VK_CAPITAL as u16, 0x3A, 0, |_| VK_LSHIFT),
+            Some((VK_CAPITAL, true))
+        );
+        assert_eq!(
+            raw_modifier_key_event(VK_CAPITAL as u16, 0x3A, RI_KEY_BREAK as u16, |_| VK_LSHIFT),
+            Some((VK_CAPITAL, false))
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let tap = ModifierTapEntry::new(Box::new(move |code, down| {
+            sink.lock().unwrap().push((code, down));
+        }));
+
+        // Raw Input + duplicate WH_KEYBOARD_LL press deduplicate cleanly.
+        tap.dispatch_raw_modifier(VK_CAPITAL, true, |vk| vk == VK_CAPITAL);
+        tap.dispatch_key(VK_CAPITAL, true, 0);
+        // Pressing another non-modifier key while Caps Lock is held does not falsely prune Caps Lock.
+        tap.dispatch_key(65, true, 0);
+        tap.dispatch_key(VK_CAPITAL, false, 0);
+        tap.dispatch_raw_modifier(VK_CAPITAL, false, |_| false);
+
+        // Overflow release_all also releases a held Caps Lock.
+        tap.dispatch_key(VK_CAPITAL, true, 0);
+        tap.release_all();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                (VK_CAPITAL, true),
+                (VK_CAPITAL, false),
+                (VK_CAPITAL, true),
+                (VK_CAPITAL, false),
+            ]
         );
     }
 

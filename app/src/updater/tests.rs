@@ -192,6 +192,38 @@ fn feed() -> Url {
 }
 
 #[test]
+fn a_nightly_with_an_arch_package_still_picks_the_windows_setup() {
+    let setup = b"signed setup";
+    let arch = "gravecord-0.6.0.nightly.202612162000-1-x86_64.pkg.tar.zst";
+    let asset = |name: &str, data: &[u8]| {
+        serde_json::json!({
+            "name": name, "browser_download_url": name,
+            "size": data.len(), "digest": format!("sha256:{}", hex(&digest(data))),
+        })
+    };
+    let mut release = serde_json::json!({
+        "tag_name": "nightly", "name": "0.6.0-nightly.202612162000", "prerelease": true,
+        "assets": [asset(arch, b"arch package")],
+    });
+    let parse = |doc: &serde_json::Value, kind| {
+        Manifest::parse_for(doc.to_string().as_bytes(), &feed(), Policy::STRICT, kind)
+    };
+    assert!(parse(&release, Asset::Setup).is_err());
+    release["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(asset("gravecord-setup.exe", setup));
+    for _ in 0..2 {
+        let manifest = parse(&release, Asset::Setup).unwrap();
+        assert_eq!(manifest.name, "gravecord-setup.exe");
+        assert_eq!(manifest.sha256, digest(setup));
+        assert_eq!(manifest.size, setup.len() as u64);
+        assert!(parse(&release, Asset::AppImage).is_err());
+        release["assets"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[test]
 fn a_good_feed_parses_and_a_relative_setup_address_resolves_against_the_feed() {
     let data = b"setup bytes";
     let json = feed_json("0.3.0", "gravecord-setup.exe", data);
@@ -205,6 +237,19 @@ fn a_good_feed_parses_and_a_relative_setup_address_resolves_against_the_feed() {
     assert_eq!(manifest.sha256, digest(data));
     let absolute = feed_json("0.3.0", "https://example.com/dl/setup.exe", data);
     assert!(Manifest::parse(absolute.as_bytes(), &feed(), Policy::STRICT).is_ok());
+}
+
+#[test]
+fn manifest_parse_preserves_release_body() {
+    let data = b"setup bytes";
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&feed_json("0.3.0", "gravecord-setup.exe", data)).unwrap();
+    doc["body"] = serde_json::json!("### Changes in this build\n- Fixed video.\n");
+    let manifest = Manifest::parse(doc.to_string().as_bytes(), &feed(), Policy::STRICT).unwrap();
+    assert_eq!(
+        manifest.body.as_deref(),
+        Some("### Changes in this build\n- Fixed video.\n")
+    );
 }
 
 #[test]
@@ -345,6 +390,7 @@ fn ready_in(dir: &Path, data: &[u8]) -> Ready {
             sha256: digest(data),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -1227,6 +1273,7 @@ fn staged_in(dir: &Path, version: &str, key: &ed25519_dalek::SigningKey) -> Read
             sha256: digest(&setup),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path,
     }
@@ -2281,5 +2328,81 @@ mod at_launch {
         );
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert_eq!(progress.phase(), Phase::Start);
+    }
+
+    #[test]
+    fn next_check_interval_polls_faster_on_nightly_and_when_staged() {
+        assert_eq!(next_check_interval(Channel::Stable, false), CHECK_INTERVAL);
+        assert_eq!(
+            next_check_interval(Channel::Nightly, false),
+            NIGHTLY_CHECK_INTERVAL
+        );
+        assert_eq!(
+            next_check_interval(Channel::Stable, true),
+            STAGED_CHECK_INTERVAL
+        );
+        assert_eq!(
+            next_check_interval(Channel::Nightly, true),
+            STAGED_CHECK_INTERVAL
+        );
+        assert!(STAGED_CHECK_INTERVAL < NIGHTLY_CHECK_INTERVAL);
+        assert!(NIGHTLY_CHECK_INTERVAL < CHECK_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn staged_superseded_detects_newer_nightly_before_installing_stale_build() {
+        let dir = Scratch::new("staged-superseded");
+        let key = test_key();
+        let old_setup = signed_setup(b"old nightly", "0.5.3-nightly.202612081510", &key);
+        let old_path = dir.0.join(final_name(&version("0.5.3-nightly.202612081510")));
+        std::fs::write(&old_path, &old_setup).unwrap();
+        let ready = Ready {
+            manifest: Manifest {
+                version: version("0.5.3-nightly.202612081510"),
+                name: SETUP_ASSET.to_owned(),
+                url: Url::parse("https://github.com/LoreanXavier/gravecord/releases/download/nightly/gravecord-setup.exe").unwrap(),
+                size: old_setup.len() as u64,
+                sha256: Sha256::digest(&old_setup).into(),
+                prerelease: true,
+                appimage: None,
+                body: None,
+            },
+            path: old_path,
+        };
+        record_staged(&dir.0, &ready, Channel::Nightly);
+
+        let new_setup = signed_setup(b"new nightly", "0.5.3-nightly.202612081531", &key);
+        let server = serve_release("0.5.3-nightly.202612081531", new_setup);
+        let feed = server.url("/update.json");
+        let client = client_for(&feed);
+        assert!(
+            staged_superseded_with(
+                &dir.0,
+                &version("0.5.3-nightly.202612081400"),
+                Channel::Nightly,
+                &client,
+                &feed,
+                Policy::loopback_for_tests(),
+                Duration::from_secs(2),
+            )
+            .await
+        );
+
+        // Same version on the feed: not superseded, install staged build directly.
+        let same_server = serve_release("0.5.3-nightly.202612081510", old_setup);
+        let same_feed = same_server.url("/update.json");
+        let same_client = client_for(&same_feed);
+        assert!(
+            !staged_superseded_with(
+                &dir.0,
+                &version("0.5.3-nightly.202612081400"),
+                Channel::Nightly,
+                &same_client,
+                &same_feed,
+                Policy::loopback_for_tests(),
+                Duration::from_secs(2),
+            )
+            .await
+        );
     }
 }

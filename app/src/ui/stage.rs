@@ -398,7 +398,8 @@ impl Root {
             }
         };
         let chat = self.vv.chat_open.contains(&channel.id);
-        let chat_room = if chat { super::voice_view::CHAT_WIDTH } else { 0. };
+        let (chat_room, chat_width) =
+            super::voice_view::voice_chat_layout(self.call_column_width(0.), chat);
         let mut container = div()
             .relative()
             .flex_1()
@@ -416,7 +417,7 @@ impl Root {
                     .child(stage_body),
             );
         if chat && let Some(guild) = self.guild {
-            container = container.child(self.voice_chat_panel(guild, channel.id, cx));
+            container = container.child(self.voice_chat_panel(guild, channel.id, chat_width, cx));
         }
         container.into_any_element()
     }
@@ -457,7 +458,7 @@ impl Root {
                         username: format!("Speaker {}", state.user_id),
                         ..Default::default()
                     });
-                speakers.push((user, self.speaking.contains(&state.user_id)));
+                speakers.push((user, self.voice_member_speaking(state)));
             }
         }
         let speaker_names: Vec<String> = speakers
@@ -1192,7 +1193,7 @@ impl Root {
                         .size(px(56.))
                         .rounded_full()
                         .overflow_hidden()
-                        .children(picture.map(|picture| img(picture).size(px(56.)))),
+                        .children(picture.map(|picture| img(picture).size(px(56.)).rounded_full())),
                 )
                 // The raised hand (unconfirmed look: no capture of a Stage with hands up).
                 .children(raised.then(|| {
@@ -1653,7 +1654,8 @@ impl Root {
                     .top_0()
                     .left_0()
                     .w(px(240.))
-                    .h(px(144.6)),
+                    .h(px(144.6))
+                    .rounded_t(px(12.)),
                 )
                 .child(
                     div()
@@ -2143,7 +2145,7 @@ impl Root {
             .unwrap_or_default();
         let field = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
-            editor.set_single_line(true);
+            editor.set_scrolling_single_line();
             editor.set_reports_all_edits(true);
             // `ZwWruY`.
             editor.set_placeholder("The debate is over: diet is better than regular".to_owned());
@@ -2340,7 +2342,13 @@ impl Root {
             .px(px(12.))
             .flex()
             .items_center()
-            .child(div().flex_1().child(open.field.clone()));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(open.field.clone()),
+            );
         // Module `660110`: only shown when `stage_speaking_age_gated()` (`418208.Vv`).
         // Teens (`2 | 6`) see info copy linking Learn More (`iWGjcg`); unverified users see warning linking confirmation (`edpbxy`).
         let age_notice = self.stores.account.stage_speaking_age_gated().then(|| {

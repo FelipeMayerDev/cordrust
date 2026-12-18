@@ -7,7 +7,7 @@
 mod directshow;
 
 use super::format::{self, Mode, PixelFormat, Target, valid_dimensions};
-use super::frame::{self, CaptureFormat, MAX_ROW_PADDING};
+use super::frame::{self, CaptureFormat, FrameSizing, MAX_ROW_PADDING};
 use super::{CameraDevice, DeviceRef};
 use crate::Result;
 use crate::mfrt::Runtime;
@@ -28,9 +28,42 @@ use windows::{
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const UNAVAILABLE: &str = "Camera is busy or unavailable. Check Windows Settings > Privacy & security > Camera and allow desktop apps to access your camera.";
-const TIMEOUT: &str = "Camera stopped delivering frames; check the device and try again";
+use crate::camera::{BUSY, DENIED, TIMEOUT};
 
 type R<T> = std::result::Result<T, &'static str>;
+
+/// What a failed Media Foundation or DirectShow call means for the person turning the camera on. A camera that another
+/// app holds answers with a start-streaming, preemption, sharing or busy code depending on the driver and backend
+/// (DirectShow's capture filters answer a held camera with "insufficient system resources"); one that went away
+/// answers with an invalidated or not-connected code and reads as no camera at all.
+fn reason(code: HRESULT) -> &'static str {
+    use windows::Win32::Foundation::{
+        E_ACCESSDENIED, ERROR_BUSY, ERROR_DEVICE_IN_USE, ERROR_DEVICE_NOT_CONNECTED,
+        ERROR_NO_SYSTEM_RESOURCES, ERROR_SHARING_VIOLATION,
+    };
+    let busy = [
+        MF_E_HW_MFT_FAILED_START_STREAMING,
+        MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
+        ERROR_SHARING_VIOLATION.to_hresult(),
+        ERROR_BUSY.to_hresult(),
+        ERROR_DEVICE_IN_USE.to_hresult(),
+        ERROR_NO_SYSTEM_RESOURCES.to_hresult(),
+    ];
+    let gone = [
+        MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
+        MF_E_NO_CAPTURE_DEVICES_AVAILABLE,
+        ERROR_DEVICE_NOT_CONNECTED.to_hresult(),
+    ];
+    if code == E_ACCESSDENIED {
+        DENIED
+    } else if busy.contains(&code) {
+        BUSY
+    } else if gone.contains(&code) {
+        crate::camera::NOT_FOUND
+    } else {
+        UNAVAILABLE
+    }
+}
 
 struct Source(IMFMediaSource);
 impl Drop for Source {
@@ -46,6 +79,16 @@ struct RawSample {
     bytes: Vec<u8>,
     first: usize,
     format: CaptureFormat,
+    /// How the buffer was read, for the first picture's log line.
+    lock: Lock,
+}
+
+/// The ways a sample buffer is read. The 2D lock gives the top row and the signed pitch of the surface itself; the
+/// plain lock trusts the media type's stride for the row order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lock {
+    Lock2DSize,
+    Plain,
 }
 
 struct ReadResult {
@@ -78,7 +121,11 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
                 ?status,
                 flags, "Media Foundation camera OnReadSample failed"
             );
-            Err(UNAVAILABLE)
+            Err(if status.is_err() {
+                reason(status)
+            } else {
+                UNAVAILABLE
+            })
         } else if changed {
             // Re-query the active media type on the worker thread before reading subsequent samples.
             Ok(ReadResult {
@@ -112,25 +159,28 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
             && status.is_err()
         {
             debug!(?status, "Media Foundation camera event reported error");
-            let _ = self.send.try_send(Err(UNAVAILABLE));
+            let _ = self.send.try_send(Err(reason(status)));
         }
         Ok(())
     }
 }
 
-/// Runs the DirectShow graph on a thread of its own: its filters (OBS's virtual camera among them) expect a
-/// single-threaded apartment, while this thread is in the multithreaded one Media Foundation and the hardware encoder
-/// hold. Frames come back over a channel.
-fn run_directshow(
+/// Bridges a producer running on a scoped thread (DirectShow's STA graph) over a bounded 2-slot channel.
+/// Drops the receiver before joining so a producer blocked in `send()` wakes cleanly on `emit` errors or stop.
+fn run_bridged_graph(
     stop: &AtomicBool,
-    device: Option<DeviceRef<'_>>,
-    target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    producer: impl FnOnce(
+        &AtomicBool,
+        &mut dyn FnMut(u32, u32),
+        &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
+    ) -> Result<()>
+        + Send,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     enum Message {
-        Opened,
-        Frame(Vec<u8>),
+        Opened(u32, u32),
+        Frame(u32, u32, Vec<u8>),
         Done(Result<()>),
     }
     let inner_stop = AtomicBool::new(false);
@@ -138,16 +188,14 @@ fn run_directshow(
     thread::scope(|scope| {
         let graph = scope.spawn(|| {
             let (opened_send, frame_send) = (send.clone(), send.clone());
-            let result = directshow::run(
+            let result = producer(
                 &inner_stop,
-                device,
-                target,
-                &mut || {
-                    let _ = opened_send.send(Message::Opened);
+                &mut |width, height| {
+                    let _ = opened_send.send(Message::Opened(width, height));
                 },
-                &mut |frame| {
+                &mut |width, height, frame| {
                     frame_send
-                        .send(Message::Frame(frame))
+                        .send(Message::Frame(width, height, frame))
                         .map_err(|_| crate::Error::failed("camera consumer ended"))
                 },
             );
@@ -158,11 +206,10 @@ fn run_directshow(
                 inner_stop.store(true, Ordering::Release);
             }
             match receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(Message::Opened) => opened(),
-                Ok(Message::Frame(frame)) => {
-                    if let Err(error) = emit(frame) {
+                Ok(Message::Opened(width, height)) => opened(width, height),
+                Ok(Message::Frame(width, height, frame)) => {
+                    if let Err(error) = emit(width, height, frame) {
                         inner_stop.store(true, Ordering::Release);
-                        let _ = graph.join();
                         break Err(error);
                     }
                 }
@@ -172,16 +219,40 @@ fn run_directshow(
             }
         };
         inner_stop.store(true, Ordering::Release);
+        drop(receive);
+        let _ = graph.join();
         result
     })
+}
+
+/// Runs the DirectShow graph on a thread of its own: its filters (OBS's virtual camera among them) expect a
+/// single-threaded apartment, while this thread is in the multithreaded one Media Foundation and the hardware encoder
+/// hold. Frames come back over a channel.
+fn run_directshow(
+    stop: &AtomicBool,
+    device: Option<DeviceRef<'_>>,
+    target: Target,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    run_bridged_graph(
+        stop,
+        |inner_stop, inner_opened, inner_emit| {
+            directshow::run(inner_stop, device, target, sizing, inner_opened, inner_emit)
+        },
+        opened,
+        emit,
+    )
 }
 
 pub(super) fn run(
     stop: &AtomicBool,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
@@ -190,55 +261,86 @@ pub(super) fn run(
     let cameras = camera_sources()?;
     if matches!(device, Some(DeviceRef::DirectShow(_))) || (cameras.is_empty() && device.is_none())
     {
-        return run_directshow(stop, device, target, opened, emit);
+        return run_directshow(stop, device, target, sizing, opened, emit);
     }
-    let fallback_name = match device {
-        Some(DeviceRef::MediaFoundation(link)) => cameras.iter().find_map(|camera| {
-            (device_link(camera).as_deref() == Some(link))
-                .then(|| device_string(camera, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, 256))
-                .flatten()
-        }),
-        _ => None,
+    // The camera Media Foundation opens, for DirectShow to try the same one if Media Foundation cannot start it.
+    let opening = match device {
+        Some(DeviceRef::MediaFoundation(link)) => cameras
+            .iter()
+            .find(|camera| device_link(camera).as_deref() == Some(link)),
+        None => cameras.first(),
+        Some(DeviceRef::DirectShow(_) | DeviceRef::V4l2(_)) => None,
     };
+    let fallback = opening.map(|camera| {
+        (
+            device_link(camera),
+            device_string(camera, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, 256),
+        )
+    });
     let mut was_opened = false;
     let mf_result = run_mf(
         stop,
         cameras,
         device,
         target,
-        &mut || {
+        sizing,
+        &mut |width, height| {
             was_opened = true;
-            opened();
+            opened(width, height);
         },
         emit,
     );
     if mf_result.is_err()
         && !was_opened
         && !stop.load(Ordering::Acquire)
+        && let Some((link, name)) = &fallback
         && let Ok(ds_devices) = directshow::devices()
+        && let Some(id) = same_camera(link.as_deref(), name.as_deref(), &ds_devices)
+        && let Ok(dref) = super::parse_device_id(&id)
     {
-        let fallback_id = match device {
-            None => ds_devices.first().map(|d| d.id.clone()),
-            Some(DeviceRef::MediaFoundation(_)) => fallback_name.as_deref().and_then(|name| {
-                ds_devices
-                    .iter()
-                    .find(|d| d.name == name)
-                    .map(|d| d.id.clone())
-            }),
-            Some(DeviceRef::DirectShow(_) | DeviceRef::V4l2(_)) => None,
+        debug!(
+            error = ?mf_result.as_ref().err(),
+            fallback = %id,
+            "Media Foundation camera failed before its first picture; trying DirectShow"
+        );
+        let mut ds_opened = false;
+        let ds_result = run_directshow(
+            stop,
+            Some(dref),
+            target,
+            sizing,
+            &mut |width, height| {
+                ds_opened = true;
+                opened(width, height);
+            },
+            emit,
+        );
+        // When neither backend got a picture, Media Foundation's answer says why (busy, refused, gone) more surely
+        // than DirectShow's graph errors.
+        return if ds_result.is_err() && !ds_opened {
+            mf_result
+        } else {
+            ds_result
         };
-        if let Some(id) = fallback_id
-            && let Ok(dref) = super::parse_device_id(&id)
-        {
-            debug!(
-                error = ?mf_result.as_ref().err(),
-                fallback = %id,
-                "Media Foundation camera failed before opening; falling back to DirectShow"
-            );
-            return run_directshow(stop, Some(dref), target, opened, emit);
-        }
     }
     mf_result
+}
+
+fn mf_stream_error(msg: &'static str, started: bool, opened_link: Option<&str>) -> crate::Error {
+    if started {
+        if msg == crate::camera::NOT_FOUND {
+            return crate::Error::DeviceDisconnected("The camera was disconnected".into());
+        }
+        if let Some(expected) = opened_link
+            && let Ok(current) = camera_sources()
+            && !current
+                .iter()
+                .any(|camera| device_link(camera).as_deref() == Some(expected))
+        {
+            return crate::Error::DeviceDisconnected("The camera was disconnected".into());
+        }
+    }
+    crate::Error::from(msg)
 }
 
 fn run_mf(
@@ -246,11 +348,12 @@ fn run_mf(
     cameras: Vec<IMFActivate>,
     device: Option<DeviceRef<'_>>,
     target: Target,
-    opened: &mut dyn FnMut(),
-    emit: &mut dyn FnMut(Vec<u8>) -> Result<()>,
+    sizing: FrameSizing,
+    opened: &mut dyn FnMut(u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>) -> Result<()>,
 ) -> Result<()> {
     let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(target.fps.max(1)));
-    let source = selected_camera(cameras, device)?;
+    let (source, opened_link) = selected_camera(cameras, device)?;
     let (send, receive) = mpsc::sync_channel(1);
     let active_format = Arc::new(Mutex::new(CaptureFormat {
         pixel: PixelFormat::Rgb32,
@@ -285,7 +388,7 @@ fn run_mf(
         let reader =
             MFCreateSourceReaderFromMediaSource(&source.0, &attributes).map_err(|error| {
                 debug!(?error, "MFCreateSourceReaderFromMediaSource failed");
-                UNAVAILABLE
+                reason(error.code())
             })?;
         reader
             .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
@@ -293,9 +396,22 @@ fn run_mf(
                 debug!(?error, "SetStreamSelection(ALL, false) failed");
                 UNAVAILABLE
             })?;
-        let negotiated = negotiate_mode(&reader, target)?;
+        let negotiated = negotiate_mode(&reader, target, sizing)?;
+        // MF_MT_VIDEO_ROTATION of the camera's own mode and of what the reader delivers: how far the driver says its
+        // pictures are turned. Logged only; pictures are used as delivered.
+        let rotation = |media: windows::core::Result<IMFMediaType>| {
+            media
+                .and_then(|media| media.GetUINT32(&MF_MT_VIDEO_ROTATION))
+                .ok()
+        };
+        let native_rotation = rotation(
+            reader.GetNativeMediaType(VIDEO, MF_SOURCE_READER_CURRENT_TYPE_INDEX.0 as u32),
+        );
+        let output_rotation = rotation(reader.GetCurrentMediaType(VIDEO));
         debug!(
             ?negotiated,
+            ?native_rotation,
+            ?output_rotation,
             target_width = target.width,
             target_height = target.height,
             target_fps = target.fps,
@@ -304,11 +420,13 @@ fn run_mf(
         *active_format.lock().unwrap_or_else(|e| e.into_inner()) = negotiated;
         reader.SetStreamSelection(VIDEO, true).map_err(|error| {
             debug!(?error, "SetStreamSelection(VIDEO, true) failed");
-            UNAVAILABLE
+            reason(error.code())
         })?;
         reader
     };
-    opened();
+    // The start succeeds with the first picture, not with the reader: a camera that another app holds often opens and
+    // then fails its first read, and that failure is the start's answer (and lets DirectShow try the device).
+    let mut first_picture = true;
     let mut last_frame = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let requested = Instant::now();
@@ -316,7 +434,7 @@ fn run_mf(
         // trap the thread in a synchronous ReadSample.
         unsafe { reader.ReadSample(VIDEO, 0, None, None, None, None) }.map_err(|error| {
             debug!(?error, "Media Foundation ReadSample failed");
-            UNAVAILABLE
+            mf_stream_error(reason(error.code()), !first_picture, opened_link.as_deref())
         })?;
         let result = loop {
             if stop.load(Ordering::Acquire) {
@@ -324,12 +442,26 @@ fn run_mf(
             }
             if last_frame.elapsed() >= Duration::from_secs(5) {
                 debug!("Media Foundation camera timed out waiting for frames");
-                return Err(TIMEOUT.into());
+                return Err(mf_stream_error(
+                    TIMEOUT,
+                    !first_picture,
+                    opened_link.as_deref(),
+                ));
             }
             match receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(result) => break result?,
+                Ok(result) => {
+                    break result.map_err(|msg| {
+                        mf_stream_error(msg, !first_picture, opened_link.as_deref())
+                    })?;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(TIMEOUT.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(mf_stream_error(
+                        TIMEOUT,
+                        !first_picture,
+                        opened_link.as_deref(),
+                    ));
+                }
             }
         };
         if result.changed {
@@ -338,17 +470,29 @@ fn run_mf(
             *active_format.lock().unwrap_or_else(|e| e.into_inner()) = updated;
         }
         if let Some(raw) = result.sample {
-            match frame::convert_to_rgba(
+            match frame::convert_to_rgba_sized(
                 &raw.bytes,
                 raw.first,
                 raw.format,
                 target.width,
                 target.height,
+                sizing,
             ) {
-                Ok(rgba) => {
+                Ok((out_w, out_h, rgba)) => {
                     last_frame = Instant::now();
+                    if std::mem::take(&mut first_picture) {
+                        debug!(
+                            format = ?raw.format,
+                            out_w,
+                            out_h,
+                            lock = ?raw.lock,
+                            bottom_up = raw.format.stride < 0,
+                            "Media Foundation camera first picture"
+                        );
+                        opened(out_w as u32, out_h as u32);
+                    }
                     if !stop.load(Ordering::Acquire) {
-                        emit(rgba)?;
+                        emit(out_w as u32, out_h as u32, rgba)?;
                     }
                 }
                 Err(error) if raw.format.pixel == PixelFormat::Mjpeg => {
@@ -445,7 +589,11 @@ unsafe fn try_converted_output(
 }
 
 /// Enumerates native camera modes, orders them for `target`, and negotiates the first working capture format.
-unsafe fn negotiate_mode(reader: &IMFSourceReader, target: Target) -> R<CaptureFormat> {
+unsafe fn negotiate_mode(
+    reader: &IMFSourceReader,
+    target: Target,
+    sizing: FrameSizing,
+) -> R<CaptureFormat> {
     unsafe {
         let mut natives = Vec::new();
         let mut modes = Vec::new();
@@ -526,11 +674,15 @@ unsafe fn negotiate_mode(reader: &IMFSourceReader, target: Target) -> R<CaptureF
                     if let Some(active) = try_converted_output(reader, &decode_targets, None) {
                         return Ok(active);
                     }
-                    if let Some(active) = try_converted_output(
-                        reader,
-                        &[MFVideoFormat_RGB32],
-                        Some((target.width, target.height)),
-                    ) {
+                    let fallback_size = match sizing {
+                        FrameSizing::Letterbox => Some((target.width, target.height)),
+                        FrameSizing::FitNative => {
+                            frame::fit_box(mode.width, mode.height, target.width, target.height)
+                        }
+                    };
+                    if let Some(active) =
+                        try_converted_output(reader, &[MFVideoFormat_RGB32], fallback_size)
+                    {
                         return Ok(active);
                     }
                 }
@@ -648,26 +800,76 @@ fn list_devices() -> Result<Vec<CameraDevice>> {
             })
         })
         .collect();
-    // A physical camera is in both lists under the same PnP instance; DirectShow adds only the ones Media Foundation
-    // lacks (virtual cameras). Names are not compared: virtual devices may share a friendly name.
-    let in_mf: Vec<String> = devices.iter().filter_map(|device| pnp_instance(&device.id)).collect();
-    devices.extend(
-        ds.unwrap_or_default()
-            .into_iter()
-            .filter(|device| pnp_instance(&device.id).is_none_or(|key| !in_mf.contains(&key)))
-            .take(32usize.saturating_sub(devices.len())),
-    );
+    // DirectShow lists every webcam Media Foundation has (under another interface class) next to the cameras only it
+    // has, such as virtual ones; only those are added. Backend identities stay distinct otherwise: virtual devices may
+    // share a friendly name.
+    let ds = directshow_only(&devices, ds.unwrap_or_default());
+    devices.extend(ds.into_iter().take(32usize.saturating_sub(devices.len())));
     Ok(devices)
 }
 
-/// The device instance part of an `mf:` symbolic link or a `dshow:@device:pnp:` moniker, lowercased and without the
-/// interface class, which differs between the two (`\\?\usb#vid_..&pid_..#6&abc&0&0000#{class}\global`).
-fn pnp_instance(id: &str) -> Option<String> {
-    let path = id.split_once(r"\\?\")?.1.to_ascii_lowercase();
-    Some(path[..path.rfind("#{")?].to_owned())
+/// The device instance part of a Plug and Play interface path, lower-cased: `\\?\usb#vid_046d&pid_085e&mi_00#7&1f&0&0000`
+/// out of `\\?\usb#vid_046d&pid_085e&mi_00#7&1f&0&0000#{e5323777-...}\global`. One camera's Media Foundation
+/// symbolic link and DirectShow moniker (`@device:pnp:` and the path under the capture class) share it. `None` for
+/// software devices, which have no such path.
+fn device_instance(path: &str) -> Option<String> {
+    let path = path.strip_prefix("@device:pnp:").unwrap_or(path);
+    if !path.starts_with(r"\\?\") {
+        return None;
+    }
+    let end = path.rfind("#{")?;
+    Some(path[..end].to_ascii_lowercase())
 }
 
-fn selected_camera(cameras: Vec<IMFActivate>, selected: Option<DeviceRef<'_>>) -> R<Source> {
+/// The DirectShow id of the camera Media Foundation names `link` (called `name`): the same device instance, or else the
+/// same friendly name.
+fn same_camera(
+    link: Option<&str>,
+    name: Option<&str>,
+    directshow: &[CameraDevice],
+) -> Option<String> {
+    let instance = link.and_then(device_instance);
+    let by_instance = instance.and_then(|instance| {
+        directshow.iter().find(|device| {
+            device
+                .id
+                .strip_prefix("dshow:")
+                .and_then(device_instance)
+                .as_ref()
+                == Some(&instance)
+        })
+    });
+    by_instance
+        .or_else(|| {
+            directshow
+                .iter()
+                .find(|device| Some(device.name.as_str()) == name)
+        })
+        .map(|device| device.id.clone())
+}
+
+/// The DirectShow devices that are not one of the Media Foundation `listed` ones.
+fn directshow_only(listed: &[CameraDevice], directshow: Vec<CameraDevice>) -> Vec<CameraDevice> {
+    let known: Vec<String> = listed
+        .iter()
+        .filter_map(|device| device_instance(device.id.strip_prefix("mf:")?))
+        .collect();
+    directshow
+        .into_iter()
+        .filter(|device| {
+            device
+                .id
+                .strip_prefix("dshow:")
+                .and_then(device_instance)
+                .is_none_or(|instance| !known.contains(&instance))
+        })
+        .collect()
+}
+
+fn selected_camera(
+    cameras: Vec<IMFActivate>,
+    selected: Option<DeviceRef<'_>>,
+) -> R<(Source, Option<String>)> {
     let wanted = match selected {
         Some(DeviceRef::MediaFoundation(link)) => Some(link),
         _ => None,
@@ -679,16 +881,17 @@ fn selected_camera(cameras: Vec<IMFActivate>, selected: Option<DeviceRef<'_>>) -
             debug!(?wanted, "requested Media Foundation camera not found");
             crate::camera::NOT_FOUND
         })?;
+    let link = device_link(selected);
     // SAFETY: activation happens only on an explicit camera-on action; Source shuts down on drop.
     unsafe {
         // Best-effort hint: some camera drivers reject this attribute or starve with a single buffer.
         let _ = selected.SetUINT32(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_MAX_BUFFERS, 2);
         selected
             .ActivateObject::<IMFMediaSource>()
-            .map(Source)
+            .map(|source| (Source(source), link))
             .map_err(|error| {
                 debug!(?error, "IMFActivate::ActivateObject failed for camera");
-                UNAVAILABLE
+                reason(error.code())
             })
     }
 }
@@ -802,6 +1005,7 @@ fn copy_sample(sample: &IMFSample, format: CaptureFormat) -> R<RawSample> {
                         bytes: std::slice::from_raw_parts(base, length as usize).to_vec(),
                         first,
                         format: updated,
+                        lock: Lock::Lock2DSize,
                     })
                 } else {
                     None
@@ -829,6 +1033,7 @@ fn copy_sample(sample: &IMFSample, format: CaptureFormat) -> R<RawSample> {
                     bytes: std::slice::from_raw_parts(base, length as usize).to_vec(),
                     first,
                     format,
+                    lock: Lock::Plain,
                 })
             };
         buffer
@@ -840,14 +1045,155 @@ fn copy_sample(sample: &IMFSample, format: CaptureFormat) -> R<RawSample> {
 
 #[cfg(test)]
 mod tests {
-    use super::pnp_instance;
+    use super::*;
+    use windows::Win32::Foundation::{
+        E_ACCESSDENIED, E_FAIL, ERROR_BUSY, ERROR_DEVICE_IN_USE, ERROR_DEVICE_NOT_CONNECTED,
+        ERROR_NO_SYSTEM_RESOURCES, ERROR_SHARING_VIOLATION,
+    };
+
+    fn device(id: &str, name: &str) -> CameraDevice {
+        CameraDevice {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    const MF_LINK: &str = r"mf:\\?\usb#vid_046d&pid_085e&mi_00#7&1f2e3d4c&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+    const DS_SAME: &str = r"dshow:@device:pnp:\\?\USB#VID_046D&PID_085E&MI_00#7&1F2E3D4C&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+    const DS_OBS: &str = r"dshow:@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}";
+
+    /// The settings page lists cameras from the UI thread, a single-threaded apartment.
+    #[test]
+    fn cameras_list_from_a_single_threaded_apartment() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        std::thread::spawn(|| {
+            // SAFETY: balanced below on this thread.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .expect("STA");
+            let listed = devices();
+            // SAFETY: matches the CoInitializeEx above.
+            unsafe { CoUninitialize() };
+            assert!(listed.is_ok(), "{:?}", listed.err());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
-    fn one_camera_in_both_backends_has_one_pnp_instance() {
-        let mf = r"mf:\\?\usb#vid_046d&pid_085e&mi_00#6&2f3a1b&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
-        let ds = r"dshow:@device:pnp:\\?\USB#VID_046D&PID_085E&MI_00#6&2F3A1B&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
-        assert_eq!(pnp_instance(mf), pnp_instance(ds));
-        assert!(pnp_instance(mf).is_some());
-        assert_eq!(pnp_instance(r"dshow:@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}"), None);
+    fn the_stride_fallback_reads_rgb_without_a_default_stride_as_bottom_up() {
+        // `read_active_format` falls back to this when a media type has no MF_MT_DEFAULT_STRIDE; its sign decides
+        // which row of an RGB sample is drawn on top. RGB comes back negative (bottom-up, as a DIB); YUV positive.
+        let stride = |subtype: windows::core::GUID| {
+            // SAFETY: a pure computation from its arguments.
+            unsafe { MFGetStrideForBitmapInfoHeader(subtype.data1, 640) }.unwrap()
+        };
+        assert_eq!(stride(MFVideoFormat_RGB32), -2560);
+        assert_eq!(stride(MFVideoFormat_RGB24), -1920);
+        assert_eq!(stride(MFVideoFormat_NV12), 640);
+    }
+
+    #[test]
+    fn a_held_camera_reads_as_busy_and_a_missing_one_as_not_found() {
+        for code in [
+            MF_E_HW_MFT_FAILED_START_STREAMING,
+            MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
+            ERROR_SHARING_VIOLATION.to_hresult(),
+            ERROR_BUSY.to_hresult(),
+            ERROR_DEVICE_IN_USE.to_hresult(),
+            ERROR_NO_SYSTEM_RESOURCES.to_hresult(),
+        ] {
+            assert_eq!(reason(code), BUSY, "{code:?}");
+        }
+        assert_eq!(reason(E_ACCESSDENIED), DENIED);
+        for code in [
+            MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
+            MF_E_NO_CAPTURE_DEVICES_AVAILABLE,
+            ERROR_DEVICE_NOT_CONNECTED.to_hresult(),
+        ] {
+            assert_eq!(reason(code), crate::camera::NOT_FOUND, "{code:?}");
+        }
+        assert_eq!(reason(E_FAIL), UNAVAILABLE);
+        assert_eq!(reason(MF_E_SHUTDOWN), UNAVAILABLE);
+    }
+
+    #[test]
+    fn directshow_twins_of_media_foundation_webcams_are_listed_once() {
+        assert_eq!(
+            device_instance(MF_LINK.strip_prefix("mf:").unwrap()),
+            device_instance(DS_SAME.strip_prefix("dshow:").unwrap())
+        );
+        assert_eq!(
+            device_instance(DS_OBS.strip_prefix("dshow:").unwrap()),
+            None
+        );
+        assert_eq!(device_instance(r"\?\usb#vid_1"), None);
+        let listed = [device(MF_LINK, "HD Pro Webcam C920")];
+        let directshow = vec![
+            device(DS_SAME, "HD Pro Webcam C920"),
+            device(DS_OBS, "OBS Virtual Camera"),
+            // A second camera of the same model is another instance and stays.
+            device(
+                r"dshow:@device:pnp:\\?\usb#vid_046d&pid_085e&mi_00#7&99&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global",
+                "HD Pro Webcam C920",
+            ),
+        ];
+        let only = directshow_only(&listed, directshow);
+        assert_eq!(
+            only.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["OBS Virtual Camera", "HD Pro Webcam C920"]
+        );
+        assert!(only.iter().all(|d| d.id != DS_SAME));
+    }
+
+    #[test]
+    fn the_directshow_fallback_opens_the_same_camera_not_the_first_one() {
+        let directshow = [
+            device(DS_OBS, "OBS Virtual Camera"),
+            device(DS_SAME, "HD Pro Webcam C920"),
+        ];
+        let link = MF_LINK.strip_prefix("mf:");
+        assert_eq!(
+            same_camera(link, Some("Renamed"), &directshow).as_deref(),
+            Some(DS_SAME)
+        );
+        assert_eq!(
+            same_camera(None, Some("HD Pro Webcam C920"), &directshow).as_deref(),
+            Some(DS_SAME)
+        );
+        assert_eq!(same_camera(None, Some("Nothing"), &directshow), None);
+        assert_eq!(same_camera(None, None, &directshow), None);
+    }
+
+    #[test]
+    fn bridged_graph_drops_receiver_before_joining_on_emit_error() {
+        // Producer fills the 2-slot sync_channel and tries to send a third frame while the consumer
+        // rejects the first frame. Joining without dropping `receive` would deadlock here.
+        let stop = AtomicBool::new(false);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = run_bridged_graph(
+                &stop,
+                |_inner_stop, opened, emit| {
+                    opened(4, 4);
+                    for _ in 0..8 {
+                        if emit(4, 4, vec![0u8; 64]).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                },
+                &mut |_, _| {},
+                &mut |_, _, _| Err(crate::Error::failed("encoder failed")),
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("bridged graph must not deadlock when channel is full on emit error");
+        assert!(result.is_err());
+        handle.join().unwrap();
     }
 }

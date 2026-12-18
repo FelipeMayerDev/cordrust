@@ -1,39 +1,87 @@
-//! The connecting screen's spinner: the pinned build's `AppSpinner` (module 545342) plays `7ba7fcf2c4710bb7.webm` on a
-//! dark theme, a 400 x 400 loop of 64 frames at 60 fps, a white mark with an alpha channel (VP9 with alpha).
+//! The connecting and updater screen's spinner: an embedded 60 fps animated WebP loop of the
+//! Gravecord gravestone emerging from a sculpted graveyard soil mound, snapping its eyes open,
+//! blinking, and sinking back underground.
 //!
-//! No VP9 decoder is in the tree, so this reads the same clip's H.264 sibling, `7c5b005481eed9fc.mp4` (the build lists
-//! it as the second source: the same 64 frames, the mark on a flat navy matte), and recovers the alpha from the luma:
-//! the matte is the picture's first pixel, a pixel's alpha is how far its luma climbs from the matte towards white. The
-//! mark is white, so the frame is white with that alpha.
-//!
-//! The file is not bundled: it is fetched once from the build's CDN, kept under the run's data folder and
-//! decoded when the connecting screen needs it.
+//! Also keeps the lightweight MP4/H.264 box readers shared by `mp4_info`, `video_container`, and `gif_maker`.
 
-use crate::storage;
-use dc_proto::pin;
+use crate::stored_frame::StoredFrame;
+use image::{AnimationDecoder, codecs::webp::WebPDecoder};
+#[cfg(test)]
 use openh264::formats::YUVSource;
-use std::path::PathBuf;
+use std::io::Cursor;
+use std::sync::Arc;
 
-/// The dark theme's H.264 source of `AppSpinner`.
-const CLIP: &str = "7c5b005481eed9fc.mp4";
+/// Embedded 200 x 200 @ 60 fps transparent animated WebP for the Gravecord splash spinner.
+const SPINNER_WEBP: &[u8] = include_bytes!("../assets/branding/gravecord/spinner.webp");
+#[cfg(test)]
+/// Canvas edge in pixels for the bundled loop (200 x 200).
+const SPINNER_SIZE: u32 = 200;
+#[cfg(test)]
+/// Number of frames in one full cycle at [`FPS`] (2.40 s).
+const SPINNER_FRAMES: usize = 144;
+#[cfg(test)]
 /// White in limited range video, the top of the luma scale.
 const LUMA_WHITE: f32 = 235.0;
+#[cfg(test)]
 /// Alpha below this is compression noise on the matte.
 const ALPHA_FLOOR: f32 = 0.03;
-/// The clip's frame rate; the official page plays it at its own 60 fps.
+/// The clip's frame rate (60 fps).
 pub const FPS: f32 = 60.0;
 
-/// Frames of the loop, each `width * height` bytes of alpha. The mark is white, so alpha is all a frame holds; a
-/// quarter of the size of the BGRA picture that [`Clip::bgra`] makes of one when it is drawn.
+/// Lossless BGRA frames. Repeated frames share one allocation.
 pub struct Clip {
-    pub width: u32,
-    pub height: u32,
-    pub frames: Vec<Vec<u8>>,
+    frames: Vec<Arc<StoredFrame>>,
 }
 
 impl Clip {
-    /// Frame `index` as straight BGRA, as gpui's atlas takes it.
-    pub fn bgra(&self, index: usize) -> Vec<u8> {
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// At most one 200×200 picture is expanded for upload when the visible
+    /// frame changes. The player already caches it until the next tick.
+    pub fn bgra(&self, index: usize) -> Option<image::RgbaImage> {
+        Some(self.frames.get(index)?.pixels()?.into_owned())
+    }
+}
+
+fn gravecord_clip() -> Option<Clip> {
+    let decoder = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).ok()?;
+    let mut compressor = zstd::bulk::Compressor::new(1).ok();
+    let mut frames = Vec::new();
+    // Decode and pack in one pass. Collecting the full animated WebP first
+    // leaves an entire loop of raw pixels resident during startup.
+    for decoded in decoder.into_frames() {
+        let frame = decoded.ok()?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 {
+            0.
+        } else {
+            num as f32 / den as f32
+        };
+        let repeats = ((ms * FPS / 1000.).round() as usize).max(1);
+        let mut buffer = frame.into_buffer();
+        if buffer.width() == 0 || buffer.height() == 0 {
+            return None;
+        }
+        for pixel in buffer.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let stored = Arc::new(StoredFrame::pack(buffer, &mut compressor));
+        frames.extend(std::iter::repeat_n(stored, repeats));
+    }
+    (!frames.is_empty()).then_some(Clip { frames })
+}
+
+#[cfg(test)]
+struct MatteClip {
+    width: u32,
+    height: u32,
+    frames: Vec<Vec<u8>>,
+}
+#[cfg(test)]
+impl MatteClip {
+    fn bgra(&self, index: usize) -> Vec<u8> {
         self.frames[index]
             .iter()
             .flat_map(|alpha| [255, 255, 255, *alpha])
@@ -41,14 +89,7 @@ impl Clip {
     }
 }
 
-// ---- the file ----
-
-fn cache_path() -> Option<PathBuf> {
-    let dir = storage::data_dir()?.join("spinner");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(CLIP))
-}
-
+#[cfg(test)]
 /// Writes through a temporary file in the same folder and renames it over `path`, so a crash or a full disk leaves
 /// the old file or none, never half of one.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -60,6 +101,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+#[cfg(test)]
 /// What the decode says about the cache: a download that decoded is kept, a cached file that did not is deleted.
 fn settle_cache(path: &std::path::Path, decoded: bool, cached: bool, bytes: &[u8]) {
     match (decoded, cached) {
@@ -75,50 +117,9 @@ fn settle_cache(path: &std::path::Path, decoded: bool, cached: bool, bytes: &[u8
     }
 }
 
-/// The clip's bytes, and whether they came from the cache. The cache is only trusted once it decoded: see `load`.
-async fn file(client: &dc_http::Client) -> Option<(Vec<u8>, bool)> {
-    let cached = cache_path()?;
-    if let Ok(bytes) = std::fs::read(&cached)
-        && !bytes.is_empty()
-    {
-        return Some((bytes, true));
-    }
-    let url = format!("{}/assets/{CLIP}", pin::WEBAPP_ORIGIN);
-    let bytes = client.fetch_public(&url).await.ok()?;
-    Some((bytes, false))
-}
-
-/// Synchronously decodes the cached spinner clip from disk, if present and valid.
+/// Synchronously decodes the bundled Gravecord splash spinner clip (no network or CDN cache required).
 pub fn load_cached() -> Option<Clip> {
-    let cached = storage::data_dir()?.join("spinner").join(CLIP);
-    let bytes = std::fs::read(&cached).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let decoded = decode(&bytes);
-    settle_cache(&cached, decoded.is_ok(), true, &bytes);
-    decoded
-        .map_err(|error| tracing::debug!("loading cached spinner: {error}"))
-        .ok()
-}
-
-/// The spinner, fetched or read from disk and decoded. None when the file or the decode is not to be had: the screen
-/// shows without the mark then, as the official page does while its video loads. A download is kept on disk only
-/// once it decoded; a cached file that no longer decodes is deleted so the next start downloads it again.
-pub async fn load(client: &dc_http::Client) -> Option<Clip> {
-    let (bytes, cached) = file(client).await?;
-    tokio::task::spawn_blocking(move || {
-        let decoded = decode(&bytes);
-        if let Some(path) = cache_path() {
-            settle_cache(&path, decoded.is_ok(), cached, &bytes);
-        }
-        decoded
-            .map_err(|error| tracing::debug!("loading spinner: {error}"))
-            .ok()
-    })
-    .await
-    .ok()
-    .flatten()
+    gravecord_clip()
 }
 
 // ---- MP4 ----
@@ -459,6 +460,7 @@ fn timing(
         .collect()
 }
 
+#[cfg(test)]
 /// A pixel's alpha from its luma and the matte's.
 fn alpha(luma: u8, matte: u8) -> u8 {
     let matte = f32::from(matte);
@@ -471,6 +473,7 @@ fn alpha(luma: u8, matte: u8) -> u8 {
     }
 }
 
+#[cfg(test)]
 /// The alpha of a white mark from one luma plane.
 fn frame(plane: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
     let matte = plane.first().copied().unwrap_or(0);
@@ -483,8 +486,9 @@ fn frame(plane: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 /// The loop of an H.264 MP4 with one video track, as frames of a white mark.
-pub fn decode(mp4: &[u8]) -> Result<Clip, String> {
+fn decode(mp4: &[u8]) -> Result<MatteClip, String> {
     let track = H264Track::read(mp4)?;
     let mut decoder = openh264::decoder::Decoder::new().map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
@@ -515,7 +519,7 @@ pub fn decode(mp4: &[u8]) -> Result<Clip, String> {
     if frames.is_empty() {
         return Err("the clip decoded to no frames".to_owned());
     }
-    Ok(Clip {
+    Ok(MatteClip {
         width: size.0,
         height: size.1,
         frames,
@@ -592,7 +596,7 @@ mod tests {
 
     #[test]
     fn a_frame_is_drawn_as_white_with_its_alpha() {
-        let clip = Clip {
+        let clip = MatteClip {
             width: 2,
             height: 1,
             frames: vec![vec![0, 255], vec![9, 128]],
@@ -664,7 +668,7 @@ mod tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{settle_cache, write_atomic};
+    use super::*;
 
     #[test]
     fn a_cache_write_replaces_the_file_whole_and_leaves_no_temporary() {
@@ -713,5 +717,75 @@ mod cache_tests {
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].pts, -400_000);
         assert_eq!(points[1].pts, 200_000);
+    }
+
+    #[test]
+    fn gravecord_soil_spinner_decodes_all_frames_without_edge_clipping() {
+        let clip = super::gravecord_clip().expect("gravecord spinner clip decodes");
+        let w = SPINNER_SIZE as usize;
+        let h = w;
+        assert_eq!(clip.len(), SPINNER_FRAMES);
+        let mut peak_lit = 0usize;
+        for idx in 0..clip.len() {
+            let frame = clip.bgra(idx).expect("frame");
+            assert_eq!(frame.dimensions(), (SPINNER_SIZE, SPINNER_SIZE));
+            let frame = frame.as_raw();
+            let alpha_at = |x: usize, y: usize| frame[(y * w + x) * 4 + 3];
+            peak_lit = peak_lit.max(frame.as_chunks::<4>().0.iter().filter(|px| px[3] > 128).count());
+            // Perimeter stays clean (no edge clipping during emergence, clod bursts, or sink).
+            for x in 0..w {
+                assert!(alpha_at(x, 0) <= 4, "top edge clipped on frame {idx}");
+                assert!(alpha_at(x, h - 1) <= 4, "bottom edge clipped on frame {idx}");
+            }
+            for y in 0..h {
+                assert!(alpha_at(0, y) <= 4, "left edge clipped on frame {idx}");
+                assert!(alpha_at(w - 1, y) <= 4, "right edge clipped on frame {idx}");
+            }
+        }
+        assert!(
+            peak_lit > 4_000,
+            "standing grave frame should draw full soil mound and stone: {peak_lit}"
+        );
+        assert_ne!(clip.bgra(0), clip.bgra(72), "frames should animate");
+    }
+
+    #[test]
+    fn all_splash_frames_preserve_the_original_pixels_and_delay() {
+        let start = std::time::Instant::now();
+        let clip = gravecord_clip().unwrap();
+        let load = start.elapsed();
+        let mut previous = None;
+        let mut n = 0;
+        let mut encoded = 0;
+        let mut decode = std::time::Duration::ZERO;
+        let source = WebPDecoder::new(Cursor::new(SPINNER_WEBP)).unwrap();
+        for frame in source.into_frames() {
+            let frame = frame.unwrap();
+            let (a, b) = frame.delay().numer_denom_ms();
+            let ticks = ((a as f32 / b.max(1) as f32 * FPS / 1000.).round() as usize).max(1);
+            let mut reference = frame.into_buffer().into_raw();
+            for pixel in reference.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            for at in 0..ticks {
+                let stored = &clip.frames[n];
+                if at != 0 {
+                    assert!(Arc::ptr_eq(stored, previous.unwrap()));
+                } else {
+                    encoded += stored.resident_bytes();
+                }
+                let start = std::time::Instant::now();
+                let picture = clip.bgra(n).unwrap();
+                decode += start.elapsed();
+                assert!(picture.as_raw() == &reference, "splash frame {n}");
+                previous = Some(stored);
+                n += 1;
+            }
+        }
+        assert_eq!(n, SPINNER_FRAMES);
+        assert!(clip.bgra(n).is_none());
+        let raw = n * (SPINNER_SIZE as usize).pow(2) * 4;
+        println!("splash frames={n} raw={raw} kept={encoded} load={load:?} unpack_loop={decode:?}");
+        assert!(encoded < raw / 2);
     }
 }

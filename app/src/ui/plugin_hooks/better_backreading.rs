@@ -84,6 +84,11 @@ fn current() -> Option<Settings> {
     crate::plugins::with(read_in)
 }
 
+/// Whether the plugin is on: an open may then fetch around a saved or unread message instead of the newest page.
+pub(in crate::ui) fn on() -> bool {
+    current().is_some()
+}
+
 fn ensure_account_loaded(rt: &mut Runtime, user_id: Option<Id>) {
     if rt.account_id == user_id {
         return;
@@ -628,20 +633,6 @@ impl Root {
                     .id("better-backreading-menu-backdrop")
                     .absolute()
                     .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
-                            RUNTIME.with(|cell| cell.borrow_mut().menu = None);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|_, _, _, cx| {
-                            RUNTIME.with(|cell| cell.borrow_mut().menu = None);
-                            cx.notify();
-                        }),
-                    )
                     .child(
                         div()
                             .id("better-backreading-menu")
@@ -658,7 +649,15 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(
+                                |_, event: &gpui::MouseDownEvent, _, cx| {
+                                    RUNTIME.with(|cell| cell.borrow_mut().menu = None);
+                                    if event.button != MouseButton::Right {
+                                        cx.stop_propagation();
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                             .child(
                                 div()
                                     .px(px(8.))

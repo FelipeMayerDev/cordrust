@@ -178,6 +178,16 @@ pub(in crate::ui) fn show_preset(id: Option<u64>) {
     );
 }
 
+/// Clears active Nitro/custom client themes, preview/editor flags, and high-contrast overrides
+/// when returning to the standalone login screen so session themes cannot bleed into login.
+pub(in crate::ui) fn reset_for_login() {
+    ACTIVE.store(0, Ordering::Relaxed);
+    PREVIEW.store(false, Ordering::Relaxed);
+    EDITING.store(false, Ordering::Relaxed);
+    HIGH_CONTRAST.store(false, Ordering::Relaxed);
+    CUSTOM.with(|slot| *slot.borrow_mut() = None);
+}
+
 pub(in crate::ui) fn previewing() -> bool {
     PREVIEW.load(Ordering::Relaxed)
 }
@@ -470,6 +480,13 @@ pub(in crate::ui) fn surface_cover(radius: f32) -> Option<AnyElement> {
     cover_with(radius, 0., 0.42 + amount * 0.28, 0.45 + amount * 0.3)
 }
 
+/// A hovered member list card (`--background-gradient-higher` of `.custom-client-theme`, 419070): the window's gradient
+/// under a `0.325 + amount * 0.5 * 0.65` white (light) or `0.42 + amount * 0.4 * 0.7` black (dark) layer.
+pub(in crate::ui) fn surface_higher_cover(radius: f32) -> Option<AnyElement> {
+    let amount = custom_mix_amount().unwrap_or(1.);
+    cover_with(radius, 0., 0.325 + amount * 0.325, 0.42 + amount * 0.28)
+}
+
 /// How much of a surface covers the rows at `y` px down a fade that becomes the surface at `solid_at` px: the
 /// complement of the scroller's mask (`linear-gradient(180deg, #000, transparent <solid_at>)` at the bottom).
 pub(in crate::ui) fn fade_coverage(y: f32, solid_at: f32) -> f32 {
@@ -652,6 +669,20 @@ fn backdrop_shades(
             opacity: side,
         },
     ]
+}
+
+fn position_horizontal_rail(shades: &mut [Shade; 3], top: f32, bottom: f32) {
+    if top + bottom <= 0. {
+        return;
+    }
+    let [title, rail, sidebar] = shades;
+    rail.w = title.w;
+    if bottom > 0. {
+        rail.y += (rail.h - bottom).max(0.);
+    }
+    rail.h = top + bottom;
+    sidebar.y += top;
+    sidebar.h = (sidebar.h - rail.h).max(0.);
 }
 
 /// A black (dark) or white (light) layer of `opacity`.
@@ -1148,8 +1179,31 @@ impl Root {
         self.theme_frame();
     }
 
-    /// The gradient behind the app, painted first in the window.
+    /// The gradient or CSS theme wallpaper behind the app, painted first in the window.
     pub(in crate::ui) fn theme_backdrop(&self, width: f32, height: f32) -> Option<AnyElement> {
+        if let Some((picture, bg)) = crate::themes::backdrop_image(theme()) {
+            let mut backdrop = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(rgba(theme().color("--background-base-lowest")))
+                .child(
+                    img(picture)
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .opacity(bg.opacity),
+                );
+            if let Some(shading) = bg.shading {
+                backdrop = backdrop.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(shading)),
+                );
+            }
+            return Some(backdrop.into_any_element());
+        }
         let swatch = active()?;
         let picture = backdrop_for(swatch, width, height);
         let light = is_light(swatch);
@@ -1159,17 +1213,18 @@ impl Root {
         } else {
             32.
         };
-        let rail_w = if crate::ui::plugin_hooks::collapsible_ui::guild_bar_collapsed() {
-            0.
-        } else {
-            72. + Self::better_folders_width()
-        };
+        let rail_w = Self::side_rail_width();
         let side_w = if crate::ui::plugin_hooks::collapsible_ui::channel_list_collapsed() {
             0.
         } else {
             self.sidebar_width()
         };
-        let shades = backdrop_shades(width, height, title_h, rail_w, side_w, light, amount);
+        let mut shades = backdrop_shades(width, height, title_h, rail_w, side_w, light, amount);
+        position_horizontal_rail(
+            &mut shades,
+            crate::ui::rail_inset(false),
+            crate::ui::rail_inset(true),
+        );
         let mut backdrop = div()
             .absolute()
             .top_0()
@@ -1623,6 +1678,19 @@ mod tests {
     }
 
     #[test]
+    fn the_rail_shade_tracks_a_top_or_bottom_list_without_covering_the_sidebar() {
+        for (top, bottom, y) in [(72., 0., 32.), (0., 72., 648.)] {
+            let mut shades = backdrop_shades(1280., 720., 32., 0., 231., false, 1.);
+            position_horizontal_rail(&mut shades, top, bottom);
+            assert_eq!((shades[1].w, shades[1].h, shades[1].y), (1280., 72., y));
+            assert_eq!(
+                (shades[2].x, shades[2].y, shades[2].h),
+                (0., 32. + top, 616.)
+            );
+        }
+    }
+
+    #[test]
     fn the_highest_level_follows_the_intensity_in_both_bases() {
         // A preset (amount 1): 0.65 black, 0.95 white.
         assert!((highest_opacity(false, 1.) - 0.65).abs() < 1e-6);
@@ -1786,5 +1854,34 @@ mod tests {
                 "{coverage}: {painted} vs {wanted}"
             );
         }
+    }
+
+    #[test]
+    fn enter_login_theme_clears_client_theme_and_suspends_overrides() {
+        let token = "--background-base-lower";
+        let default_darker = rgba(Theme::Darker.color(token));
+
+        // Activate a light client theme preset (Mint Apple = preset 0) and light palette.
+        crate::ui::leave_login_theme();
+        set_theme(Theme::Light);
+        show_preset(Some(0));
+        assert!(active().is_some());
+        assert_ne!(color(token), default_darker);
+
+        // Entering login resets theme to Darker, clears the active client theme, and suppresses overlays.
+        crate::ui::enter_login_theme();
+        assert_eq!(theme(), Theme::Darker);
+        assert!(active().is_none());
+        assert_eq!(color(token), default_darker);
+
+        // Even if an overlay is set while suspended, login stays on the default Darker palette.
+        show_preset(Some(0));
+        assert_eq!(color(token), default_darker);
+
+        // Leaving login re-enables overlays cleanly, then restore default state for other tests.
+        crate::ui::leave_login_theme();
+        assert_ne!(color(token), default_darker);
+        reset_for_login();
+        set_theme(Theme::Darker);
     }
 }

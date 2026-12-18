@@ -48,12 +48,37 @@ const SHELL_CLASSES: [&str; 4] = [
     "Shell_SecondaryTrayWnd",
 ];
 
-/// Whether a window belongs in the picker: visible, titled, shown on screen, not ours.
+/// Resolves a window's advertised dimensions when `shared_size` returns `None` for a minimized window
+/// (for example an exclusive-fullscreen `WS_POPUP` game whose `rcNormalPosition` is empty): falls back to the
+/// window's monitor size so [`keep_window`] never hides a minimized fullscreen game.
+pub(crate) fn fallback_minimized_size(
+    shared: Option<(u32, u32)>,
+    minimized: bool,
+    monitor: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if let Some((width, height)) = shared
+        && width > 0
+        && height > 0
+    {
+        return (width, height);
+    }
+    if minimized
+        && let Some((width, height)) = monitor
+        && width > 0
+        && height > 0
+    {
+        return (width, height);
+    }
+    (0, 0)
+}
+
+/// Whether a window belongs in the picker: visible, titled, not cloaked or a tool window, not ours.
+/// Minimized windows (including exclusive-fullscreen games auto-minimized on Alt-Tab) are kept so users can
+/// select them in the Applications tab just like official Discord.
 pub(crate) fn keep_window(window: &WindowInfo, own_pid: u32) -> bool {
     window.hwnd != 0
         && window.pid != own_pid
         && window.visible
-        && !window.minimized
         && !window.cloaked
         && !window.tool_window
         && !window.title.trim().is_empty()
@@ -81,7 +106,7 @@ pub(crate) fn bounded_name(mut name: String) -> String {
 /// `icon` supplies a window's icon.
 pub(crate) fn assemble(
     displays: Vec<DisplayInfo>,
-    windows: Vec<WindowInfo>,
+    mut windows: Vec<WindowInfo>,
     own_pid: u32,
     mut icon: impl FnMut(u64) -> Option<Picture>,
 ) -> Vec<Source> {
@@ -106,6 +131,9 @@ pub(crate) fn assemble(
             icon: None,
         });
     }
+    // Keep non-minimized windows ahead of minimized ones (e.g. Alt-Tabbed exclusive-fullscreen games)
+    // so live-previewed apps appear first while minimized apps remain pickable.
+    windows.sort_by_key(|window| window.minimized);
     for window in windows {
         if !keep_window(&window, own_pid) {
             continue;
@@ -160,16 +188,33 @@ mod tests {
     }
 
     #[test]
-    fn untitled_hidden_minimized_cloaked_tool_and_shell_windows_are_skipped() {
+    fn minimized_titled_windows_are_kept() {
+        let minimized = WindowInfo {
+            minimized: true,
+            ..window(2, "The Outlast Trials")
+        };
+        assert!(keep_window(&minimized, OWN));
+        // An exclusive-fullscreen game whose normal placement is empty falls back to its monitor's size.
+        let (width, height) = fallback_minimized_size(None, true, Some((1920, 1080)));
+        let fullscreen_minimized = WindowInfo {
+            minimized: true,
+            width,
+            height,
+            ..window(3, "League of Legends (TM) Client")
+        };
+        assert_eq!((width, height), (1920, 1080));
+        assert!(keep_window(&fullscreen_minimized, OWN));
+        // Non-minimized zero-size windows still stay excluded.
+        assert_eq!(fallback_minimized_size(None, false, Some((1920, 1080))), (0, 0));
+    }
+
+    #[test]
+    fn untitled_hidden_cloaked_tool_and_shell_windows_are_skipped() {
         for bad in [
             window(3, ""),
             window(3, "   \t"),
             WindowInfo {
                 visible: false,
-                ..window(3, "x")
-            },
-            WindowInfo {
-                minimized: true,
                 ..window(3, "x")
             },
             WindowInfo {

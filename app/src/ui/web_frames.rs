@@ -21,6 +21,8 @@
 //! tooltip, a toast, a coachmark: [`layer_probe`]) lies over it.
 //!
 //! The provider players (`provider_player.rs`) use the same boxes and the same paint-time placement.
+//! The chat's Spotify windows also step aside when the owning window loses activation. Windows can bring an
+//! owned popup forward ahead of the owner's first frame on Alt+Tab, so keep the still until that frame is drawn.
 use super::Root;
 use dc_webhost::{Area, Placement, Placer, WebHost};
 use gpui::{
@@ -37,16 +39,34 @@ use std::rc::Rc;
 /// scrims) is.
 const SAMPLE_STEP: f32 = 24.;
 
-thread_local! {
-    /// Layers drawn this frame that take no pointer, so no hitbox says they are there (tooltips, toasts, coachmarks):
-    /// their window and box.
-    static TIP_COVERS: RefCell<Vec<(WindowId, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverKind {
+    /// A non-pointer-blocking overlay card (incoming call card, toast, tutorial coachmark).
+    Layer,
+    /// An ephemeral hover tooltip (`tooltip.rs`).
+    Tooltip,
 }
 
-/// A layer that takes no pointer is drawn at `bounds` in `window`: a web view under it steps aside
+thread_local! {
+    /// Layers drawn this frame that take no pointer, so no hitbox says they are there (tooltips, toasts, coachmarks):
+    /// their window, box, and kind.
+    static TIP_COVERS: RefCell<Vec<(WindowId, Bounds<Pixels>, CoverKind)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A non-pointer-blocking overlay card is drawn at `bounds` in `window`: a web view under it steps aside
 /// ([`covered_by_layers`]).
 pub(super) fn cover(window: WindowId, bounds: Bounds<Pixels>) {
-    TIP_COVERS.with(|covers| covers.borrow_mut().push((window, bounds)));
+    TIP_COVERS.with(|covers| covers.borrow_mut().push((window, bounds, CoverKind::Layer)));
+}
+
+/// An ephemeral hover tooltip is drawn at `bounds` in `window`: inline web embeds with still fallbacks step aside,
+/// while live stage surfaces (`WebFrames::probe_stage`) stay visible.
+pub(super) fn cover_tooltip(window: WindowId, bounds: Bounds<Pixels>) {
+    TIP_COVERS.with(|covers| {
+        covers
+            .borrow_mut()
+            .push((window, bounds, CoverKind::Tooltip));
+    });
 }
 
 /// Laid over a layer's card (absolute, its full size) when the card blocks no pointer: records where it is drawn, so a
@@ -233,6 +253,8 @@ pub(super) struct Painted {
     pub(super) layered: HashSet<String>,
     /// The region view that last built each box (keeps boxes in reused regions from hiding during paint).
     views: HashMap<String, Option<EntityId>>,
+    /// Boxes (such as the live activity stage) that stay visible when only an ephemeral hover tooltip grazes them.
+    ignore_tooltips: HashSet<String>,
     /// Boxes whose initial WebHost open failed on the current mount, so sweep does not spin trying every frame.
     failed_opens: HashSet<String>,
 }
@@ -315,27 +337,48 @@ impl Painted {
         self.hits.clear();
         self.views
             .retain(|anchor, _| self.last_built.contains_key(anchor));
+        self.ignore_tooltips
+            .retain(|anchor| self.last_built.contains_key(anchor));
         self.failed_opens
             .retain(|anchor| self.last_built.contains_key(anchor));
+    }
+
+    /// Filters `TIP_COVERS` for one window into `(all_covers, layer_only_covers)`.
+    fn partition_covers(covers: &[(Bounds<Pixels>, CoverKind)]) -> (Vec<Bounds<Pixels>>, Vec<Bounds<Pixels>>) {
+        let mut all = Vec::with_capacity(covers.len());
+        let mut layers = Vec::new();
+        for &(bounds, kind) in covers {
+            all.push(bounds);
+            if kind == CoverKind::Layer {
+                layers.push(bounds);
+            }
+        }
+        (all, layers)
     }
 
     /// After a frame is drawn (its hitboxes are the window's last rendered frame): which of its boxes another layer
     /// lies over. Returns whether that changed.
     fn test_layers(&mut self, window: &Window) -> bool {
         let id = window.window_handle().window_id();
-        let tips: Vec<Bounds<Pixels>> = TIP_COVERS.with(|covers| {
+        let covers: Vec<(Bounds<Pixels>, CoverKind)> = TIP_COVERS.with(|covers| {
             covers
                 .borrow()
                 .iter()
-                .filter(|(at, _)| *at == id)
-                .map(|(_, bounds)| *bounds)
+                .filter(|(at, _, _)| *at == id)
+                .map(|(_, bounds, kind)| (*bounds, *kind))
                 .collect()
         });
+        let (all_covers, layer_covers) = Self::partition_covers(&covers);
         let layered: HashSet<String> = self
             .last_hits
             .iter()
-            .filter(|(_, (hitbox, area))| {
-                covered_by_layers(*area, &tips, |at| hitbox.is_hovered_at(at, window))
+            .filter(|(anchor, (hitbox, area))| {
+                let non_pointer = if self.ignore_tooltips.contains(*anchor) {
+                    &layer_covers
+                } else {
+                    &all_covers
+                };
+                covered_by_layers(*area, non_pointer, |at| hitbox.is_hovered_at(at, window))
             })
             .map(|(anchor, _)| anchor.clone())
             .collect();
@@ -386,10 +429,18 @@ pub(super) struct WebFrames {
     /// The pictures the views took of their pages, drawn while a view is away ([`Root::web_frame_still`]).
     pub(super) stills: Stills,
     frames: HashMap<String, Frame>,
+    /// A native surface may show only after its owner drew a frame since activation.
+    owner_drawn: bool,
     /// The channel/DM whose frames are currently cached; changing it closes all open frames immediately.
     channel: Option<dc_state::Id>,
     /// Monotonic frame counter used to pick the least-recently-seen hidden frame if `MAX_FRAMES` is reached.
     tick: u64,
+}
+
+/// On the first frame back the still moves with the chat. Do not raise
+/// the live popup while the window manager is switching applications.
+fn may_show_player(active: bool, owner_drawn: bool, layered: bool) -> bool {
+    active && owner_drawn && !layered
 }
 
 /// Pure channel + LRU slot reconciliation so unit tests exercise the exact same eviction rules as
@@ -405,6 +456,9 @@ fn reconcile_slots(
     if *cached_channel != current_channel {
         *cached_channel = current_channel;
         closed.extend(frames.drain().map(|(anchor, _)| anchor));
+        // These placements were painted in the channel we just left.
+        // The new channel's sweep will request any players it needs.
+        return closed;
     }
     *tick = tick.wrapping_add(1);
     let now = *tick;
@@ -450,12 +504,33 @@ impl WebFrames {
     /// Records the box `anchor` as built this frame and returns the element that reports where it is painted. Laid
     /// over the box (absolute, its full size).
     pub(super) fn probe(&self, anchor: String, page: Option<String>) -> impl IntoElement {
+        self.probe_inner(anchor, page, false)
+    }
+
+    /// Like [`WebFrames::probe`], for a live full-stage surface (embedded Activity) that has no still fallback: it
+    /// steps aside for mouse-blocking menus/popouts/modals and overlay cards (`layer_probe`), but stays visible when
+    /// an ephemeral hover tooltip (e.g. over the bottom call bar) grazes its edge.
+    pub(super) fn probe_stage(&self, anchor: String) -> impl IntoElement {
+        self.probe_inner(anchor, None, true)
+    }
+
+    fn probe_inner(
+        &self,
+        anchor: String,
+        page: Option<String>,
+        ignore_tooltips: bool,
+    ) -> impl IntoElement {
         {
             let mut painted = self.painted.borrow_mut();
             painted.built.insert(anchor.clone(), page);
             painted
                 .views
                 .insert(anchor.clone(), super::motion::current_view());
+            if ignore_tooltips {
+                painted.ignore_tooltips.insert(anchor.clone());
+            } else {
+                painted.ignore_tooltips.remove(&anchor);
+            }
         }
         let painted = self.painted.clone();
         let hit_painted = self.painted.clone();
@@ -497,7 +572,7 @@ impl WebFrames {
                 let mut record = painted.borrow_mut();
                 let reused = super::regions::reused_views_this_frame();
                 record.finish(&reused);
-                let needs_open = record.has_unlinked_frame();
+                let needs_open = window.is_window_active() && record.has_unlinked_frame();
                 if record.last_hits.is_empty() && record.layered.is_empty() && !needs_open {
                     return;
                 }
@@ -506,7 +581,7 @@ impl WebFrames {
                 window.on_next_frame(move |window, cx| {
                     let mut record = painted.borrow_mut();
                     let layers_changed = record.test_layers(window);
-                    let needs_open = record.has_unlinked_frame();
+                    let needs_open = window.is_window_active() && record.has_unlinked_frame();
                     drop(record);
                     if layers_changed || needs_open {
                         cx.notify(root);
@@ -825,12 +900,33 @@ impl Root {
         !self.web_frames.painted.borrow().layered.contains(anchor)
     }
 
+    /// Hide before the application stops drawing, even when it is minimized
+    /// immediately. Keep the player and its playback state in the same host.
+    pub(super) fn web_frames_activation(&mut self, active: bool, cx: &mut Context<Self>) {
+        let frames = &mut self.web_frames;
+        frames.owner_drawn = false;
+        if frames.frames.is_empty() && !frames.painted.borrow().has_unlinked_frame() {
+            return;
+        }
+        if !active {
+            for frame in frames.frames.values_mut() {
+                if frame.visible
+                    && let Some(web) = frame.web.as_ref()
+                {
+                    web.set_visible(false);
+                    frame.visible = false;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Called every frame: opens, shows, hides and closes the views from where their boxes were drawn in the last
     /// frame. Where a view sits is not set here: the box's paint sends it ([`Painted::place`]).
     ///
     /// Frames stay alive (hidden and suspended by WebView2) while scrolling within the same channel/DM so
     /// scrolling back never reloads Spotify embeds; switching channels tears them all down immediately.
-    pub(super) fn web_frames_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn web_frames_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current_channel = self.channel;
         // A chat without frames costs a frame nothing here.
         if self.web_frames.frames.is_empty()
@@ -861,9 +957,14 @@ impl Root {
         for anchor in evicted {
             painted.unlink(&anchor);
         }
+        let active = window.is_window_active();
+        let drawn = std::mem::replace(&mut self.web_frames.owner_drawn, active);
+        if active && !drawn {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let mut failed = Vec::new();
         for (anchor, frame) in self.web_frames.frames.iter_mut() {
-            let visible = !painted.layered.contains(anchor);
+            let visible = may_show_player(active, drawn, painted.layered.contains(anchor));
             let Some(placement) = painted.last_place(anchor) else {
                 // Scrolled out of the viewport within the same channel: Painted::finish already hid
                 // the popup and suspended WebView2 rendering; keep the frame parked until the user
@@ -878,6 +979,7 @@ impl Root {
                 continue;
             };
             match frame.web.as_ref() {
+                None if !active || !drawn => continue,
                 None => {
                     let Some(dir) = crate::storage::data_dir().map(|dir| dir.join("webview"))
                     else {
@@ -935,6 +1037,7 @@ impl Root {
         stills.retain(|anchor| !anchor.starts_with("webframe:") || frames.contains_key(anchor));
         stills.release(cx);
         if redraw {
+            super::regions::wake_kinds(cx, &[super::regions::Kind::Messages]);
             cx.notify();
         }
     }
@@ -944,6 +1047,16 @@ impl Root {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn switching_back_presents_the_owner_before_the_live_embed() {
+        assert!(may_show_player(true, true, false));
+        assert!(!may_show_player(false, true, false));
+        assert!(!may_show_player(false, false, false));
+        assert!(!may_show_player(true, false, false));
+        assert!(!may_show_player(true, true, true));
+        assert!(may_show_player(true, true, false));
+    }
 
     fn spotify(kind: &str, provider: &str, url: &str) -> dc_state::Embed {
         dc_state::Embed {
@@ -988,6 +1101,34 @@ mod tests {
         // A tooltip, which takes no pointer, over its top edge.
         assert!(!shown(vec![], &[bounds(560., 180., 80., 30.)]));
         assert!(shown(vec![], &[bounds(560., 150., 80., 30.)]));
+    }
+
+    #[test]
+    fn activity_stage_stays_visible_for_hover_tooltips_but_hides_for_menus_and_overlay_cards() {
+        // Voice channel activity stage (`top: 56`, `bottom: 96` in a 1280x720 call view -> y=56..624).
+        let stage = bounds(8., 56., 1264., 568.);
+        // A bottom call bar button tooltip (`Side::Top`) extending into the bottom 15px of the stage.
+        let bottom_bar_tooltip = (bounds(580., 609., 90., 34.), CoverKind::Tooltip);
+        // An incoming call card / toast (`layer_probe`) overlapping the stage.
+        let overlay_card = (bounds(500., 220., 280., 200.), CoverKind::Layer);
+
+        // Hovering the bottom call bar: tooltip-only cover hides inline embeds (which have stills),
+        // but leaves the live activity stage visible.
+        let (all_covers, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip]);
+        assert!(covered_by_layers(stage, &all_covers, blocked_by(vec![])));
+        assert!(!covered_by_layers(stage, &layer_covers, blocked_by(vec![])));
+
+        // A real overlay card (`layer_probe`) still hides the activity stage.
+        let (_, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip, overlay_card]);
+        assert!(covered_by_layers(stage, &layer_covers, blocked_by(vec![])));
+
+        // A mouse-blocking popout/menu (e.g. microphone/camera picker or activity shelf) still hides it.
+        let (_, layer_covers) = Painted::partition_covers(&[bottom_bar_tooltip]);
+        assert!(covered_by_layers(
+            stage,
+            &layer_covers,
+            blocked_by(vec![bounds(500., 400., 220., 240.)])
+        ));
     }
 
     #[test]
@@ -1125,7 +1266,7 @@ mod tests {
     #[test]
     fn same_channel_scroll_keeps_frames_alive_and_channel_switch_clears_them() {
         let mut frames = HashMap::new();
-        let mut cached_channel = None;
+        let mut cached_channel = Some(100);
         let mut tick = 0;
 
         let mut built = HashMap::new();
@@ -1157,17 +1298,27 @@ mod tests {
             assert!(frames.contains_key("webframe:m1:0"));
         }
 
-        // Switching to another DM/channel clears all frames from the previous channel immediately.
+        // The old player is visible in the last paint when the channel changes.
+        // It must be closed without creating another host for its stale bounds.
         let evicted = reconcile_slots(
             &mut frames,
             &mut cached_channel,
             Some(200),
             &mut tick,
-            &empty,
+            &built,
         );
         assert_eq!(evicted, vec!["webframe:m1:0".to_owned()]);
         assert!(frames.is_empty());
         assert_eq!(cached_channel, Some(200));
+        let evicted = reconcile_slots(
+            &mut frames,
+            &mut cached_channel,
+            Some(200),
+            &mut tick,
+            &built,
+        );
+        assert!(evicted.is_empty());
+        assert!(frames.contains_key("webframe:m1:0"));
     }
 
     #[test]

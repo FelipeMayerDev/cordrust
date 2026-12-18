@@ -313,7 +313,7 @@ impl Root {
         self.send_voice_state(guild, Some(channel));
         self.video_call_started(cx);
         self.sync_ptt_hook();
-        self.vv.invite_dismissed = false;
+        self.vv.invite_suggestions.clear();
         if show {
             self.show_call_channel(guild, channel, cx);
         }
@@ -332,6 +332,7 @@ impl Root {
     /// hub and playout that running Go Live streams were given (a fresh one left their sound on a playout no longer
     /// played).
     fn open_call_with(&mut self, guild: Id, channel: Id, controls: dc_voice::Controls) {
+        self.clips_stop_mic();
         controls.set_self_mute(self.engine_mute());
         controls.set_self_deaf(self.self_deaf);
         self.give_call_the_mix(&controls);
@@ -381,6 +382,7 @@ impl Root {
         let controls = call.controls.rejoin();
         call.controls.disconnect();
         self.speaking.clear();
+        self.vv.invite_suggestions.on_disconnect_for_reconnect();
         let server = self.stores.voice_server.take();
         self.open_call_with(call.guild, call.channel, controls);
         if let Some(restarted) = self.call.as_mut() {
@@ -493,6 +495,7 @@ impl Root {
     /// for frames of the in-call screens. Nothing leaves the process.
     #[cfg(feature = "capture")]
     pub(super) fn fake_dm_call(&mut self, channel: Id, cx: &mut Context<Self>) {
+        self.clips_stop_mic();
         let rtc_users = self.fake_call_rtc_users(0, channel);
         self.call = Some(Call {
             stats: Default::default(),
@@ -528,6 +531,7 @@ impl Root {
     /// process (`ch call <channel>`).
     #[cfg(feature = "capture")]
     pub(super) fn fake_guild_call(&mut self, guild: Id, channel: Id) {
+        self.clips_stop_mic();
         let rtc_users = self.fake_call_rtc_users(guild, channel);
         let dave_version = u16::from(!self.is_stage_voice_channel(guild, channel));
         self.call = Some(Call {
@@ -555,6 +559,12 @@ impl Root {
             ever_multi: true,
             used_background: false,
         });
+        self.vv.invite_suggestions.on_connected(
+            channel,
+            true,
+            std::time::Instant::now(),
+            super::motion::reduced(),
+        );
     }
 
     /// A guild call opens the voice channel (preserving persisted full-view chat when returning from sidebar);
@@ -635,6 +645,12 @@ impl Root {
         }
     }
 
+    /// The account session ends while in a call: `CONNECTION_CLOSED` after `LOGOUT` destroys the RTC connection
+    /// (module 495867 `w()`). No voice state is sent from here; the gateway sends its leave as it shuts down.
+    pub(super) fn end_voice_for_session_end(&mut self, cx: &mut Context<Self>) {
+        self.end_voice(false, cx);
+    }
+
     /// Ends the call here; `tell` sends the voice state that leaves the channel.
     #[track_caller]
     fn end_voice(&mut self, tell: bool, cx: &mut Context<Self>) {
@@ -674,6 +690,7 @@ impl Root {
         // The layout chosen in a call is that call's: the next one starts with its chat, its people and the grid.
         self.dmc.no_chat = false;
         self.vv.members_hidden = false;
+        self.vv.invite_suggestions.clear();
         self.call_controls_moved();
         self.vv.focus.tile = None;
         // The popped-out window and what was dragged belong to the call, whether or not the main window draws.
@@ -681,6 +698,7 @@ impl Root {
         self.close_rtc_debug(cx);
         super::voice_panel::rtc_debug::clear_live_rtc_stats(cx);
         self.sync_dm_call_idle_timer(cx);
+        self.clips_sync_mic(cx);
         self.sync_ptt_hook();
         cx.notify();
     }
@@ -707,6 +725,8 @@ impl Root {
     /// `before`/after: (effectively muted, deafened). Deafen and undeafen always sound; mute and unmute only inside a
     /// call (`inVoiceChannel` in `Sa`).
     fn after_voice_toggle(&mut self, before: (bool, bool), cx: &mut Context<Self>) {
+        super::local_audio::save_self_voice(self.self_mute, self.self_deaf);
+        self.clips_sync_mic_muted();
         // Deafened, nothing the soundboard plays is heard.
         if self.self_deaf {
             self.soundboard_stop();
@@ -843,6 +863,12 @@ impl Root {
                 {
                     crate::sounds::play_event(sound);
                 }
+                if let Some(call) = &self.call
+                    && call.guild != 0
+                {
+                    let ch = call.channel;
+                    self.voice_invite_on_connected(ch, first_connect, cx);
+                }
                 self.voice_connection_started(cx);
                 self.rtc_step();
                 super::voice_panel::rtc_debug::ingest_call_rtc_stats(self, cx);
@@ -888,6 +914,11 @@ impl Root {
             dc_voice::Event::OutboundLoss { percent } => {
                 if let Some(call) = self.call.as_mut() {
                     call.stats.set_loss(percent);
+                }
+            }
+            dc_voice::Event::InboundAudioLoss { percent } => {
+                if let Some(call) = self.call.as_mut() {
+                    call.stats.set_inbound_loss(percent);
                 }
             }
             dc_voice::Event::PrivacyCode(code) => {
@@ -1345,11 +1376,13 @@ impl Root {
                 .cursor_pointer()
                 .hover(|style| style.bg(color("--interactive-background-hover")))
         };
+        let density = self.ui_density();
+        let action_h = density.voice_action_button_height();
         let wide_box = |id: &'static str| {
             div()
                 .id(id)
                 .w_full()
-                .h(px(32.))
+                .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(color("--control-secondary-border-default"))
@@ -1362,7 +1395,7 @@ impl Root {
             div()
                 .id(id)
                 .w_full()
-                .h(px(32.))
+                .h(px(action_h))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(gpui::rgba(0x00854520))
@@ -1487,29 +1520,37 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.voice_camera_clicked(cx))),
             cx,
         );
-        let screen = self.with_tip(
-            "voice-screen-tip",
-            Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
-            if own_stream.is_some() {
-                wide_active(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("disable"),
-                )
-            } else {
-                wide(
-                    "voice-screen",
-                    &screen_id,
-                    Anim::ScreenShare,
-                    Some("enable"),
-                )
-            }
-            .on_hover(lottie_hover(screen_id.clone(), cx))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.voice_screen_clicked(cx))),
-            cx,
-        );
+        let screen_menu_open = self.panel.popout == Some(Popout::ManageStreams);
+        let screen_button = if own_stream.is_some() {
+            wide_active(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("disable"),
+            )
+        } else {
+            wide(
+                "voice-screen",
+                &screen_id,
+                Anim::ScreenShare,
+                Some("enable"),
+            )
+        }
+        .child(self.anchor_probe("voice-screen"))
+        .on_hover(lottie_hover(screen_id.clone(), cx))
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.voice_panel_screen_clicked(cx)));
+        let screen: AnyElement = if screen_menu_open {
+            screen_button.into_any_element()
+        } else {
+            self.with_tip(
+                "voice-screen-tip",
+                Tip::text(dc_intl::tr("Share Your Screen"), Side::Top),
+                screen_button,
+                cx,
+            )
+            .into_any_element()
+        };
         let activity = self.with_tip(
             "voice-activity-tip",
             Tip::text(dc_intl::tr("Start An Activity"), Side::Top),
@@ -1633,19 +1674,7 @@ impl Root {
                             .top(px(20.))
                             .child(super::icon("voice_member_camera", 14., "--text-strong")),
                     );
-                let icon_cell = if let Some(tip_text) =
-                    super::plugin_hooks::whos_watching::tooltip_text(&self.stores, &info.viewer_ids)
-                {
-                    self.with_tip(
-                        "whos-watching-icon-tip",
-                        Tip::body(Body::Text(tip_text.into()), Side::Top),
-                        icon_box,
-                        cx,
-                    )
-                    .into_any_element()
-                } else {
-                    icon_box.into_any_element()
-                };
+                let icon_cell = self.whos_watching_icon(Some(&info.viewer_ids), icon_box, cx);
                 div()
                     .ml(px(-1.))
                     .h(px(57.))
@@ -1699,9 +1728,9 @@ impl Root {
                     )
                     .child(stop)
             });
+        // A detected game replaces the source card, not the spectators.
         let whos_watching = own_stream
             .as_ref()
-            .filter(|_| self.panel_running_game().is_none())
             .and_then(|info| self.whos_watching_panel(&info.viewer_ids, cx));
         Some(
             div()
@@ -1713,7 +1742,7 @@ impl Root {
                     div()
                         // `wrapper_9U6LUN`: a pixel into the panel's border on the left.
                         .ml(px(-1.))
-                        .p(px(12.))
+                        .p(px(density.panels_padding()))
                         .flex()
                         .flex_col()
                         .gap(px(12.))
@@ -1839,7 +1868,7 @@ impl Root {
                         .children((!stage).then(|| {
                             div()
                                 .flex()
-                                .gap(px(8.))
+                                .gap(px(density.space_xs()))
                                 .child(div().flex_1().child(camera))
                                 .child(div().flex_1().child(screen))
                                 .child(div().flex_1().child(activity))
@@ -1908,7 +1937,9 @@ impl Root {
                             .size(px(24.))
                             .rounded(px(6.))
                             .overflow_hidden()
-                            .children(picture.map(|picture| img(picture).size(px(24.)))),
+                            .children(
+                                picture.map(|picture| img(picture).size(px(24.)).rounded(px(6.))),
+                            ),
                     )
                     .child(
                         div()
@@ -2001,6 +2032,7 @@ impl Root {
             .filter(|state| state.suppress || state.request_to_speak_timestamp.is_some())
             .count();
         if audience > 0 {
+            let space_xs = self.ui_density().space_xs();
             let label = stage_listening_label(audience);
             out.push(
                 div()
@@ -2008,10 +2040,10 @@ impl Root {
                         "stage-audience-{channel}"
                     )))
                     .flex_none()
-                    .ml(px(36.))
+                    .ml(px(28. + space_xs))
                     .mr(px(9.))
-                    .pl(px(8.))
-                    .pr(px(8.))
+                    .pl(px(space_xs))
+                    .pr(px(space_xs))
                     .mt(px(4.))
                     .h(px(24.))
                     .flex()
@@ -2043,6 +2075,28 @@ impl Root {
             height += 28.;
         }
         (out, height)
+    }
+
+    /// Whether a voice member should display the green speaking ring: suppresses the ring when their
+    /// mic is muted/suppressed, or when this client muted them locally or set their volume to 0%.
+    pub(super) fn voice_member_speaking(&self, state: &dc_state::VoiceState) -> bool {
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == state.user_id);
+        should_show_speaking_ring(
+            self.speaking.contains(&state.user_id),
+            state,
+            is_me,
+            self.engine_mute(),
+            self.context.mix.get(&state.user_id).copied(),
+        )
+    }
+
+    /// Whether a voice member should display the soundboard activity ring (suppressed if their soundboard is muted).
+    pub(super) fn voice_member_soundboard_playing(&self, user: Id) -> bool {
+        self.soundboard.user_playing(user) && !self.context.soundboard_muted.contains(&user)
     }
 
     /// Compact overlapping avatar strip shown when `Hide Names` is enabled (`CollapsedVoiceChannelStore`,
@@ -2083,7 +2137,8 @@ impl Root {
             if avatar.is_none() {
                 self.want_image(key, url, cx);
             }
-            let speaking = self.speaking.contains(&member) || self.soundboard.user_playing(member);
+            let speaking = self.voice_member_speaking(state)
+                || self.voice_member_soundboard_playing(member);
             let anchor_key = gpui::SharedString::from(format!("vu-collapsed-{channel}-{member}"));
             let ring_color = if speaking {
                 "--status-speaking"
@@ -2248,8 +2303,8 @@ impl Root {
                 // `deaf: isVoiceDeafened()`, `serverDeaf: deaf`.
                 let local_mute = self.context.mix.get(&member).is_some_and(|mix| mix.1);
                 let raw_marks = super::voice_marks::Marks::of(state, local_mute);
-                let speaking =
-                    self.speaking.contains(&member) || self.soundboard.user_playing(member);
+                let speaking = self.voice_member_speaking(state)
+                    || self.voice_member_soundboard_playing(member);
                 let self_other_client = me == Some(member)
                     && !state.session_id.is_empty()
                     && self
@@ -2489,16 +2544,16 @@ impl Root {
                 }
                 right_icons.extend(buttons_right);
                 let brightens_on_hover = role_look.is_none() && !speaking && !row_selected;
+                let space_xs = self.ui_density().space_xs();
                 div()
                     .id(gpui::SharedString::from(format!("{prefix}-{member}")))
                     .group(row_group.clone())
                     .when_some(drag_payload, |row, drag| {
                         row.on_drag(drag, |drag, _, _, cx| Root::voice_drag_ghost(drag, cx))
                     })
-                    // Official `.list_6Du7S1` (`padding-inline-start: 36px`) + `.content_YUoOxm` (`padding: 4px 8px`,
-                    // `border-radius: var(--radius-sm)` = 8px): avatar starts at 44px directly under channel name,
-                    // hover pill starts at 36px cleanly after the 20px speaker icon.
-                    .ml(px(if popout { 0. } else { 36. }))
+                    // Official `.list_6Du7S1` (`padding-inline-start: calc(28px + var(--space-xs))`) +
+                    // `.content_YUoOxm` (`padding-inline: var(--space-xs)`, `border-radius: var(--radius-sm)` = 8px).
+                    .ml(px(if popout { 0. } else { 28. + space_xs }))
                     .mr(px(if popout { 0. } else { 9. }))
                     .when(self_other_client, |row| row.opacity(0.5))
                     .when(self_connecting, |row| row.opacity(0.6))
@@ -2590,8 +2645,8 @@ impl Root {
                     })
                     .flex_none()
                     .h(px(32.))
-                    .pl(px(if popout { 0. } else { 8. }))
-                    .pr(px(if popout { 0. } else { 8. }))
+                    .pl(px(if popout { 0. } else { space_xs }))
+                    .pr(px(if popout { 0. } else { space_xs }))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2931,4 +2986,68 @@ mod stream_row_tests {
         let label = super::stage_listening_label(12);
         assert!(label.contains("12") && label != "+v2pN2", "{label}");
     }
+
+    #[test]
+    fn speaking_ring_is_suppressed_when_muted_or_zero_volume() {
+        use dc_state::VoiceState;
+        let base = VoiceState::default();
+        // Normal unmuted remote speaker lights the ring.
+        assert!(super::should_show_speaking_ring(true, &base, false, false, None));
+        assert!(super::should_show_speaking_ring(true, &base, false, false, Some((0.5, false))));
+        // Not speaking -> off.
+        assert!(!super::should_show_speaking_ring(false, &base, false, false, None));
+        // Self-muted, server-muted, or stage-suppressed -> off.
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { self_mute: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { mute: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        assert!(!super::should_show_speaking_ring(
+            true,
+            &VoiceState { suppress: true, ..base.clone() },
+            false,
+            false,
+            None,
+        ));
+        // Locally muted or 0% local volume -> off.
+        assert!(!super::should_show_speaking_ring(true, &base, false, false, Some((1.0, true))));
+        assert!(!super::should_show_speaking_ring(true, &base, false, false, Some((0.0, false))));
+        // Music bot that is only self_deaf (not muted) with non-zero volume still lights ring,
+        // but goes dark when lowered to 0%.
+        let bot = VoiceState { self_deaf: true, ..base.clone() };
+        assert!(super::should_show_speaking_ring(true, &bot, false, false, Some((0.5, false))));
+        assert!(!super::should_show_speaking_ring(true, &bot, false, false, Some((0.0, false))));
+        // Self muted via engine -> off.
+        assert!(!super::should_show_speaking_ring(true, &base, true, true, None));
+    }
+}
+
+fn should_show_speaking_ring(
+    speaking: bool,
+    state: &dc_state::VoiceState,
+    is_me: bool,
+    self_engine_mute: bool,
+    local_mix: Option<(f32, bool)>,
+) -> bool {
+    if !speaking || state.mute || state.self_mute || state.suppress {
+        return false;
+    }
+    if is_me {
+        return !self_engine_mute;
+    }
+    if let Some((volume, local_mute)) = local_mix
+        && (local_mute || volume <= 0.0)
+    {
+        return false;
+    }
+    true
 }

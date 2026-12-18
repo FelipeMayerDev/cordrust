@@ -26,6 +26,20 @@ pub(super) enum CaptchaContext {
     ShopPurchase,
     NitroPurchase,
     BoostPurchase,
+    GiftRedeem,
+    GameGiftRedeem,
+    /// A friend request or an accept, by its request key (`relationship_write.rs`).
+    Relationship {
+        key: String,
+    },
+    /// An invite accepted or a server joined, by its request key (`guild_join.rs`).
+    GuildJoin {
+        key: String,
+    },
+    /// A group DM create by its request key (`group_dm_create.rs`).
+    GroupDm {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -180,7 +194,7 @@ fn host_watch(elapsed: Duration, script: bool, rendered: bool, reloaded: bool) -
 }
 
 /// The same request again, with the solved token and the challenge's rqtoken and session id.
-fn retry_request(
+pub(super) fn retry_request(
     challenge: CaptchaChallenge,
     pending: PendingRestRequest,
     token: String,
@@ -714,6 +728,19 @@ impl Root {
                     modal.last_submit_request = None;
                 }
             }
+            CaptchaContext::GiftRedeem => {
+                if let Some(modal) = self.settings_extra.gift.modal.as_mut() {
+                    modal.accepting = false;
+                }
+            }
+            CaptchaContext::GameGiftRedeem => {
+                if let Some(modal) = self.game_gift_redeem_modal.as_mut() {
+                    modal.busy = false;
+                }
+            }
+            CaptchaContext::Relationship { key } => self.relationship_write_cancelled(key),
+            CaptchaContext::GuildJoin { key } => self.guild_join_cancelled(key),
+            CaptchaContext::GroupDm { key } => self.group_dm_flow_cancelled(key),
         }
         true
     }
@@ -809,6 +836,7 @@ impl Root {
                     .left_0()
                     .w_full()
                     .h(px(HEADER_H))
+                    .rounded_t(px(11.))
                     .object_fit(gpui::ObjectFit::Fill),
             )
             .children(graphic.map(|graphic| {

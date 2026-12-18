@@ -144,7 +144,40 @@ fn clipped(text: &str, max: usize) -> Option<String> {
     (text.chars().count() > max).then(|| text.chars().take(max).collect())
 }
 
+/// The left edge of the chat column around a composer whose padding box starts at `left`: `inset` (`--space-xs`) and 1px of border.
+fn column_left_of(left: f32, inset: f32) -> f32 {
+    left - inset - 1.
+}
+
 impl Root {
+    /// The open guild channel's or thread's text area (module 989161 `nS`); `None` in a DM, where it is never
+    /// disabled.
+    pub(super) fn chat_input(&self) -> Option<permissions::ChatInput> {
+        let guild = self.current_guild()?;
+        let me = self.stores.me()?;
+        let lurking = self.is_lurking_guild(guild.id);
+        if let Some(channel) = self.current_channel() {
+            return Some(permissions::chat_input(guild, channel, None, me, lurking));
+        }
+        let thread = self.current_thread()?;
+        let parent = guild
+            .channels
+            .iter()
+            .find(|known| known.id == thread.parent_id)?;
+        Some(permissions::chat_input(
+            guild,
+            parent,
+            Some(&thread),
+            me,
+            lurking,
+        ))
+    }
+
+    /// The composer of the open channel takes no input: no typing, pasting, uploading or sending.
+    pub(super) fn composer_disabled(&self) -> bool {
+        self.chat_input().is_some_and(|input| input.disabled)
+    }
+
     pub(super) fn toggle_plus_menu(&mut self, cx: &mut Context<Self>) {
         self.plus_menu = !self.plus_menu;
         self.schedule.submenu = false;
@@ -166,6 +199,8 @@ impl Root {
             Plus::Upload => self.pick_files(cx),
             Plus::Thread => self.open_new_thread(window, cx),
             Plus::Poll => self.open_poll(window, cx),
+            // A read-only composer keeps the draft it hides.
+            Plus::Apps if self.composer.read(cx).is_disabled() => {}
             Plus::Apps => {
                 // `setValue("/")`: the field takes a slash, which opens the command list.
                 self.composer.update(cx, |composer, cx| {
@@ -200,6 +235,7 @@ impl Root {
             let mut style = super::editor_style();
             style.placeholder = "--input-placeholder-text-default".into();
             let mut editor = Editor::new(style, cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder_message("Type your answer");
             editor
         });
@@ -378,9 +414,13 @@ impl Root {
     }
 
     /// The left edge of the chat column whose composer owns the "+" button: the chat beside the sidebars, or an opened
-    /// message request's panel, which sits on the window's right edge.
+    /// message request's panel, which sits on the window's right edge. A drawn composer says it itself, since a voice
+    /// channel's chat sits at the right of the call.
     pub(super) fn composer_column_left(&self) -> f32 {
-        if self.message_requests_active() && self.channel.is_some() {
+        let composer = self.tip_anchors.borrow().get("composer-box").copied();
+        if let Some(composer) = composer {
+            column_left_of(f32::from(composer.left()), self.ui_density().space_xs())
+        } else if self.message_requests_active() && self.channel.is_some() {
             self.viewport.0 - self.mr_panel_width(self.viewport.0)
         } else {
             self.combined_sidebar_width()
@@ -432,11 +472,13 @@ impl Root {
         } else {
             self.current_dm().is_some_and(|dm| dm.kind == 3)
         };
+        // Module 316576 `es`: Upload a File needs Attach Files and Send Messages; a private channel always has it.
+        let can_upload = self.chat_input().is_none_or(|input| input.can_upload());
         let share_clip = cfg!(windows) && !crate::storage::is_capture_run() && self.clips_listed();
         // `menu_M3qk4j flexible_M3qk4j` (frame composer-plus: 201.44 for "Schedule Message" and its caret): as wide as
         // the widest row, from 144 to 320; a longer label is cut with an ellipsis (`label_M3qk4j`).
         let rows: Vec<(&str, bool)> = [
-            Some((dc_intl::tr("Upload a File"), false)),
+            can_upload.then(|| (dc_intl::tr("Upload a File"), false)),
             can_thread.then(|| (dc_intl::tr("Create Thread"), false)),
             can_poll.then(|| (dc_intl::tr("Create Poll"), false)),
             Some((dc_intl::tr("Use Apps"), false)),
@@ -545,15 +587,17 @@ impl Root {
             .bg(color("--background-surface-high"))
             .flex()
             .flex_col()
-            .child(row(
-                "plus-upload",
-                "cp_upload",
-                dc_intl::tr("Upload a File"),
-                Some(Plus::Upload),
-                false,
-                false,
-                cx,
-            ))
+            .children(can_upload.then(|| {
+                row(
+                    "plus-upload",
+                    "cp_upload",
+                    dc_intl::tr("Upload a File"),
+                    Some(Plus::Upload),
+                    false,
+                    false,
+                    cx,
+                )
+            }))
             .children(can_thread.then(|| {
                 row(
                     "plus-thread",
@@ -811,7 +855,13 @@ impl Root {
                             )
                             .child(leading),
                     )
-                    .child(div().flex_1().min_w(px(0.)).child(editor.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(editor.clone()),
+                    )
                     .when(many, |this| {
                         this.child(
                             div()
@@ -1098,6 +1148,16 @@ mod tests {
                 "layout_type": 1,
             }})
         );
+    }
+
+    #[test]
+    fn the_plus_menu_starts_at_its_composer() {
+        // Beside 312px of sidebars, and in a voice channel's chat at the right of a call.
+        assert_eq!(column_left_of(321., 8.), 312.);
+        assert_eq!(column_left_of(1589., 8.), 1580.);
+        // List Spacing moves the composer in, not the column: 6px at Compact, 10px at Spacious.
+        assert_eq!(column_left_of(319., 6.), 312.);
+        assert_eq!(column_left_of(323., 10.), 312.);
     }
 
     #[test]

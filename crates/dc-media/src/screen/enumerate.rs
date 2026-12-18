@@ -3,7 +3,7 @@
 //! done here with the underlying GDI calls.
 #![allow(unsafe_code)]
 
-use super::sources::{DisplayInfo, WindowInfo, assemble};
+use super::sources::{DisplayInfo, WindowInfo, assemble, bounded_name, fallback_minimized_size};
 use super::{Source, SourceId};
 use crate::{Error, Picture, Result};
 use std::collections::HashMap;
@@ -22,8 +22,11 @@ use windows::{
 
 pub(super) fn sources() -> Result<Vec<Source>> {
     let displays = displays()?;
-    let refresh: HashMap<u64, u32> = displays.iter().map(|d| (d.handle, d.refresh_hz)).collect();
-    let windows = windows(&refresh)?;
+    let monitors: HashMap<u64, (u32, u32, u32)> = displays
+        .iter()
+        .map(|d| (d.handle, (d.width, d.height, d.refresh_hz)))
+        .collect();
+    let windows = windows(&monitors)?;
     // SAFETY: no arguments.
     let own = unsafe { GetCurrentProcessId() };
     Ok(assemble(displays, windows, own, |hwnd| {
@@ -109,7 +112,7 @@ fn display_name(index: usize) -> String {
     format!("Screen {}", index + 1)
 }
 
-fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
+fn windows(monitors: &HashMap<u64, (u32, u32, u32)>) -> Result<Vec<WindowInfo>> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the address of the Vec passed below, alive for the whole enumeration.
         let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
@@ -149,8 +152,14 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 &mut cloaked as *mut _ as *mut _,
                 size_of::<u32>() as u32,
             );
-            let (width, height) = shared_size(hwnd).unwrap_or((0, 0));
+            let minimized = IsIconic(hwnd).as_bool();
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let monitor_info = monitors.get(&handle_value(monitor)).copied();
+            let (width, height) = fallback_minimized_size(
+                shared_size(hwnd),
+                minimized,
+                monitor_info.map(|(w, h, _)| (w, h)),
+            );
             out.push(WindowInfo {
                 hwnd: hwnd.0 as usize as u64,
                 title,
@@ -159,10 +168,10 @@ fn windows(refresh: &HashMap<u64, u32>) -> Result<Vec<WindowInfo>> {
                 width,
                 height,
                 visible,
-                minimized: IsIconic(hwnd).as_bool(),
+                minimized,
                 cloaked: cloaked != 0,
                 tool_window,
-                refresh_hz: refresh.get(&handle_value(monitor)).copied().unwrap_or(0),
+                refresh_hz: monitor_info.map_or(0, |(_, _, hz)| hz),
             });
         }
     }
@@ -295,31 +304,150 @@ fn icon_pixels(icon: HICON) -> Option<Picture> {
     }
 }
 
-/// The process that owns a window, `None` when the handle is gone.
-pub(super) fn window_pid(hwnd: u64) -> Option<u32> {
-    let mut pid = 0u32;
-    // SAFETY: a read-only query; a stale handle leaves `pid` at 0.
+/// Pixel size and refresh rate of the monitor nearest `window`.
+fn monitor_metrics(window: HWND) -> Option<(u32, u32, u32)> {
+    // SAFETY: read-only monitor queries into initialized locals.
     unsafe {
-        GetWindowThreadProcessId(HWND(hwnd as usize as _), Some(&mut pid));
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let device = PCWSTR(info.szDevice.as_ptr());
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let have_mode = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+        let rect = info.monitorInfo.rcMonitor;
+        let (width, height, refresh_hz) = if have_mode && mode.dmPelsWidth > 0 {
+            (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency)
+        } else {
+            (
+                (rect.right - rect.left).max(0) as u32,
+                (rect.bottom - rect.top).max(0) as u32,
+                0,
+            )
+        };
+        let refresh_hz = if refresh_hz <= 1 { 0 } else { refresh_hz };
+        (width > 0 && height > 0).then_some((width, height, refresh_hz))
     }
-    (pid != 0).then_some(pid)
+}
+
+/// Builds a [`Source`] for a live window handle even when it is minimized, DWM-cloaked, or hidden on Alt-Tab
+/// (matches module 742527 merging running games into `windowSources` alongside native window enumeration).
+pub(super) fn window_source_fallback(hwnd_raw: u64, fallback_name: &str) -> Option<Source> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as usize as _);
+    // SAFETY: read-only window queries; closed handles fail cleanly.
+    let title = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let length = GetWindowTextLengthW(hwnd);
+        if length > 0 {
+            let mut buf = vec![0u16; length as usize + 1];
+            let written = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+            let text = String::from_utf16_lossy(&buf[..written]);
+            if !text.trim().is_empty() {
+                text
+            } else {
+                fallback_name.to_owned()
+            }
+        } else {
+            fallback_name.to_owned()
+        }
+    };
+    let metrics = monitor_metrics(hwnd);
+    let (width, height) = shared_size(hwnd)
+        .or_else(|| metrics.map(|(w, h, _)| (w, h)))
+        .unwrap_or((1920, 1080));
+    let refresh_hz = metrics.map_or(0, |(_, _, hz)| hz);
+    Some(Source {
+        id: SourceId::Window(hwnd_raw),
+        name: bounded_name(title),
+        width,
+        height,
+        refresh_hz,
+        icon: window_icon(hwnd),
+    })
 }
 
 /// Size of what a share of this window sends, the same crop the capture takes.
 pub(super) fn window_dimensions(hwnd: u64) -> Option<(u32, u32)> {
     let window = HWND(hwnd as usize as _);
     // SAFETY: read-only window state queries; closed or invalid handles return false.
-    unsafe {
-        if !IsWindow(Some(window)).as_bool() || !IsWindowVisible(window).as_bool() {
+    let (alive, hidden) = unsafe {
+        let alive = IsWindow(Some(window)).as_bool();
+        if !alive {
             return None;
         }
+        let hidden = !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool();
+        (alive, hidden)
+    };
+    if !alive {
+        return None;
     }
-    shared_size(window)
+    shared_size(window).or_else(|| {
+        hidden
+            .then(|| monitor_metrics(window).map(|(w, h, _)| (w, h)))
+            .flatten()
+    })
 }
 
-/// The client area a share of `window` sends (see [`super::capture::client_crop`]), or its whole frame when it has
-/// no client area (minimized).
+/// The restored (normal) size of a window from `GetWindowPlacement`, used when a window is minimized (`IsIconic`)
+/// and its current window/client rectangle collapses to a taskbar stub or zero.
+pub(super) fn normal_placement_size(window: HWND) -> Option<(u32, u32)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only placement query on a window handle into an initialized `WINDOWPLACEMENT`.
+    unsafe {
+        GetWindowPlacement(window, &mut placement).ok()?;
+    }
+    let rect = placement.rcNormalPosition;
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    (width >= 2 && height >= 2).then_some((width, height))
+}
+
+/// Whether `hwnd` is currently minimized or DWM-cloaked (so WGC cannot produce a live thumbnail right now).
+pub(super) fn is_window_minimized_or_cloaked(hwnd: u64) -> bool {
+    let window = HWND(hwnd as usize as _);
+    // SAFETY: read-only queries on a window handle that may have closed; failures return false/0.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return true;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+/// The client area a share of `window` sends (see [`super::capture::client_crop`]), or its whole frame / restored
+/// placement when it has no live client area (for example, an Alt-Tabbed fullscreen game that Windows minimized).
 fn shared_size(window: HWND) -> Option<(u32, u32)> {
+    // SAFETY: read-only check; invalid handles return false.
+    let minimized = unsafe { IsIconic(window).as_bool() };
+    if minimized
+        && let Some(size) = normal_placement_size(window)
+    {
+        return Some(size);
+    }
     let Geometry {
         frame,
         client_origin: origin,
@@ -331,7 +459,9 @@ fn shared_size(window: HWND) -> Option<(u32, u32)> {
     );
     match super::capture::client_crop(frame, origin, size, frame_size) {
         Some(crop) => Some((crop.width, crop.height)),
-        None => (frame_size.0 >= 2 && frame_size.1 >= 2).then_some(frame_size),
+        None => (frame_size.0 >= 2 && frame_size.1 >= 2)
+            .then_some(frame_size)
+            .or_else(|| normal_placement_size(window)),
     }
 }
 
@@ -344,7 +474,8 @@ pub(super) struct Geometry {
 }
 
 /// A window's capture rectangle on screen (its extended frame bounds, which Windows Graphics Capture covers; the
-/// window rectangle when DWM has none), its client area's origin on screen and the client area's size.
+/// window rectangle when DWM has none or reports an empty rect), its client area's origin on screen and the client
+/// area's size.
 pub(super) fn client_geometry(window: HWND) -> Option<Geometry> {
     // SAFETY: read-only window geometry queries into initialized locals; closed handles return Err.
     unsafe {
@@ -355,7 +486,9 @@ pub(super) fn client_geometry(window: HWND) -> Option<Geometry> {
             (&mut bounds as *mut RECT).cast(),
             size_of::<RECT>() as u32,
         )
-        .is_ok();
+        .is_ok()
+            && bounds.right > bounds.left
+            && bounds.bottom > bounds.top;
         if !framed && GetWindowRect(window, &mut bounds).is_err() {
             return None;
         }

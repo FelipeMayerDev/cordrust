@@ -51,6 +51,7 @@ pub(crate) struct CallStats {
     /// A stand-in for `RTCConnection.hostname` when no voice server is known (harness captures only).
     hostname: Option<String>,
     loss: Option<f32>,
+    inbound_audio_loss: Option<f32>,
     /// The DAVE epoch's voice privacy code, thirty digits.
     privacy_code: Option<String>,
 }
@@ -77,8 +78,19 @@ impl CallStats {
         }
     }
 
-    pub fn set_loss(&mut self, percent: f32) {
-        self.loss = Some(percent);
+    pub fn set_loss(&mut self, percent: Option<f32>) {
+        self.loss = percent;
+    }
+
+    pub fn set_inbound_loss(&mut self, percent: Option<f32>) {
+        self.inbound_audio_loss = percent;
+    }
+
+    fn worst_loss(&self) -> Option<f32> {
+        self.loss
+            .into_iter()
+            .chain(self.inbound_audio_loss)
+            .reduce(f32::max)
     }
 
     pub fn set_privacy_code(&mut self, code: String) {
@@ -113,7 +125,7 @@ impl CallStats {
         let Some(last) = self.last().filter(|_| connected) else {
             return Quality::Unknown;
         };
-        let loss = self.loss.unwrap_or(0.);
+        let loss = self.worst_loss().unwrap_or(0.);
         if last > 500. || loss > 10. {
             Quality::Bad
         } else if last > 250. || loss > 5. {
@@ -172,12 +184,102 @@ fn short_hostname(endpoint: &str) -> &str {
 /// line and one 8px gap; its paragraph wraps to five lines in the measured popout.
 fn panel_height(code_known: bool, graph: bool) -> f32 {
     let privacy = if code_known { 291. } else { 251. };
-    // Stats 48, the paragraph 80, the rule 1, the buttons 32, the banner 24 and five 8px gaps.
-    let connection = 217. + if graph { GRAPH_BLOCK } else { 0. };
+    // Stats 64 (including the separate incoming audio row), the paragraph 80, the rule 1, the buttons 32, the banner 24 and five 8px gaps.
+    let connection = 233. + if graph { GRAPH_BLOCK } else { 0. };
     f32::max(privacy, connection)
 }
 
 const GRAPH_BLOCK: f32 = ping_graph::CONTAINER_HEIGHT + 16. + 18. + 8.;
+
+// The pinned connection panel has a phrase for outbound loss only.
+fn inbound_audio_label(locale: &str) -> &'static str {
+    match locale {
+        "tr" => "Gelen ses paketi kaybı",
+        "ru" => "Потеря входящих аудиопакетов",
+        "uk" => "Втрата вхідних аудіопакетів",
+        "vi" => "Mất gói âm thanh đến",
+        "de" => "Paketverlust bei Audioempfang",
+        "es-ES" | "es-419" => "Pérdida de paquetes de audio entrantes",
+        "fr" => "Perte de paquets audio entrants",
+        "it" => "Perdita pacchetti audio in entrata",
+        "pt-BR" => "Perda de pacotes de áudio recebidos",
+        "pl" => "Utrata przychodzących pakietów audio",
+        "nl" => "Inkomend audiopakketverlies",
+        "ja" => "受信音声パケット損失率",
+        "ko" => "수신 오디오 패킷 손실률",
+        "zh-CN" => "接收音频丢包率",
+        "zh-TW" => "接收音訊封包遺失率",
+        "sv-SE" => "Paketförlust för inkommande ljud",
+        "fi" => "Saapuvan äänen pakettihävikki",
+        "da" => "Pakketab for indgående lyd",
+        "no" => "Pakketap for innkommende lyd",
+        "cs" => "Ztráta příchozích zvukových paketů",
+        "hu" => "Bejövő hang csomagvesztése",
+        "ro" => "Pierderi de pachete audio primite",
+        "bg" => "Загуба на входящи аудиопакети",
+        "hr" => "Gubitak ulaznih audiopaketa",
+        "el" => "Απώλεια εισερχόμενων πακέτων ήχου",
+        "lt" => "Gaunamų garso paketų praradimas",
+        "id" => "Paket audio masuk yang hilang",
+        "th" => "อัตราการสูญเสียแพ็กเก็ตเสียงขาเข้า",
+        "hi" => "इनकमिंग ऑडियो पैकेट की हानि",
+        "he" => "אובדן חבילות שמע נכנסות",
+        "ar" => "فقدان حزم الصوت الواردة",
+        _ => "Inbound audio packet loss",
+    }
+}
+
+fn loss_value(percent: f32) -> String {
+    if percent > 0. && percent < 0.05 {
+        "<0.1".to_owned()
+    } else {
+        format!("{percent:.1}")
+    }
+}
+
+fn packet_loss_text(percent: Option<f32>, inbound: bool) -> (String, String) {
+    let mut label = String::new();
+    let mut value = String::new();
+    // Use the localized percent sign position and spacing, including Turkish's leading %.
+    for (part, tag) in dc_intl::format_runs(
+        "VIBJM+",
+        &[(
+            "outboundLossRate",
+            loss_value(percent.unwrap_or_default()).into(),
+        )],
+    ) {
+        if tag.as_deref() == Some("$b") {
+            value.push_str(&part);
+        } else {
+            label.push_str(&part);
+        }
+    }
+    if inbound {
+        label = format!("{}: ", inbound_audio_label(dc_intl::locale()));
+    }
+    if percent.is_none() {
+        value = "—".to_owned();
+    }
+    (label, value)
+}
+
+fn packet_loss_row(percent: Option<f32>, inbound: bool) -> gpui::Div {
+    let (mut text, value) = packet_loss_text(percent, inbound);
+    let start = text.len();
+    text.push_str(&value);
+    let end = text.len();
+    div()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(color("--text-default"))
+        .child(gpui::StyledText::new(text).with_highlights([(
+            start..end,
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight(600.)),
+                ..Default::default()
+            },
+        )]))
+}
 
 /// Splits an intl message around its `$link` run so any locale preserves link placement.
 fn split_link_message(key: &str, values: &dc_intl::Args<'_>) -> (String, String, String) {
@@ -359,6 +461,7 @@ pub(crate) enum Popout {
     Connection(Tab),
     Noise,
     Soundboard,
+    ManageStreams,
 }
 
 #[derive(Default)]
@@ -382,6 +485,7 @@ fn same_kind(a: Popout, b: Popout) -> bool {
         (Popout::Connection(_), Popout::Connection(_))
             | (Popout::Noise, Popout::Noise)
             | (Popout::Soundboard, Popout::Soundboard)
+            | (Popout::ManageStreams, Popout::ManageStreams)
     )
 }
 
@@ -404,6 +508,9 @@ impl Root {
         if let Some(open) = self.panel.popout.take() {
             self.panel.closed_at = Some((open, Instant::now()));
             self.panel.ping_hover_x = None;
+            if open == Popout::ManageStreams {
+                self.vv.quality_open = false;
+            }
             cx.notify();
         }
     }
@@ -434,19 +541,32 @@ impl Root {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<AnyElement> {
         if self.call.is_none() {
             self.panel.popout = None;
+            self.vv.quality_open = false;
         }
         if self.panel.popout == Some(Popout::Soundboard) && self.soundboard_disabled().is_some() {
             self.close_panel_popout(cx);
         }
-        let body = match self.panel.popout? {
+        if self.panel.popout == Some(Popout::ManageStreams)
+            && self.own_stream().is_none()
+            && self.watched_streams().is_empty()
+        {
+            self.close_panel_popout(cx);
+        }
+        let Some(popout) = self.panel.popout else {
+            return Vec::new();
+        };
+        let body = match popout {
             Popout::Connection(tab) => self.connection_popout(tab, window, cx),
             Popout::Noise => self.noise_popout(window, cx),
-            Popout::Soundboard => return self.soundboard_picker(window, cx),
+            Popout::Soundboard => {
+                return self.soundboard_picker(window, cx).into_iter().collect();
+            }
+            Popout::ManageStreams => return self.manage_streams_panel_menu(cx),
         };
-        Some(deferred(body).with_priority(3).into_any_element())
+        vec![deferred(body).with_priority(3).into_any_element()]
     }
 
     /// `popover_81IzEA` at the ping, 300 wide.
@@ -585,7 +705,7 @@ impl Root {
                             FontWeight(600.),
                         ))
                 };
-                let (before, link, after) = advice(stats.loss.is_some());
+                let (before, link, after) = advice(stats.worst_loss().is_some());
                 // Any state but `RTC_CONNECTED`: one `body-sm/normal` `text-muted` paragraph in place of the numbers.
                 let explanation = rtc_explanation(rtc_state).map(|(key, url)| {
                     let paragraph = div()
@@ -692,9 +812,8 @@ impl Root {
                                         stat("6iv2TF", "lastPing", format!("{last:.0}"))
                                     }),
                                 )
-                                .children(stats.loss.map(|loss| {
-                                    stat("VIBJM+", "outboundLossRate", format!("{loss:.1}"))
-                                })),
+                                .child(packet_loss_row(stats.loss, false))
+                                .child(packet_loss_row(stats.inbound_audio_loss, true)),
                         )
                         .child(
                             div()
@@ -981,7 +1100,7 @@ impl Root {
     }
 
     /// Harness only: the connection popout with a ping history (`pinggraph open | privacy | peer | solo | code |
-    /// rtcdebug | clear | points N | screenshot | long | host <endpoint> | state`). Nothing is sent.
+    /// rtcdebug | clear | points N | loss <out|none> <in|none> | screenshot | long | host <endpoint> | state`). Nothing is sent.
     #[cfg(feature = "capture")]
     pub(crate) fn script_ping_history(&mut self, args: &[&str], cx: &mut Context<Self>) -> String {
         match args {
@@ -1055,8 +1174,16 @@ impl Root {
         };
         let now = now_ms();
         let line = match args {
+            ["loss", outbound, inbound] => {
+                let sample = |s: &str| s.parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v));
+                call.stats.set_loss(sample(outbound));
+                call.stats.set_inbound_loss(sample(inbound));
+                format!("loss outbound={:?} inbound={:?}", call.stats.loss, call.stats.inbound_audio_loss)
+            }
             ["clear"] => {
                 call.stats.pings.clear();
+                call.stats.set_loss(None);
+                call.stats.set_inbound_loss(None);
                 "no pings".to_owned()
             }
             ["points", count] => {
@@ -1093,7 +1220,7 @@ impl Root {
                         .map_or(base, |(_, value)| *value);
                     call.stats.ping_at(now - 5_000. * (54 - n) as f64, value);
                 }
-                call.stats.set_loss(0.);
+                call.stats.set_loss(Some(0.));
                 format!("{} pings", call.stats.pings.len())
             }
             // More than the 199 kept, one a second.
@@ -1162,7 +1289,7 @@ impl Root {
                     frame.ticks.len()
                 )
             }
-            _ => "usage: pinggraph open | privacy | hover-ping <frac|clear> | peer | solo | dave N | code <30|sample> | rtcdebug open|close|section|localip | clear | points N | screenshot | long | host <endpoint> | state"
+            _ => "usage: pinggraph open | privacy | hover-ping <frac|clear> | peer | solo | dave N | code <30|sample> | rtcdebug open|close|section|localip | clear | points N | loss <out|none> <in|none> | screenshot | long | host <endpoint> | state"
                 .to_owned(),
         };
         cx.notify();
@@ -1378,7 +1505,7 @@ impl Root {
             .into_any_element()
     }
 
-    /// The panel's channel name goes to the call's channel.
+    /// The panel's channel name goes to the call's channel and scrolls the left channel list to it.
     pub(in crate::ui) fn panel_channel_clicked(
         &mut self,
         guild: Id,
@@ -1390,11 +1517,24 @@ impl Root {
             self.select_home(Some(channel));
         } else {
             self.open_voice_view(guild, channel, cx);
+            self.pending_sidebar_scroll_channel.set(Some(channel));
         }
     }
 
-    /// Share Your Screen, panel and bar: the Go Live picker; while our stream runs the click stops it (`Tv` of module
-    /// 596339).
+    /// Share Your Screen button in the bottom-left voice panel (`web.72656029554c0370.js @ 3318945`):
+    /// when streaming or watching streams, opens the `ManageStreamsMenu` popout anchored above the button instead of
+    /// stopping the stream immediately; otherwise opens the Go Live picker.
+    pub(super) fn voice_panel_screen_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.own_stream().is_some() || !self.watched_streams().is_empty() {
+            self.vv.quality_open = false;
+            self.toggle_panel_popout(Popout::ManageStreams, cx);
+        } else {
+            self.open_go_live(cx);
+        }
+    }
+
+    /// Share Your Screen, call bar split button and overlay quick action: the Go Live picker; while our stream runs
+    /// the click stops it.
     pub(super) fn voice_screen_clicked(&mut self, cx: &mut Context<Self>) {
         if self.own_stream().is_some() {
             self.stream_stop(cx);
@@ -1411,6 +1551,27 @@ impl Root {
     ) {
         self.open_activity_shelf(window, cx);
     }
+}
+
+/// Computes the target vertical scroll offset for bringing a channel row `[row_top, row_bottom]` into view in the
+/// left channel sidebar. Returns `None` if the row is already comfortably visible (above the floating user panel).
+pub(super) fn sidebar_channel_scroll_target(
+    row_top: f32,
+    row_bottom: f32,
+    scroll_y: f32,
+    view_h: f32,
+) -> Option<f32> {
+    if view_h <= 1. {
+        return None;
+    }
+    const TOP_PAD: f32 = 8.;
+    // The floating user panel overlaps the bottom 16px of the sidebar scroller.
+    const BOTTOM_PAD: f32 = 16.;
+    if row_top >= scroll_y + TOP_PAD && row_bottom <= scroll_y + view_h - BOTTOM_PAD {
+        return None;
+    }
+    let row_h = (row_bottom - row_top).max(0.);
+    Some((row_top - (view_h - row_h) * 0.5).max(0.))
 }
 
 /// Module 773262 (`StreamPrivacyCodeModal`): displays a Go Live stream's 30-digit DAVE MLS epoch
@@ -1782,8 +1943,8 @@ mod tests {
         assert_eq!(panel_height(false, false), 251.);
         assert_eq!(panel_height(true, false), 291.);
         // 217 of the Connection panel plus the 85 graph block, its 16 margin, the 18 host name and one 8 gap.
-        assert_eq!(panel_height(false, true), 344.);
-        assert_eq!(panel_height(true, true), 344.);
+        assert_eq!(panel_height(false, true), 360.);
+        assert_eq!(panel_height(true, true), 360.);
     }
 
     #[test]
@@ -1798,10 +1959,29 @@ mod tests {
         stats.ping(501.);
         assert_eq!(stats.quality(true), Quality::Bad);
         stats.ping(100.);
-        stats.set_loss(6.);
+        stats.set_loss(Some(6.));
         assert_eq!(stats.quality(true), Quality::Average);
-        stats.set_loss(11.);
+        stats.set_loss(Some(11.));
         assert_eq!(stats.quality(true), Quality::Bad);
+    }
+
+    #[test]
+    fn independent_voice_loss_rows_distinguish_silence_from_measured_delivery() {
+        let mut stats = CallStats::default();
+        stats.ping(71.);
+        stats.set_loss(Some(0.));
+        stats.set_inbound_loss(Some(28.2));
+        assert_eq!(stats.quality(true), Quality::Bad);
+        assert_eq!(packet_loss_text(stats.loss, false).1, "0.0%");
+        assert_eq!(packet_loss_text(stats.inbound_audio_loss, true).1, "28.2%");
+        stats.set_inbound_loss(None);
+        assert_eq!(stats.quality(true), Quality::Fine);
+        assert_eq!(packet_loss_text(stats.inbound_audio_loss, true).1, "—");
+        stats.set_loss(None);
+        assert_eq!(stats.worst_loss(), None);
+        assert_eq!(packet_loss_text(stats.loss, false).1, "—");
+        assert_eq!(loss_value(0.003), "<0.1");
+        assert_eq!(loss_value(13.25), "13.2");
     }
 
     #[test]
@@ -1875,5 +2055,29 @@ mod tests {
         for key in ["tjbJbf", "QogHld", "qODBkW", "cgBTyO", "OpuAlK", "t5VZ88"] {
             assert!(!dc_intl::t(key).is_empty(), "missing 773262 key {key}");
         }
+    }
+
+    #[test]
+    fn sidebar_scroll_target_centers_offscreen_voice_channel_and_skips_visible_one() {
+        // Off-screen below: scrolled to top, channel at y=1200..1234 in a 600px viewport -> centers around 917.
+        assert_eq!(
+            sidebar_channel_scroll_target(1200., 1234., 0., 600.),
+            Some(917.)
+        );
+        // Off-screen above: scrolled to 1000, channel near top at y=100..134 -> clamps to 0.
+        assert_eq!(
+            sidebar_channel_scroll_target(100., 134., 1000., 600.),
+            Some(0.)
+        );
+        // Already comfortably visible inside [scroll_y + 8, scroll_y + view_h - 16]: no scroll jump.
+        assert_eq!(
+            sidebar_channel_scroll_target(700., 734., 500., 600.),
+            None
+        );
+        // Partially covered by the bottom floating user panel (last 16px): scrolls to center it.
+        assert_eq!(
+            sidebar_channel_scroll_target(1060., 1094., 500., 600.),
+            Some(777.)
+        );
     }
 }

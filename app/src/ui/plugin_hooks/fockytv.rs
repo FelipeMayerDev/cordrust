@@ -119,6 +119,12 @@ impl Root {
             dc_voice::StreamSource::Screen(settings) => {
                 (settings.bitrate, settings.audio, settings.width, settings.height)
             }
+            dc_voice::StreamSource::Device(device) => (
+                device.settings.bitrate,
+                device.sound,
+                device.settings.width,
+                device.settings.height,
+            ),
             dc_voice::StreamSource::Synthetic {
                 bitrate,
                 width,

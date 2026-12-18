@@ -1,7 +1,7 @@
 //! Built-in plugins: Rust ports of Vencord and Equicord plugins. Not part of the pinned
 //! client. Each one is a switchable feature with its own settings, listed under the settings sidebar's Gravecord
 //! group (`ui/settings/mods.rs`). Every plugin is off until it is turned on, except the ones whose definition says
-//! otherwise, and the master switch on the Gravecord page turns them all off at once.
+//! otherwise, and the master switch on the Plugins page turns them all off at once.
 //!
 //! The behaviour follows the original plugins, read in `Vendicated/Vencord` (`src/plugins`) and `Equicord/Equicord`
 //! (`src/equicordplugins`), both GPL-3.0-or-later like gravecord. Each definition names the file it was read from.
@@ -25,6 +25,7 @@ pub(crate) mod equibop_stream_fixes;
 pub(crate) mod experiments;
 mod experiments_table;
 pub(crate) mod fockytv;
+pub(crate) mod fake_nitro;
 pub(crate) mod gif_maker;
 pub(crate) mod gif_provider;
 pub(crate) mod image_filename;
@@ -288,11 +289,20 @@ thread_local! {
     /// and per write to the plugins' storage. All of it is zero while the plugins are off; the tests and the
     /// `plugin effects` harness verb read it.
     static EFFECTS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    /// How many plugin gates answered yes on this thread (`acted`).
+    static ACTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a plugin's gate has let it act on this thread. The same number before and after a stretch of code
+/// means no plugin did anything in it.
+pub(crate) fn acted() -> u64 {
+    ACTED.get()
 }
 
 /// Counts one effect (see [`EFFECTS`]).
 /// Counted in tests and capture builds only; the shipped app has nothing to prove it to.
 pub(crate) fn note(what: &str) {
+    ACTED.set(ACTED.get().wrapping_add(1));
     if cfg!(any(test, feature = "capture")) {
         EFFECTS.with(|effects| {
             let mut effects = effects.borrow_mut();

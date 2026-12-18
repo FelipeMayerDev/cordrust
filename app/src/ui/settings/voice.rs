@@ -82,18 +82,16 @@ pub fn soundboard_volume() -> f32 {
 }
 
 /// `USER_SOUNDBOARD_SET_VOLUME`: keeps a volume (0 to 100) as the setting; the picker's own slider writes it too.
+/// The volume stays fractional, as `SoundboardStore` hands it to `updateSetting({volume})` (module 209932): a low
+/// slider position is a volume well under 1.
 pub fn set_soundboard_volume(volume: f32) {
-    storage::set(
-        SOUNDBOARD_VOLUME_STORED,
-        json!(volume.clamp(0., 100.).round()),
-    );
+    storage::set(SOUNDBOARD_VOLUME_STORED, json!(volume.clamp(0., 100.)));
 }
 
-/// What the slider writes (`w` of 792251 over its 0 to 100 position): whole-percent steps on the volume curve.
+/// What the slider writes: its whole-percent position (the 310592 slider's default `step` of 1) through `w` of
+/// module 792251, unrounded (158935 `aU`/`ak` `setValue`).
 fn soundboard_volume_at(fraction: f32) -> f32 {
-    slider_to_volume((fraction * 100.).round())
-        .round()
-        .clamp(0., 100.)
+    slider_to_volume((fraction * 100.).round()).clamp(0., 100.)
 }
 
 fn store_soundboard_volume(fraction: f32) {
@@ -108,12 +106,9 @@ pub fn soundmoji_volume() -> f32 {
     soundboard_volume_from(storage::get(SOUNDMOJI_VOLUME_STORED).as_ref())
 }
 
-/// Stores the soundmoji volume (0 to 100, whole-percent rounded) locally.
+/// Stores the soundmoji volume (0 to 100, fractional like `soundmojiVolume`'s `FloatValue`) locally.
 pub fn set_soundmoji_volume(volume: f32) {
-    storage::set(
-        SOUNDMOJI_VOLUME_STORED,
-        json!(volume.clamp(0., 100.).round()),
-    );
+    storage::set(SOUNDMOJI_VOLUME_STORED, json!(volume.clamp(0., 100.)));
 }
 
 fn store_soundmoji_volume(fraction: f32) {
@@ -403,7 +398,7 @@ fn push(effective: &Effective) {
     processing.set_threshold_db(effective.threshold);
     processing.set_auto_threshold(effective.auto_threshold);
     processing.set_advanced_voice_activity(effective.advanced_voice_activity);
-    processing.set_push_to_talk_held(false);
+    release_push_to_talk();
 }
 
 /// `Number.prototype.toFixed`: the sign kept apart and halves rounded away from zero.
@@ -659,6 +654,8 @@ pub(super) fn windows_code(key: &str) -> Option<u32> {
         "pageup" => "page up",
         "pagedown" => "page down",
         "delete" => "del",
+        "capslock" | "caps_lock" => "caps lock",
+        "numlock" | "num_lock" => "numpad clear",
         "menu" => "right meta",
         "!" => "1",
         "@" => "2",
@@ -689,6 +686,92 @@ pub(super) fn windows_code(key: &str) -> Option<u32> {
         .map(|(_, code)| *code)
 }
 
+/// Keys whose GPUI `Keystroke::key` string collides with a numpad virtual key (`VK_NUMPAD0..9`
+/// and `VK_MULTIPLY`..`VK_DIVIDE`); numpad codes come first so `VK_DECIMAL` wins over `.`/`,` too.
+fn numpad_candidates(key: &str) -> &'static [u32] {
+    match key {
+        "0" => &[96, 48],
+        "1" => &[97, 49],
+        "2" => &[98, 50],
+        "3" => &[99, 51],
+        "4" => &[100, 52],
+        "5" => &[101, 53],
+        "6" => &[102, 54],
+        "7" => &[103, 55],
+        "8" => &[104, 56],
+        "9" => &[105, 57],
+        "*" => &[106, 56],
+        "+" => &[107, 187],
+        "-" => &[109, 189],
+        "." => &[110, 190],
+        "," => &[110, 188],
+        "/" => &[111, 191],
+        _ => &[],
+    }
+}
+
+/// The most recent matching press was appended by voice_key_down.
+pub(super) fn held_key_code(key: &str, held: &[u32]) -> Option<u32> {
+    let candidates = numpad_candidates(key);
+    held.iter()
+        .rev()
+        .copied()
+        .find(|code| candidates.contains(code))
+        .or_else(|| windows_code(key))
+}
+
+pub(super) fn resolved_key_down(key: &str, held: &[u32]) -> Option<u32> {
+    let candidates = numpad_candidates(key);
+    if !candidates.is_empty()
+        && !cfg!(test)
+        && !storage::is_capture_run()
+        && let Some(code) = dc_hotkey::resolve_key_code(candidates, held, true)
+    {
+        return Some(code);
+    }
+    windows_code(key)
+}
+
+pub(super) fn resolved_key_up(key: &str, held: &[u32]) -> Option<u32> {
+    let candidates = numpad_candidates(key);
+    if !candidates.is_empty() {
+        #[cfg(windows)]
+        if !cfg!(test) && !storage::is_capture_run() {
+            // The queue may report that our only matching digit is still
+            // down. In that case this release belonged to another press.
+            return dc_hotkey::resolve_key_code(candidates, held, false);
+        }
+        if let Some(&code) = candidates.iter().find(|code| held.contains(code)) {
+            return Some(code);
+        }
+    }
+    windows_code(key)
+}
+
+pub(super) fn resolved_key_down_parts(key: &str, held: &[[u32; 2]]) -> Option<u32> {
+    if numpad_candidates(key).is_empty() {
+        return windows_code(key);
+    }
+    let codes: Vec<u32> = held
+        .iter()
+        .filter(|[kind, _]| *kind == KEYBOARD_KEY)
+        .map(|[_, code]| *code)
+        .collect();
+    resolved_key_down(key, &codes)
+}
+
+pub(super) fn resolved_key_up_parts(key: &str, held: &[[u32; 2]]) -> Option<u32> {
+    if numpad_candidates(key).is_empty() {
+        return windows_code(key);
+    }
+    let codes: Vec<u32> = held
+        .iter()
+        .filter(|[kind, _]| *kind == KEYBOARD_KEY)
+        .map(|[_, code]| *code)
+        .collect();
+    resolved_key_up(key, &codes)
+}
+
 /// Every key of a keybind is down. Mouse and gamepad parts cannot be held in the window, so they never are.
 pub(super) fn shortcut_down(shortcut: &[[u32; 3]], held: &[u32]) -> bool {
     !shortcut.is_empty()
@@ -696,6 +779,16 @@ pub(super) fn shortcut_down(shortcut: &[[u32; 3]], held: &[u32]) -> bool {
             matches!(*kind, KEYBOARD_KEY | KEYBOARD_MODIFIER_KEY)
                 && dc_hotkey::key_matches(*code, held)
         })
+}
+
+/// The system-wide hook saw the shortcut let go: its keys other than the modifiers leave the keys the window holds, so
+/// a key that went up where the window did not see it (another window of the client had the keys) does not keep
+/// holding the shortcut there. The modifiers stay, as gpui reports them as the set held.
+pub(super) fn forget_shortcut_keys(shortcut: &[[u32; 3]], held: &mut Vec<u32>) {
+    held.retain(|code| {
+        matches!(*code, 16..=18 | 91 | 92 | 160..=165)
+            || !shortcut.iter().any(|[_, part, _]| part == code)
+    });
 }
 
 /// The modifier keys down, as the codes of `ctrl`, `shift`, `alt` and `meta`.
@@ -866,7 +959,7 @@ pub(in crate::ui) struct VoiceState {
     device_scroll: gpui::ScrollHandle,
     devices: Devices,
     /// The Camera section: its select and Test Video.
-    pub(super) camera: super::voice_camera::CameraPage,
+    pub(in crate::ui) camera: super::voice_camera::CameraPage,
     page_shown: bool,
     /// The switches, slider and buttons that act on a call or the machine (`extra.rs`).
     extra: extra::Extra,
@@ -1381,19 +1474,17 @@ impl Root {
                 self.kb_sync_hooks();
             }
             self.voice.device_open = None;
-            let camera_dialog =
-                matches!(self.voice.extra.dialog, Some(extra::Dialog::PreviewCamera));
-            if !camera_dialog {
+            // The preview dialog owns the device and its picker independently
+            // of the settings page. Closing the dialog releases them.
+            if !matches!(self.voice.extra.dialog, Some(extra::Dialog::PreviewCamera)) {
                 self.voice.camera.open = false;
+                if (self.voice.camera.test.is_some() || self.voice.camera.call_preview)
+                    && self.dmc.incoming_preview.is_none()
+                {
+                    self.camera_test_stop(cx);
+                }
             }
             self.voice_sync_select_flag();
-            // The call dialog and the incoming-call card both preview outside this page.
-            if self.voice.camera.test.is_some()
-                && self.dmc.incoming_preview.is_none()
-                && !camera_dialog
-            {
-                self.camera_test_stop(cx);
-            }
             // A drag of the marked sliders of the other pages (text size, spacing, zoom...) is not the voice page's.
             if self
                 .voice
@@ -1551,7 +1642,6 @@ impl Root {
             self.voice_modifiers(keystroke.modifiers, cx);
         }
         let key = keystroke.key.as_str();
-        let code = windows_code(key);
         if self.voice.recording {
             // `esc` in a combo ends recording without saving it.
             if key == "escape" {
@@ -1560,7 +1650,7 @@ impl Root {
                 self.sync_ptt_hook();
                 self.kb_sync_hooks();
                 self.sync_mouse_record_tap();
-            } else if let Some(code) = code {
+            } else if let Some(code) = resolved_key_down_parts(key, &self.voice.recording_held) {
                 if self.has_modifier_record_tap() {
                     for modifier in current_mods {
                         self.record_part(KEYBOARD_KEY, modifier);
@@ -1571,7 +1661,7 @@ impl Root {
             cx.notify();
             return true;
         }
-        if let Some(code) = code
+        if let Some(code) = resolved_key_down(key, &self.voice.held)
             && !self.voice.held.contains(&code)
         {
             self.voice.held.push(code);
@@ -1588,8 +1678,12 @@ impl Root {
     ) {
         self.clips_key_up(keystroke, cx);
         self.kb_key_up(keystroke);
-        if let Some(code) = windows_code(&keystroke.key) {
+        if !self.voice.recording_held.is_empty()
+            && let Some(code) = resolved_key_up_parts(&keystroke.key, &self.voice.recording_held)
+        {
             self.release_recorded(KEYBOARD_KEY, code);
+        }
+        if let Some(code) = resolved_key_up(&keystroke.key, &self.voice.held) {
             self.voice.held.retain(|held| *held != code);
         }
         // Modifiers let go or switched with the key (their own change may never come).
@@ -1672,6 +1766,16 @@ impl Root {
         self.voice.stored.effective().push_to_talk
     }
 
+    /// The focused window handles push to talk even when the global hook is unavailable.
+    #[cfg(windows)]
+    pub(super) fn active_ptt_shortcut(&self) -> Option<&[[u32; 3]]> {
+        ((self.call.as_ref().is_some_and(|call| call.connected)
+            || self.voice.mic_test.is_some()
+            || self.clips_mic_active())
+            && self.kb_push_to_talk())
+        .then_some(self.voice.stored.shortcut.as_slice())
+    }
+
     /// The modifier keys down as the window last saw them.
     pub(in crate::ui) fn voice_modifiers_now(&self) -> Modifiers {
         self.voice.modifiers
@@ -1731,25 +1835,22 @@ impl Root {
         }
     }
 
-    /// Push to talk is held while every key of the keybind is down (in this window; the system-wide hook is
-    /// another task).
+    /// The window's own keys hold push to talk while every key of the shortcut is down in it. They report it whether
+    /// or not the system-wide hook runs, so the shortcut works in the focused window (a text field included, which
+    /// still gets the key as typing) even where the hook does not see it there; the hook's own report stays apart
+    /// ([`Talk`]), so neither lets go of a press the other holds.
     fn update_push_to_talk(&mut self) {
         if self.voice.recording {
-            set_push_to_talk_held(false);
+            release_push_to_talk();
             self.ptt_down = false;
-            self.sync_ptt_hook();
-            return;
-        }
-        // While the system-wide hook runs it reports the keybind itself, with the window's keys included.
-        if self.ptt_hook.is_some() {
             self.sync_ptt_hook();
             return;
         }
         let stored = &self.voice.stored;
         let held =
             stored.effective().push_to_talk && shortcut_down(&stored.shortcut, &self.voice.held);
-        set_push_to_talk_held(held);
-        self.ptt_held_changed(held);
+        set_push_to_talk_held(Talk::Window, held);
+        self.ptt_held_changed();
         self.sync_ptt_hook();
     }
 
@@ -1807,13 +1908,25 @@ impl Root {
         false
     }
 
-    /// The push to talk state changed (from the window's keys or the hook): its sound, inside a call.
-    pub(in crate::ui) fn ptt_held_changed(&mut self, held: bool) {
+    /// The system-wide hook reported the shortcut down or up (the held state is already set). Its up also ends the
+    /// window's hold of the shortcut ([`forget_shortcut_keys`]).
+    pub(in crate::ui) fn ptt_hook_changed(&mut self, held: bool) {
+        if !held {
+            forget_shortcut_keys(&self.voice.stored.shortcut, &mut self.voice.held);
+            set_push_to_talk_held(Talk::Window, false);
+        }
+        self.ptt_held_changed();
+    }
+
+    /// A source of push to talk changed (the window's keys, the hook or a keybind): the sound of the state all of
+    /// them make, inside a call.
+    pub(in crate::ui) fn ptt_held_changed(&mut self) {
         if self.voice.recording {
-            set_push_to_talk_held(false);
+            release_push_to_talk();
             self.ptt_down = false;
             return;
         }
+        let held = push_to_talk_held();
         if std::mem::replace(&mut self.ptt_down, held) == held || self.call.is_none() {
             return;
         }
@@ -1832,14 +1945,16 @@ impl Root {
         let wanted = !storage::is_capture_run()
             && !self.voice.recording
             && (self.call.as_ref().is_some_and(|call| call.connected)
-                || self.voice.mic_test.is_some())
+                || self.voice.mic_test.is_some()
+                || self.clips_mic_active())
             && stored.effective().push_to_talk
             && !stored.shortcut.is_empty();
         if !wanted {
             // Stopping lets go of push to talk (`on_change(false)`).
             if let Some(hook) = self.ptt_hook.take() {
                 hook.stop();
-                self.ptt_held_changed(false);
+                set_push_to_talk_held(Talk::Hook, false);
+                self.ptt_held_changed();
             }
             return;
         }
@@ -1856,7 +1971,7 @@ impl Root {
                     let updates = self.updates.clone();
                     let label = dc_intl::tr("Push to Talk");
                     match dc_hotkey::start_named("push-to-talk", label, shortcut, move |held| {
-                        set_push_to_talk_held(held);
+                        set_push_to_talk_held(Talk::Hook, held);
                         let _ = updates.send(crate::net::Update::PushToTalk(held));
                     }) {
                         Ok(hook) => {
@@ -1908,16 +2023,14 @@ impl Root {
         }
     }
 
-    /// The window lost the focus with no hook to see the keys: nothing may stay held.
+    /// The window lost the focus and will not see its keys go up: what it held lets go. A press the hook or a keybind
+    /// holds goes on until they see its release.
     pub(in crate::ui) fn release_push_to_talk_on_blur(&mut self) {
-        if self.ptt_hook.is_some() {
-            return;
-        }
         self.voice.held.clear();
         self.voice.held_modifiers.clear();
         self.voice.modifiers = Modifiers::default();
-        set_push_to_talk_held(false);
-        self.ptt_held_changed(false);
+        set_push_to_talk_held(Talk::Window, false);
+        self.ptt_held_changed();
     }
 
     // ----- rows -----
@@ -2138,9 +2251,7 @@ impl Root {
             INPUT_VOLUME => format!("{}%", to_fixed(fraction * 100., 0)),
             OUTPUT_VOLUME => format!("{}%", to_fixed((fraction * 200.).round(), 0)),
             RELEASE_DELAY => delay_bubble((fraction * 2000.).round()),
-            SOUNDBOARD_VOLUME | SOUNDMOJI_VOLUME => {
-                format!("{}%", to_fixed((fraction * 100.).round(), 0))
-            }
+            SOUNDBOARD_VOLUME | SOUNDMOJI_VOLUME => volume_bubble(fraction),
             SENSITIVITY => sensitivity_bubble(fraction * 100.),
             // The default `formatValue`: the position as a percentage.
             extra::ATTENUATION => format!("{}%", to_fixed(fraction * 100., 0)),
@@ -2149,6 +2260,25 @@ impl Root {
                 .map(|spec| (spec.format)(spec.value_at(fraction)))
                 .unwrap_or_default(),
         }
+    }
+
+    /// The soundmoji popout's Soundmoji Volume (456086 `J`): the same 310592 slider as the setting, from 0 to 100,
+    /// showing `M(volume)` and writing `w(position)` when let go (`onChangeEnd`).
+    pub(in crate::ui) fn soundmoji_volume_slider(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.slider(
+            SOUNDMOJI_VOLUME,
+            self.slider_fraction(SOUNDMOJI_VOLUME),
+            width,
+            color("--slider-track-background"),
+            color("--background-brand"),
+            None,
+            false,
+            cx,
+        )
     }
 
     /// A slider: the bar with its fill to the grabber, the grabber, and (for sensitivity) the live level darkening
@@ -2381,12 +2511,8 @@ impl Root {
             self.setting_choices
                 .insert(key, Choice::Number(spec.value_at(fraction)));
         }
-        // `asValueChanges`: the volumes follow the drag.
-        store_slider_volume(key, fraction);
-        if key == SOUNDBOARD_VOLUME {
-            self.soundboard_volume_moved();
-        } else if key == SOUNDMOJI_VOLUME {
-            self.soundmoji_volume_moved();
+        if follows_drag(key) {
+            store_slider_volume(key, fraction);
         }
         self.show_slider_bubble(key);
         cx.notify();
@@ -2409,11 +2535,8 @@ impl Root {
         let steps = slider_steps(key);
         let current = (self.slider_fraction(key) * steps).round();
         let fraction = ((current + direction as f32).clamp(0., steps)) / steps;
-        store_slider_volume(key, fraction);
-        if key == SOUNDBOARD_VOLUME {
-            self.soundboard_volume_moved();
-        } else if key == SOUNDMOJI_VOLUME {
-            self.soundmoji_volume_moved();
+        if follows_drag(key) {
+            store_slider_volume(key, fraction);
         }
         self.commit_slider(key, fraction);
         cx.notify();
@@ -2442,6 +2565,15 @@ impl Root {
                 self.commit_stream_attenuation(fraction);
                 self.apply_stream_attenuation();
             }
+            // 158935 `aU`/`ak` have no `asValueChanges`: `setValue` runs on `onChangeEnd`.
+            SOUNDBOARD_VOLUME => {
+                store_slider_volume(key, fraction);
+                self.soundboard_volume_moved();
+            }
+            SOUNDMOJI_VOLUME => {
+                store_slider_volume(key, fraction);
+                self.soundmoji_volume_moved();
+            }
             _ => {
                 if let Some(spec) = super::controls::spec(key) {
                     self.slider_committed(key, spec.value_at(fraction));
@@ -2451,7 +2583,8 @@ impl Root {
         }
     }
 
-    /// `onChangeEnd` / `onValueChange`: the delay and the sensitivity are written once, on release.
+    /// `onChangeEnd` / `onValueChange`: the delay, the sensitivity and the soundboard and soundmoji volumes are
+    /// written once, on release.
     fn end_slider_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.voice.drag.take() else {
             return;
@@ -3035,7 +3168,7 @@ impl Root {
                 this.voice.held.clear();
                 this.voice.held_modifiers.clear();
                 this.voice.modifiers = Modifiers::default();
-                set_push_to_talk_held(false);
+                release_push_to_talk();
                 this.ptt_down = false;
                 this.sync_ptt_hook();
                 this.kb_sync_hooks();
@@ -3104,7 +3237,18 @@ fn slider_steps(key: &str) -> f32 {
     }
 }
 
-/// The volume sliders write as they move; the others on release.
+/// Soundboard and Soundmoji Volume's bubble: the whole-percent position (158935 `onValueRender`, `${e.toFixed(0)}%`).
+fn volume_bubble(fraction: f32) -> String {
+    format!("{}%", to_fixed((fraction * 100.).round(), 0))
+}
+
+/// Whether a slider writes while it is dragged (`asValueChanges` in 158935: the input and output volumes); the
+/// others write once, when the drag ends.
+fn follows_drag(key: &str) -> bool {
+    matches!(key, INPUT_VOLUME | OUTPUT_VOLUME)
+}
+
+/// What a volume slider writes at a position.
 fn store_slider_volume(key: &str, fraction: f32) {
     match key {
         INPUT_VOLUME => {
@@ -3119,10 +3263,75 @@ fn store_slider_volume(key: &str, fraction: f32) {
     }
 }
 
-/// The app-level push to talk switch: held while the keybind is down (`PUSH_TO_TALK_STATE_CHANGE`). Called from key
-/// down and up in the window; a system-wide hook can call it too.
-pub(in crate::ui) fn set_push_to_talk_held(held: bool) {
-    dc_voice::prefs().processing.set_push_to_talk_held(held);
+/// What reports push to talk held: the system-wide hook of the Voice & Video shortcut, the focused window's keys
+/// against that shortcut, and the Push to Talk keybinds of the Keybinds page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum Talk {
+    Hook,
+    Window,
+    Keybind,
+}
+
+/// Push to talk is held while any source holds it, as `CC` of module 596339 keeps a set of the held keybinds and
+/// forces the input while the set is not empty (`setForceAudioInput(held.size > 0)` through module 140175). Each
+/// source only sets its own state, so the window's keys going up or down never let go of a press the hook or a
+/// keybind holds.
+#[derive(Debug, Default)]
+pub(in crate::ui) struct TalkSources {
+    held: std::sync::Mutex<[bool; 3]>,
+}
+
+impl TalkSources {
+    const fn new() -> Self {
+        Self {
+            held: std::sync::Mutex::new([false; 3]),
+        }
+    }
+
+    /// Sets one source and hands `apply` whether any source holds push to talk now, under the same lock so that
+    /// the hook's thread and the window's cannot apply in the reverse order of their changes.
+    fn set(&self, source: Talk, held: bool, apply: impl FnOnce(bool)) -> bool {
+        let mut sources = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        sources[source as usize] = held;
+        let any = sources.iter().any(|held| *held);
+        apply(any);
+        any
+    }
+
+    /// Every source lets go (a mode push, `t6` of module 754712 dispatching `PUSH_TO_TALK_STATE_CHANGE` false).
+    fn clear(&self, apply: impl FnOnce(bool)) {
+        let mut sources = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        *sources = [false; 3];
+        apply(false);
+    }
+
+    fn any(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|held| *held)
+    }
+}
+
+static TALK: TalkSources = TalkSources::new();
+
+/// The app-level push to talk switch (`PUSH_TO_TALK_STATE_CHANGE`): `source` holds it or lets go, and the engine is
+/// held while any source holds it. Returns whether push to talk is held now.
+pub(in crate::ui) fn set_push_to_talk_held(source: Talk, held: bool) -> bool {
+    TALK.set(source, held, |any| {
+        dc_voice::prefs().processing.set_push_to_talk_held(any);
+    })
+}
+
+/// Every source lets go of push to talk.
+pub(in crate::ui) fn release_push_to_talk() {
+    TALK.clear(|_| dc_voice::prefs().processing.set_push_to_talk_held(false));
+}
+
+/// Whether any source holds push to talk.
+pub(in crate::ui) fn push_to_talk_held() -> bool {
+    TALK.any()
 }
 
 impl Root {
@@ -3142,6 +3351,137 @@ impl Root {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "capture")]
+    #[test]
+    fn the_preview_dialog_keeps_its_picture_and_picker_until_it_closes() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    assert!(!root.voice_page_visible());
+                    root.voice.extra.dialog = Some(extra::Dialog::PreviewCamera);
+                    root.camera_test_synthetic(cx);
+                    root.voice.camera.open = true;
+                    for _ in 0..3 {
+                        root.sync_voice_page(cx);
+                        assert!(root.camera_test_image().is_some());
+                        assert!(root.voice.camera.open);
+                    }
+                    assert!(root.voice_dialog_close(cx));
+                    root.sync_voice_page(cx);
+                    assert!(!root.voice.camera.open);
+                    assert!(root.camera_test_image().is_none());
+                    // A settings test without a visible owner still stops.
+                    root.camera_test_synthetic(cx);
+                    root.sync_voice_page(cx);
+                    assert!(root.camera_test_image().is_none());
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// Drives one [`TalkSources`] and returns what the engine was last told.
+    fn talk(sources: &TalkSources, engine: &mut bool, source: Talk, held: bool) -> bool {
+        sources.set(source, held, |any| *engine = any)
+    }
+
+    /// V held as the Voice & Video shortcut in the focused window, with the composer focused: the hook reports the
+    /// down first, then every key edge the window sees (V's own down, other keys typed meanwhile) reports the
+    /// window's view. Push to talk stays held until both have let go.
+    #[test]
+    fn a_window_key_edge_never_lets_go_of_what_the_hook_holds() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        assert!(talk(&sources, &mut engine, Talk::Hook, true));
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(
+            engine,
+            "a window edge without the shortcut down keeps the hook's press"
+        );
+        assert!(talk(&sources, &mut engine, Talk::Window, true));
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(
+            engine,
+            "the window's up alone does not end the hook's press"
+        );
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(!engine);
+    }
+
+    /// The hook's up takes the shortcut's keys out of what the window holds, so a V that went up out of the window's
+    /// sight cannot hold push to talk again at the next key the window sees; held modifiers and other keys stay.
+    #[test]
+    fn the_hook_letting_go_ends_the_window_hold_of_the_shortcut() {
+        const V: u32 = 86;
+        let shortcut = [[KEYBOARD_KEY, V, WINDOWS]];
+        let mut held = vec![V, 65];
+        forget_shortcut_keys(&shortcut, &mut held);
+        assert_eq!(held, vec![65]);
+        assert!(!shortcut_down(&shortcut, &held));
+        let ctrl_v = [[KEYBOARD_KEY, 162, WINDOWS], [KEYBOARD_KEY, V, WINDOWS]];
+        let mut held = vec![162, V];
+        forget_shortcut_keys(&ctrl_v, &mut held);
+        assert_eq!(held, vec![162]);
+    }
+
+    /// A hook that never reports the key in the focused window: the window's keys alone hold and release.
+    #[test]
+    fn the_window_alone_holds_and_releases_when_the_hook_is_silent() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        assert!(talk(&sources, &mut engine, Talk::Window, true));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Window, false));
+        assert!(!engine);
+    }
+
+    /// Losing the focus lets go of the window's view only: the hook still sees the keys and ends its press itself.
+    #[test]
+    fn blur_keeps_a_press_the_hook_holds() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        talk(&sources, &mut engine, Talk::Hook, true);
+        talk(&sources, &mut engine, Talk::Window, true);
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+    }
+
+    /// A Push to Talk keybind of the Keybinds page held while the window reports the Voice & Video shortcut up:
+    /// the keybind's press goes on (`CC` of module 596339 keeps it in its held set).
+    #[test]
+    fn a_keybind_press_survives_the_window_shortcut_going_up() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        talk(&sources, &mut engine, Talk::Keybind, true);
+        assert!(talk(&sources, &mut engine, Talk::Window, false));
+        assert!(talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(engine);
+        assert!(!talk(&sources, &mut engine, Talk::Keybind, false));
+        assert!(!engine);
+    }
+
+    /// A mode push lets go of every source; a source going up afterwards does not bring the others back.
+    #[test]
+    fn a_mode_push_lets_go_of_every_source() {
+        let sources = TalkSources::new();
+        let mut engine = false;
+        for source in [Talk::Hook, Talk::Window, Talk::Keybind] {
+            talk(&sources, &mut engine, source, true);
+        }
+        sources.clear(|any| engine = any);
+        assert!(!engine);
+        assert!(!sources.any());
+        assert!(!talk(&sources, &mut engine, Talk::Hook, false));
+        assert!(!engine);
+    }
+
     /// 754712 `e7` over the stored values: Custom shows them, the presets force theirs and keep the rest.
     #[test]
     fn the_soundboard_volume_reads_and_maps_like_the_setting() {
@@ -3155,15 +3495,62 @@ mod tests {
         // The slider's ends and the curve: position 50 is a volume of 2.8-th power of one half.
         assert_eq!(soundboard_volume_at(0.), 0.);
         assert_eq!(soundboard_volume_at(1.), 100.);
-        assert_eq!(soundboard_volume_at(0.5), (0.5f32.powf(2.8) * 100.).round());
-        // Position and volume round trip within a step.
-        for position in [40., 75., 100.] {
-            let volume = soundboard_volume_at(position / 100.);
-            assert!(
-                (volume_to_slider(volume) - position).abs() < 2.5,
-                "{position}"
-            );
+        assert!((soundboard_volume_at(0.5) - 0.5f32.powf(2.8) * 100.).abs() < 1e-4);
+    }
+
+    /// Only the input and output volumes follow the drag (158935 `on`/`oi` `asValueChanges`); Soundboard and
+    /// Soundmoji Volume write once the grabber is let go (`aU`/`ak`: `setValue` on `onChangeEnd`).
+    #[test]
+    fn soundboard_and_soundmoji_volume_write_when_the_drag_ends() {
+        assert!(follows_drag(INPUT_VOLUME));
+        assert!(follows_drag(OUTPUT_VOLUME));
+        for key in [
+            SOUNDBOARD_VOLUME,
+            SOUNDMOJI_VOLUME,
+            RELEASE_DELAY,
+            SENSITIVITY,
+        ] {
+            assert!(!follows_drag(key), "{key}");
         }
+    }
+
+    /// 792251 `w` as the bundle runs it, in doubles: what 158935 `aU`/`ak` persist for a slider position.
+    fn official_volume_at(position: u32) -> f64 {
+        if position == 0 {
+            return 0.;
+        }
+        (f64::from(position) / 100.).powf(2.8) * 100.
+    }
+
+    /// Every whole percent from 0 to 100 can be set: the stored volume is the bundle's (the account keeps a float32
+    /// either way), and it reads back as the same position and bubble. Rounding the volume to a whole number once
+    /// sent positions 1 to 15 to 0 and 16 to 22 to 19.
+    #[test]
+    fn every_soundboard_and_soundmoji_percent_is_reachable() {
+        for position in 0..=100u32 {
+            let fraction = position as f32 / 100.;
+            let stored = soundboard_volume_at(fraction);
+            let official = official_volume_at(position) as f32;
+            assert!(
+                (stored - official).abs() <= official * 1e-5,
+                "{position}: stored {stored}, official {official}"
+            );
+            let back = volume_to_slider(stored);
+            assert_eq!(
+                back.round() as u32,
+                position,
+                "{position} came back as {back}"
+            );
+            // The stored value survives storage.json (JSON doubles) and the settings proto (a float32).
+            let file: serde_json::Value = serde_json::from_str(&json!(stored).to_string()).unwrap();
+            assert_eq!(soundboard_volume_from(Some(&file)), stored);
+            let shown =
+                (volume_to_slider(soundboard_volume_from(Some(&file))) / 100.).clamp(0., 1.);
+            assert_eq!(volume_bubble(shown), format!("{position}%"));
+        }
+        // A volume set to 10% in the official client (`w(10)`, about 0.158) stays 10% here.
+        let synced = official_volume_at(10) as f32;
+        assert_eq!(volume_to_slider(synced).round(), 10.);
     }
 
     /// What the slider stores reads back as the same volume (the file is JSON; the test leaves the user's storage alone).
@@ -3399,6 +3786,33 @@ mod tests {
         ]));
     }
 
+    #[test]
+    fn numpad_and_main_keys_stay_distinct_and_release_matching_held_code() {
+        assert_eq!(shortcut_text(&[[KEYBOARD_KEY, 99, WINDOWS]]), "NUMPAD 3");
+        assert_eq!(shortcut_text(&[[KEYBOARD_KEY, 51, WINDOWS]]), "3");
+        assert!(!shortcut_down(&[[KEYBOARD_KEY, 99, WINDOWS]], &[51]));
+        assert!(shortcut_down(&[[KEYBOARD_KEY, 99, WINDOWS]], &[99]));
+        assert!(!shortcut_down(&[[KEYBOARD_KEY, 51, WINDOWS]], &[99]));
+
+        for (digit, numpad_vk, main_vk) in [("0", 96, 48), ("3", 99, 51), ("9", 105, 57)] {
+            assert_eq!(resolved_key_up(digit, &[numpad_vk]), Some(numpad_vk));
+            assert_eq!(resolved_key_up(digit, &[main_vk]), Some(main_vk));
+            assert_eq!(resolved_key_up(digit, &[]), Some(main_vk));
+        }
+        for (sym, numpad_vk, main_vk) in [
+            ("*", 106, 56),
+            ("+", 107, 187),
+            ("-", 109, 189),
+            (".", 110, 190),
+            (",", 110, 188),
+            ("/", 111, 191),
+        ] {
+            assert_eq!(resolved_key_up(sym, &[numpad_vk]), Some(numpad_vk));
+            assert_eq!(resolved_key_up(sym, &[main_vk]), Some(main_vk));
+        }
+        assert_eq!(windows_code("numlock"), Some(144));
+    }
+
     /// Reduce Room Echo is off on a first start (nothing stored), and a choice survives a save and a load; the
     /// processors get the stored value under Custom and never under the presets.
     #[test]
@@ -3582,5 +3996,21 @@ mod tests {
             reloaded.shortcut,
             vec![[KEYBOARD_KEY, 160, WINDOWS], [KEYBOARD_KEY, 161, WINDOWS]]
         );
+    }
+
+    #[test]
+    fn caps_lock_records_from_raw_tap_and_maps_key_name() {
+        assert_eq!(windows_code("caps lock"), Some(20));
+        assert_eq!(windows_code("capslock"), Some(20));
+        assert_eq!(windows_code("caps_lock"), Some(20));
+
+        let mut voice = VoiceState::restore();
+        voice.recording = true;
+        assert_eq!(voice.apply_raw_modifier(20, true), (true, false));
+        assert_eq!(voice.stored.shortcut, vec![[KEYBOARD_KEY, 20, WINDOWS]]);
+        assert_eq!(shortcut_text(&voice.stored.shortcut), "CAPS LOCK");
+        assert!(voice.recording);
+        assert_eq!(voice.apply_raw_modifier(20, false), (false, true));
+        assert!(!voice.recording);
     }
 }

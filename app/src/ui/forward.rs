@@ -291,6 +291,16 @@ impl Forward {
     }
 }
 
+/// The message box's padding above and under its text, which is 22px a line in a 38px box.
+const NOTE_PADDING: f32 = 8.;
+
+/// The optional message: `.messageInput_yLOKc6` grows with the text to 88px, then scrolls.
+fn note_editor(cx: &mut Context<Editor>) -> Editor {
+    let mut editor = Editor::new(editor_style(), cx);
+    editor.set_max_height(px(88. - 2. * NOTE_PADDING));
+    editor
+}
+
 impl Root {
     pub(super) fn open_forward(
         &mut self,
@@ -342,10 +352,11 @@ impl Root {
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_placeholder("Search".to_owned());
+            editor.set_reports_all_edits(true);
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder("Add an optional message...".to_owned());
             editor
         });
@@ -408,12 +419,13 @@ impl Root {
             );
         }
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("5h0QOP").to_owned());
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder(dc_intl::t("ZroO3G").to_owned());
             editor
         });
@@ -470,12 +482,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let search = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = Editor::search(editor_style(), cx);
+            editor.set_keeps_text(true);
             editor.set_placeholder(dc_intl::t("5h0QOP").to_owned());
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder(dc_intl::t("ZroO3G").to_owned());
             editor
         });
@@ -559,10 +572,11 @@ impl Root {
         let search = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_placeholder("Search".to_owned());
+            editor.set_reports_all_edits(true);
             editor
         });
         let note = cx.new(|cx| {
-            let mut editor = Editor::new(editor_style(), cx);
+            let mut editor = note_editor(cx);
             editor.set_placeholder("Add an optional message...".to_owned());
             editor
         });
@@ -763,7 +777,7 @@ impl Root {
         out
     }
 
-    fn toggle_destination(&mut self, destination: Destination) {
+    fn toggle_destination(&mut self, destination: Destination, cx: &mut Context<Self>) {
         let Some(forward) = self.forward.as_mut() else {
             return;
         };
@@ -780,6 +794,11 @@ impl Root {
             forward.selected.remove(index);
         } else if forward.selected.len() < max_dest {
             forward.selected.insert(0, destination);
+            if !forward.query.is_empty() {
+                forward.query.clear();
+                forward.search.update(cx, |ed, _| ed.set_text(""));
+                forward.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
         }
     }
 
@@ -788,10 +807,19 @@ impl Root {
             return;
         };
         if forward.selected.is_empty() {
+            if let Some(submitted) = note.filter(|s| !s.is_empty()) {
+                forward.note.update(cx, |ed, _| {
+                    if ed.text().is_empty() {
+                        ed.set_text(&submitted);
+                    }
+                });
+            }
             self.forward = Some(forward);
             return;
         }
-        let note = note.unwrap_or_else(|| forward.note.read(cx).text().trim().to_owned());
+        let note = note
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| forward.note.read(cx).text().trim().to_owned());
         if !forward.clips.is_empty() {
             // `customSendHandler` of module 243258 + 829903: export and upload clip(s) to each destination.
             let channels: Vec<Id> = forward.selected.iter().map(|d| d.channel()).collect();
@@ -1022,7 +1050,10 @@ impl Root {
                         .stores
                         .guilds
                         .iter()
-                        .find(|guild| guild.channels.iter().any(|known| known.id == *channel))
+                        .find(|guild| {
+                            guild.channels.iter().any(|known| known.id == *channel)
+                                || guild.threads.iter().any(|known| known.id == *channel)
+                        })
                         .map(|guild| guild.id);
                     if let Some(guild) = guild {
                         self.select(guild, Some(*channel));
@@ -1225,7 +1256,7 @@ impl Root {
             .items_center()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.forward_blocked(destination).is_none() {
-                    this.toggle_destination(destination);
+                    this.toggle_destination(destination, cx);
                 }
                 cx.notify();
             }))
@@ -1354,7 +1385,12 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .children(pic.map(|p| img(p).size_full().object_fit(gpui::ObjectFit::Cover)))
+                    .children(pic.map(|p| {
+                        img(p)
+                            .size_full()
+                            .rounded(px(if single_sku { 8. } else { 6. }))
+                            .object_fit(gpui::ObjectFit::Cover)
+                    }))
                     .when(
                         item.image_url
                             .as_deref()
@@ -1496,6 +1532,7 @@ impl Root {
                         img(im)
                             .max_w(px(400.))
                             .max_h(px(250.))
+                            .rounded(px(7.))
                             .object_fit(gpui::ObjectFit::Contain)
                             .into_any_element()
                     } else {
@@ -1643,6 +1680,7 @@ impl Root {
         };
         let full = count >= max_dest;
         let search_focused = forward.search.read(cx).focus_handle(cx).is_focused(window);
+        let note_focused = forward.note.read(cx).focus_handle(cx).is_focused(window);
         // `size-md` (design/dom/modals/forward-*): at most 800 tall (`max-height: min(800px, 100%)`), the list filling
         // it, 56px of the window kept above and below; 480 wide, or the window less 24px each side when narrower.
         let height = (f32::from(window.viewport_size().height) - 112.).clamp(300., 800.);
@@ -1993,22 +2031,45 @@ impl Root {
                     .when(forward.moment.is_some(), |d| d.justify_end())
                     .gap(px(8.))
                     .when(forward.moment.is_none(), |d| {
+                        let note_entity = forward.note.clone();
                         d.child(
                             div()
+                                .id("forward-note-box")
                                 .flex_1()
-                                .h(px(40.))
+                                .min_w(px(0.))
+                                .min_h(px(40.))
                                 .rounded(px(8.))
                                 .border_1()
-                                .border_color(color("--border-normal"))
+                                .border_color(if note_focused {
+                                    color("--input-border-active")
+                                } else {
+                                    color("--input-border-default")
+                                })
+                                .rule(crate::ui::motion::Rule::TextField)
                                 .bg(color("--input-background-default"))
                                 .pl(px(16.))
                                 .pr(px(12.))
                                 .flex()
-                                .items_center()
-                                .child(div().flex_1().min_w(px(0.)).child(forward.note.clone()))
+                                .items_start()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |_, _, window, cx| {
+                                        window.focus(&note_entity.read(cx).focus_handle(cx), cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .py(px(NOTE_PADDING))
+                                        .child(forward.note.clone()),
+                                )
                                 .child(
                                     div()
                                         .id("forward-emoji")
+                                        .mt(px(3.))
+                                        .flex_none()
                                         .size(px(32.))
                                         .flex()
                                         .items_center()
@@ -2289,6 +2350,7 @@ impl Root {
                     .child(match thumb {
                         Some(pic) => img(pic)
                             .size_full()
+                            .rounded(px(7.))
                             .object_fit(gpui::ObjectFit::Cover)
                             .into_any_element(),
                         None => icon("activity_rocket", 22., "--icon-subtle").into_any_element(),

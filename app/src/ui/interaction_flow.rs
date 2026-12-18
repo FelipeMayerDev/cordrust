@@ -144,12 +144,29 @@ pub(super) fn component_body(
     body
 }
 
+/// The message `id` among those of `channels`, in order: the open channel, then the thread open in the side panel.
+fn find_message(
+    messages: &std::collections::HashMap<Id, Vec<Message>>,
+    channels: impl IntoIterator<Item = Id>,
+    id: Id,
+) -> Option<&Message> {
+    channels
+        .into_iter()
+        .filter_map(|channel| messages.get(&channel))
+        .find_map(|list| list.iter().find(|known| known.id == id))
+}
+
 impl Root {
+    /// A message whose components can be used: in the open channel or in the thread of the side panel, where the
+    /// official client's buttons and selects work as well.
     fn message_by_id(&self, id: Id) -> Option<Message> {
-        self.channel
-            .and_then(|channel| self.stores.messages.get(&channel))
-            .and_then(|messages| messages.iter().find(|known| known.id == id))
-            .cloned()
+        let side = self.thread_side.as_ref().map(|side| side.channel);
+        find_message(
+            &self.stores.messages,
+            self.channel.into_iter().chain(side),
+            id,
+        )
+        .cloned()
     }
 
     /// The press of a button that is not a link.
@@ -332,9 +349,26 @@ impl Root {
                     .and_then(|id| id.parse::<Id>().ok())
                 {
                     self.invalidate_command_index(Some(guild), None, None);
-                    if self.guild == Some(guild) && self.slash.list.is_some() {
+                    if self.guild == Some(guild)
+                        && (self.slash.list.is_some() || self.slash.launcher.is_some())
+                    {
                         self.request_command_index();
                     }
+                    self.refresh_command_mentions();
+                }
+            }
+            "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => {
+                // Module 264322 `Q`: user-installed app added, updated, or removed.
+                self.invalidate_user_command_index();
+                if self.slash.list.is_some() || self.slash.launcher.is_some() {
+                    self.request_user_command_index();
+                }
+                self.refresh_command_mentions();
+                cx.notify();
+            }
+            "CHANNEL_DELETE" => {
+                if let Some(channel) = data["id"].as_str().and_then(|id| id.parse::<Id>().ok()) {
+                    self.invalidate_command_index(None, Some(channel), None);
                 }
             }
             "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => {
@@ -378,7 +412,7 @@ impl Root {
         } else {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::new(super::editor_style(), cx);
-                editor.set_single_line(true);
+                editor.set_scrolling_single_line();
                 editor.set_reports_all_edits(true);
                 editor
             });
@@ -629,6 +663,24 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_in_the_side_panel_thread_is_found_for_its_components() {
+        let message = |id: &str, channel: &str| {
+            Message::from_value(&json!({"id": id, "channel_id": channel, "content": "x",
+                "timestamp": "2026-12-08T17:00:00+00:00", "author": {"id": "9", "username": "bot"}}))
+            .unwrap()
+        };
+        let messages = std::collections::HashMap::from([
+            (1, vec![message("10", "1")]),
+            (2, vec![message("20", "2")]),
+        ]);
+        // The open channel's message, and the side panel thread's one.
+        assert_eq!(find_message(&messages, [1, 2], 10).map(|m| m.id), Some(10));
+        assert_eq!(find_message(&messages, [1, 2], 20).map(|m| m.id), Some(20));
+        // With no thread in the side panel, only the open channel's messages are searched.
+        assert_eq!(find_message(&messages, [1], 20).map(|m| m.id), None);
+    }
 
     #[test]
     fn classify_interaction_error_extracts_form_errors_and_bad_version_flags() {

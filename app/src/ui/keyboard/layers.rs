@@ -46,6 +46,7 @@ pub(in crate::ui) enum Layer {
     EmojiPopout,
     StickerPopout,
     RolePopout,
+    CommandPopout,
     HeaderPopout,
     VoicePanelPopout,
     Soundboard,
@@ -89,6 +90,7 @@ pub(in crate::ui) const ALL: &[Layer] = &[
     Layer::EmojiPopout,
     Layer::StickerPopout,
     Layer::RolePopout,
+    Layer::CommandPopout,
     Layer::HeaderPopout,
     Layer::VoicePanelPopout,
     Layer::Soundboard,
@@ -131,6 +133,7 @@ impl Layer {
             | Layer::EmojiPopout
             | Layer::StickerPopout
             | Layer::RolePopout
+            | Layer::CommandPopout
             | Layer::HeaderPopout
             | Layer::VoicePanelPopout
             | Layer::Soundboard
@@ -156,6 +159,7 @@ impl Layer {
 const ESCAPE_HERE: &[Layer] = &[
     Layer::AddGame,
     Layer::SettingsSelect,
+    Layer::CommandPopout,
     Layer::HeaderPopout,
     Layer::VoicePanelPopout,
     Layer::Soundboard,
@@ -182,7 +186,7 @@ const ESCAPE_HERE: &[Layer] = &[
 pub(in crate::ui) fn is_popout(layer: Layer) -> bool {
     matches!(
         layer,
-        Layer::RolePopout | Layer::Profile | Layer::RolePicker
+        Layer::RolePopout | Layer::CommandPopout | Layer::Profile | Layer::RolePicker
     )
 }
 
@@ -238,7 +242,7 @@ impl Links {
         self.cards.borrow_mut().remove(&layer);
     }
 
-    fn card(&self, layer: Layer) -> Option<Bounds<Pixels>> {
+    pub(in crate::ui) fn card(&self, layer: Layer) -> Option<Bounds<Pixels>> {
         self.cards.borrow().get(&layer).copied()
     }
 }
@@ -332,6 +336,7 @@ impl Root {
             Layer::EmojiPopout => self.emoji_popout.is_some(),
             Layer::StickerPopout => self.sticker_popout.is_some(),
             Layer::RolePopout => self.role_popout.is_some(),
+            Layer::CommandPopout => self.command_popout.is_some(),
             Layer::HeaderPopout => self.header_popout.is_some(),
             Layer::VoicePanelPopout => matches!(
                 self.panel.popout,
@@ -392,14 +397,17 @@ impl Root {
             Layer::ForumMenu => {
                 self.close_forum_menu();
             }
+            // Escape and presses that close a chain reach the activity popout as its `onRequestClose`, which only a
+            // popout shown in keyboard mode obeys (289287).
             Layer::InventoryPopout => {
-                self.close_inventory_popout();
+                self.request_close_inventory_popout(cx);
             }
             Layer::AddGame => self.close_add_popout(cx),
             Layer::SettingsSelect => self.close_settings_selects(),
             Layer::EmojiPopout => self.close_emoji_popout(cx),
             Layer::StickerPopout => self.close_sticker_popout(cx),
             Layer::RolePopout => self.close_role_popout(cx),
+            Layer::CommandPopout => self.close_command_popout(cx),
             Layer::HeaderPopout => self.close_header_popout(cx),
             Layer::VoicePanelPopout => self.close_panel_popout(cx),
             Layer::Soundboard => {
@@ -438,6 +446,7 @@ impl Root {
             match child {
                 Layer::Profile => self.profile = None,
                 Layer::RolePopout => self.role_popout = None,
+                Layer::CommandPopout => self.command_popout = None,
                 Layer::RolePicker => self.role_picker = None,
                 _ => {}
             }
@@ -474,6 +483,7 @@ impl Root {
         self.close_all_context_menus();
         for layer in [
             Layer::RolePopout,
+            Layer::CommandPopout,
             Layer::Profile,
             Layer::RolePicker,
             Layer::ProfileMenu,
@@ -517,6 +527,7 @@ impl Root {
         match layer {
             Layer::Profile => self.profile.as_ref().map(|popout| popout.anchor),
             Layer::RolePopout => self.role_popout_anchor(),
+            Layer::CommandPopout => self.command_popout_anchor(),
             _ => None,
         }
     }
@@ -652,6 +663,7 @@ impl Root {
             self.hovered = None;
             self.hovered_rail_dm = None;
             self.hovered_nameplate = None;
+            self.hovered_group_member = None;
             self.account_panel_hovered = false;
             self.group_header_hover = false;
             self.hovered_welcome = false;
@@ -758,6 +770,11 @@ impl Root {
     /// Window focus loss (`blur` / Alt-Tab): dismiss transient menus, tooltips, and dropdowns so none stay stuck open.
     pub(in crate::ui) fn dismiss_transient_on_blur(&mut self, cx: &mut Context<Self>) {
         self.dismiss_route_layers(cx);
+        self.dismiss_tips_on_blur();
+        self.call_cameras.cancel();
+        self.av_errors.dismiss();
+        // A release over the next application won't come back to this window.
+        self.selection.borrow_mut().end();
         self.guild_menu = false;
         self.profile_menu = None;
         self.audio_menu = None;
@@ -833,7 +850,7 @@ mod tests {
         }
         // `kind`'s match is exhaustive, so a variant left out of `ALL` is the only way to forget one: this is the
         // number of variants.
-        assert_eq!(ALL.len(), 36);
+        assert_eq!(ALL.len(), 37);
     }
 
     #[test]

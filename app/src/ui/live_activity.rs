@@ -425,7 +425,7 @@ impl Root {
         let activities: Vec<&Value> = self
             .live_users()
             .into_iter()
-            .filter_map(|user| self.stores.presence.get(user, self.guild))
+            .filter_map(|user| card_presence(&self.stores.presence, user))
             .flat_map(|presence| presence.visible_activities())
             .collect();
         if activities
@@ -452,6 +452,17 @@ impl Root {
 }
 
 const LIVE_BATCH_CHUNK: usize = 20;
+
+/// The presence a profile's Activity cards read: `getActivities(userId)` of module 758873 (behind the profile
+/// Activity section, 646986), which passes no guild even when the profile has one. That is the most recently
+/// updated presence over every scope (290863 `y`); a guild's own entry only changes while that guild sends updates
+/// for the member, so reading it alone can keep showing a track that already ended.
+pub(super) fn card_presence(
+    presence: &dc_state::presence::PresenceStore,
+    user: Id,
+) -> Option<&dc_state::presence::Presence> {
+    presence.get(user, None)
+}
 
 pub(super) fn batch_query_route(base: &str, param: &str, ids: &[String]) -> String {
     let mut route = String::from(base);
@@ -548,7 +559,7 @@ impl Root {
             if self.is_blocked(user) || self.stores.is_ignored(user) {
                 continue;
             }
-            let Some(presence) = self.stores.presence.get(user, self.guild) else {
+            let Some(presence) = card_presence(&self.stores.presence, user) else {
                 continue;
             };
             for activity in presence.visible_activities() {
@@ -797,7 +808,12 @@ pub(super) fn stream_preview_popout(
                 .w_full()
                 .h(px(142.))
                 .bg(color("--background-base-lowest"))
-                .children(thumb.map(|im| img(im).size_full().object_fit(gpui::ObjectFit::Cover)))
+                .children(thumb.map(|im| {
+                    img(im)
+                        .size_full()
+                        .when(hide_tip, |el| el.rounded_b(px(11.)))
+                        .object_fit(gpui::ObjectFit::Cover)
+                }))
                 .child(
                     div()
                         .absolute()
@@ -891,7 +907,7 @@ impl Root {
         if self.is_blocked(user) || self.stores.is_ignored(user) {
             return Vec::new();
         }
-        let Some(presence) = self.stores.presence.get(user, self.guild) else {
+        let Some(presence) = card_presence(&self.stores.presence, user) else {
             return Vec::new();
         };
         let bot = self.stores.users.get(&user).is_some_and(|u| u.bot);
@@ -2014,6 +2030,7 @@ pub(crate) enum ActivityMenuAction {
     },
     InviteToListen {
         target_user: Id,
+        session_id: Option<String>,
         party_id: Option<String>,
     },
     Join {
@@ -2105,6 +2122,7 @@ pub(crate) fn build_activity_menu_items(ctx: &ActivityMenuCtx) -> Vec<ActivityMe
                 disabled: false,
                 action: ActivityMenuAction::InviteToListen {
                     target_user: ctx.target_user_id,
+                    session_id: field(act, "session_id").map(str::to_owned),
                     party_id,
                 },
             });
@@ -2312,7 +2330,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Module `308368` / `468389`: sends a JOIN (`1`), LISTEN (`3`), or JOIN_REQUEST (`5` Ask to Join)
+    /// Module `308368` / `468389`: sends a JOIN (`1`) or JOIN_REQUEST (`5` Ask to Join)
     /// activity invite message to a DM or channel.
     pub(super) fn send_activity_invite(
         &mut self,
@@ -2387,6 +2405,36 @@ pub(crate) fn cloud_play_launch_app_id(application: &Value, locale: &str) -> Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn profile_cards_read_the_latest_presence_over_every_scope() {
+        let mut presence = dc_state::presence::PresenceStore::default();
+        let spotify = |track: &str| {
+            serde_json::json!([{"type":2,"name":"Spotify","details":track,"sync_id":track,
+                "party":{"id":"spotify:2"},"timestamps":{"start":1,"end":2}}])
+        };
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"guild_id":"50","user":{"id":"2"},"status":"online","activities":spotify("Guilt Trip")}),
+        );
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"user":{"id":"2"},"status":"online","activities":[]}),
+        );
+        presence.dispatch(
+            "PRESENCE_UPDATE",
+            &serde_json::json!({"user":{"id":"2"},"status":"online","activities":spotify("Lift Yourself")}),
+        );
+        // The guild's own entry was never updated again.
+        assert_eq!(
+            presence.get(2, Some(50)).unwrap().activities[0]["details"],
+            "Guilt Trip"
+        );
+        assert_eq!(
+            card_presence(&presence, 2).unwrap().activities[0]["details"],
+            "Lift Yourself"
+        );
+    }
 
     #[test]
     fn play_time_wraps_hours_at_a_day_and_says_elapsed_or_left() {

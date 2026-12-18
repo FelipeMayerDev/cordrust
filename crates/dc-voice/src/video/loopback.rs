@@ -73,7 +73,7 @@ impl Delivery {
 }
 
 /// Two members of one DAVE group, both past the transition.
-fn pair() -> (Dave, Dave) {
+pub(super) fn pair() -> (Dave, Dave) {
     let server = Delivery::new();
     let mut alice = Dave::new(1, 3).unwrap();
     let mut bob = Dave::new(2, 3).unwrap();
@@ -89,12 +89,12 @@ fn pair() -> (Dave, Dave) {
         alice
             .group_changed(29, &[&id[..], &commit].concat())
             .unwrap(),
-        5
+        Some(5)
     );
     assert_eq!(
         bob.group_changed(30, &[&id[..], &welcome].concat())
             .unwrap(),
-        5
+        Some(5)
     );
     alice.execute(5).unwrap();
     bob.execute(5).unwrap();
@@ -218,7 +218,7 @@ fn a_camera_picture_survives_dave_loss_reordering_and_repair() {
     let keyframe = dc_media::h264::is_keyframe(&plain);
     assert!(keyframe && receivers.accept(1, keyframe));
     assert_eq!(
-        decoders.offer(1, plain.clone(), unit.timestamp, Instant::now()),
+        decoders.offer(1, unit.codec, plain.clone(), unit.timestamp, Instant::now()),
         Offer::Queued
     );
     let shown = pictures.recv_timeout(Duration::from_secs(10)).unwrap();

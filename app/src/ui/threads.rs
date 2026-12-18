@@ -10,7 +10,7 @@ use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
 use crate::parity::Parity;
 use crate::ui::motion::Posed as _;
-use dc_state::{Id, Thread};
+use dc_state::{Guild, Id, Thread};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, SharedString, Subscription, Window,
     deferred, div, img, prelude::*, px,
@@ -126,6 +126,22 @@ pub(super) fn short_ago(milliseconds: i64) -> String {
     }
 }
 
+/// Which threads a channel row lists: `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module
+/// 791513 `eA.computeState`), where `selected` is the channel, its call or one of its threads being open; a pinned
+/// channel always lists the relevant ones (`ef.computeState`).
+pub(super) fn sidebar_thread_source(
+    pinned: bool,
+    selected: bool,
+    category_collapsed: bool,
+    muted: bool,
+) -> dc_state::thread_list::Source {
+    if pinned || selected || (!category_collapsed && !muted) {
+        dc_state::thread_list::Source::Relevant
+    } else {
+        dc_state::thread_list::Source::Unread
+    }
+}
+
 impl Root {
     /// `Update::Fetched`: the `members` of a message search (`SEARCH_MESSAGES_SUCCESS`, the body itself) and of a
     /// forum's thread search (`LOAD_ARCHIVED_THREADS_SUCCESS` / `LOAD_THREADS_SUCCESS`, in the report's `body`) are
@@ -170,7 +186,14 @@ impl Root {
         let Some(guild) = self.current_guild() else {
             return Vec::new();
         };
+        self.sidebar_threads_in(guild, parent)
+    }
+
+    /// [`Self::sidebar_threads`] for a channel of `guild`. A pinned channel lists every relevant thread, muted or not,
+    /// whatever its category (`ef.computeState` of module 791513).
+    pub(super) fn sidebar_threads_in(&self, guild: &Guild, parent: Id) -> Vec<Thread> {
         let now = chrono::Utc::now();
+        let pinned = self.sidebar_pinned(guild.id, parent);
         let open = self.channel.and_then(|channel| {
             guild
                 .threads
@@ -196,20 +219,19 @@ impl Root {
             .as_ref()
             .is_some_and(|call| call.channel == parent);
         let parent_selected = self.channel == Some(parent) || voice_here;
-        // `o || d || (!category.isCollapsed && !isMuted) ? relevant : unread` (module 791513 `eA.computeState`).
-        let source = if parent_selected || open.is_some() || (!category_collapsed && !parent_muted)
-        {
-            dc_state::thread_list::Source::Relevant
-        } else {
-            dc_state::thread_list::Source::Unread
-        };
+        let source = sidebar_thread_source(
+            pinned,
+            parent_selected || open.is_some(),
+            category_collapsed,
+            parent_muted,
+        );
         let ids = dc_state::thread_list::sidebar_threads(&dc_state::thread_list::Query {
             threads: &guild.threads,
             parent,
             source,
             selected_thread: open,
             parent_selected,
-            hide_muted: self.hide_muted(guild.id),
+            hide_muted: !pinned && self.hide_muted(guild.id),
             standing: |thread: &Thread| dc_state::thread_list::Standing {
                 has_unread: self.stores.is_unread(thread.id),
                 mentions: self.stores.read_states.mentions(thread.id),
@@ -404,10 +426,19 @@ impl Root {
             .collect()
     }
 
-    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in, the row the sidebar's full 294px.
+    /// `container_reDhww`: a joined, active thread under its channel: the 10x19 spine 24px in, the link 36px in,
+    /// right edge aligned with sibling channel rows (`sidebar_row_width() + 8.0`, 294px at default 303px sidebar).
     pub(super) fn thread_rows(&self, parent: Id, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let threads = self.sidebar_threads(parent);
         let count = threads.len();
+        let density = self.ui_density();
+        let row_h = density.channel_row_height();
+        let name_line = density.channel_name_line_height();
+        let space_xs = density.space_xs();
+        let spine_left = density.channel_spine_offset_left();
+        let spine_top = density.channel_spine_top_offset();
+        let link_ml = 28. + space_xs;
+        let row_width = self.sidebar_row_width() + 8.;
         let now = chrono::Utc::now();
         let parent_nsfw = self
             .current_guild()
@@ -423,6 +454,7 @@ impl Root {
                 let guild = self.guild;
                 let mentions = self.stores.read_states.mentions(id);
                 let unread = !thread.is_muted(now) && self.stores.is_unread(id);
+                let slide = super::theme_interactions::slide(super::theme_interactions::Row::Thread, id);
                 div()
                     .id(SharedString::from(format!("thread-row-{id}")))
                     .on_mouse_up(
@@ -437,29 +469,23 @@ impl Root {
                         }),
                     )
                     .relative()
-                    .w(px(294.))
-                    .h(px(34.))
-                    .when(unread && !selected, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(1.))
-                                .top(px(13.))
-                                .w(px(4.))
-                                .h(px(8.))
-                                .rounded_r(px(4.))
-                                .bg(color("--interactive-text-active")),
-                        )
-                    })
+                    .w(px(row_width))
+                    .h(px(row_h))
+                    .children(slide.probe())
+                    .when(unread && !selected, |this| this.child(slide.unread_dot()))
                     // `spineBorder_reDhww`: one 2px rule down the whole list, ending 24px above the last row's bottom, in
                     // `--spine-default` like the branch (`spine_reDhww`). The token is opaque, so the two can overlap.
                     .child(
                         div()
                             .absolute()
-                            .left(px(24.))
+                            .left(px(spine_left))
                             .top(px(0.))
                             .w(px(2.))
-                            .h(px(if index + 1 < count { 34. } else { 10. }))
+                            .h(px(if index + 1 < count {
+                                row_h
+                            } else {
+                                (row_h - 24.).max(0.)
+                            }))
                             // One rule in the official: only its two ends are rounded, so the rows' pieces meet
                             // without a seam.
                             .when(index == 0, |this| this.rounded_t(px(2.)))
@@ -467,19 +493,23 @@ impl Root {
                             .bg(color("--spine-default")),
                     )
                     .child(
-                        div().absolute().left(px(24.)).top(px(0.)).child(
-                            gpui::svg()
-                                .path("icons/thread_spine.svg")
-                                .w(px(10.))
-                                .h(px(19.))
-                                .text_color(color("--spine-default")),
-                        ),
+                        div()
+                            .absolute()
+                            .left(px(spine_left))
+                            .top(px(spine_top))
+                            .child(
+                                gpui::svg()
+                                    .path("icons/thread_spine.svg")
+                                    .w(px(10.))
+                                    .h(px(19.))
+                                    .text_color(color("--spine-default")),
+                            ),
                     )
                     .child(
-                        div().ml(px(36.)).py(px(1.)).child(
+                        div().ml(px(link_ml + slide.offset)).py(px(1.)).child(
                             div()
-                                .h(px(32.))
-                                .px(px(8.))
+                                .h(px(row_h - 2.))
+                                .px(px(space_xs))
                                 .rounded(px(8.))
                                 .cursor_pointer()
                                 .flex()
@@ -490,14 +520,20 @@ impl Root {
                                     this.hover(|style| style.bg(color("--background-mod-subtle")))
                                 })
                                 .text_size(px(14.))
-                                .line_height(px(24.))
+                                .line_height(px(name_line))
                                 .font_weight(FontWeight(500.))
                                 .text_color(if selected || unread || mentions > 0 {
                                     color("--text-strong")
                                 } else {
                                     color("--channels-default")
                                 })
-                                .child(div().flex_1().truncate().child(thread.name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(thread.name.clone()),
+                                )
                                 .children(self.channel_badges_for_thread(&thread, parent_nsfw, cx))
                                 .children(
                                     super::unread_badges::animated_number(
@@ -563,7 +599,7 @@ impl Root {
             style.text = "--input-text-default".into();
             style.caret = "--input-text-default".into();
             style.placeholder = "--input-placeholder-text-default".into();
-            let mut editor = Editor::new(style, cx);
+            let mut editor = Editor::search(style, cx);
             editor.set_placeholder(dc_intl::tr("Search for Thread Name").to_owned());
             editor
         });
@@ -884,6 +920,7 @@ impl Root {
         self.thread_browser = None;
         let name = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
+            editor.set_scrolling_single_line();
             editor.set_placeholder(dc_intl::tr("New Thread").to_owned());
             editor
         });
@@ -1229,7 +1266,17 @@ impl Root {
             .bg(color("--background-surface-higher"))
             .cursor_pointer()
             .flex()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(Self::keep_input_for_background_tab),
+            )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let mods = event.modifiers();
+                if (mods.control || mods.platform)
+                    && this.background_tab(this.guild_of_channel(id), Some(id), cx)
+                {
+                    return;
+                }
                 this.thread_browser = None;
                 this.thread_modal = false;
                 // From the Threads popout a thread of the channel in view opens beside it (`openThreadAsSidebar`);
@@ -1957,7 +2004,13 @@ impl Root {
                                 .bg(color("--input-background-default"))
                                 .flex()
                                 .items_center()
-                                .child(div().w_full().child(form.name.clone())),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .child(form.name.clone()),
+                                ),
                         )
                         .children(starter)
                         .when(!from_message, |this| {

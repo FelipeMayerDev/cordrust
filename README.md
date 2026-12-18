@@ -9,6 +9,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <a href="https://github.com/LoreanXavier/gravecord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download gravecord for Windows"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
+<a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 
 ![Release](https://img.shields.io/github/v/release/LoreanXavier/gravecord?style=flat-square&label=release&color=5865F2)
 ![Downloads](https://img.shields.io/github/downloads/LoreanXavier/gravecord/total?style=flat-square&color=2b2b2b)
@@ -18,7 +19,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
 
-**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Support](#support)**
+**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
 
 </div>
 
@@ -129,6 +130,9 @@ analytics service, so there is nothing of yours that I receive, keep or could se
     - content Discord shows from other sites, loaded as the official app loads it: Spotify players and cover art,
       Twitch and YouTube previews, GIF previews, and hCaptcha when Discord asks for a captcha
   - YouTube, Twitch and TikTok players load only when you press Play.
+  - If your system's DNS cannot reach Discord, gravecord looks up Discord's host names through Cloudflare and
+    Google DNS-over-HTTPS for the rest of that session.
+  - BetterDiscord's theme store is contacted only when you open the Store tab in Themes settings.
   - **Other sites get nothing of your Discord identity.** Requests gravecord makes to any host that is not Discord's
     use a separate, plain connection: a generic browser user agent and none of the Discord client's headers (no
     client information, no system language or time zone, no Discord referer), no cookies and no token. Such a site
@@ -161,6 +165,8 @@ analytics service, so there is nothing of yours that I receive, keep or could se
 | - | - | - |
 | Discord (API, gateway, CDN, media proxy, voice) | Everything the client does | Yes |
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
+| Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
+| BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
 | hCaptcha, Activities (`*.discordsays.com`) | Captcha when Discord asks for one; an Activity you launch | When needed |
@@ -214,7 +220,7 @@ gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/
   patch. They update with the app.
 - **Defaults:** every plugin is off until you turn it on in Settings > Gravecord > Plugins. The one exception is
   MessageClickActions, which provides double-click to edit.
-- **Turning them all off:** the master switch on the Gravecord page turns every plugin off at once.
+- **Turning them all off:** the master switch at the top of the Plugins page turns every plugin off at once.
 - **Plugins off means official:** `cargo xtask plugins-off` checks a set of scenarios with the plugins off against
   the app without plugin code, and fails on one differing pixel.
 - **Settings:** plugin ids and setting names are the originals', so an Equicord or Vencord backup imports as it is
@@ -333,7 +339,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 | Experiments | Vencord | Megumin, V, Nickyux, BanTheNons, Nuckyz | Adds a Staff Only Experiments page where you can override experiment buckets and variants. |
 | ExportMessages | Equicord | veygax, dat_insanity | Saves messages to Downloads as text files and can export your friends list from the Friends header. |
 | ExpressionManager | Vencord | V, Nuckyz, Amelia, sadan | Clone stickers into your servers, and edit, delete or copy stickers and emoji from their menus. |
-| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Stream quality part only: every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts. |
+| FakeNitro | Vencord | ArjixWasTaken, D3SOX, V, fawn, Captain, Nuckyz, AutumnVN, sadan | Every Go Live resolution and frame rate, 1440p 60 and Source included, without Nitro or server boosts; and fake emojis and stickers: the custom ones the account may not use go out as CDN links and are drawn back as the real emoji or sticker. |
 | FakeProfileThemes | Vencord | Alyxia Sother, Remty | Encodes and decodes 3y3 profile theme colors hidden in user bios. |
 | FastDeleteChannels | Equicord | thororen | Displays quick trash icons on channel rows while holding the configured hotkey. |
 | FavoriteAnything | Equicord | Davri, nin0dev | Favourite attachments and files via star buttons or context menus and browse them in a Files picker tab. |
@@ -587,7 +593,7 @@ Plugin names are the ones the Plugins page shows. Plugins marked † can reach a
 
 ## Status
 
-gravecord is **pre-1.0**. This fork is based on Gravecord 0.5.0 and supports Windows and x86_64 Linux.
+gravecord is **pre-1.0**. This fork is based on Gravecord 0.6.1 and supports Windows and x86_64 Linux.
 
 - **Parity:** no screen is formally green yet. Pixel differences and layout probes are measured per screen; matching
   probes alone do not count as full parity.
@@ -647,11 +653,9 @@ gravecord is **pre-1.0**. This fork is based on Gravecord 0.5.0 and supports Win
 The settings window has the official pages, with choices that take effect. A separate **Gravecord** group sits before
 Developer and Log Out:
 
-- **Gravecord:** a master switch for all built-in plugins.
-- **Plugins:** search and a card per plugin. Settings unfold inside the card.
-- **Backup & Restore:** import and export plugin settings (see below).
-- **Updates:** version, last check, download progress, Restart to Update, and the update channel (Stable or Nightly).
-- **Report a Bug:** where the log files are, with Open Folder and Copy Path, and where to report.
+- **Gravecord:** version, updates and release notes, update channel (Stable or Nightly), live memory use, **Report a bug** (where the log files are, with Open Folder and Copy Path, and where to report), and the Gravecord server invite.
+- **Plugins:** master switch, search and a card per plugin (settings unfold inside the card), and **Backup & Restore** (import and export plugin settings, see below).
+- **Themes:** local themes, theme store, online themes, and Quick CSS.
 
 ### Backup & Restore
 
@@ -701,9 +705,13 @@ build one yourself with `cargo xtask package --portable-zip`). A portable copy d
 
 ### Linux
 
-Linux is experimental. Prebuilt Linux binaries are not attached to GitHub releases yet. Windows binaries are on the
-Releases page, and Linux can be built and packaged from source with `cargo xtask package-linux` (`--arch`, `--appimage`)
-or `packaging/arch/PKGBUILD`. The packaging task produces three x86_64 outputs:
+Linux support is experimental. On x86_64 Arch Linux and CachyOS, download the `.pkg.tar.zst` file from the
+[latest release](https://github.com/LoreanXavier/gravecord/releases/latest), or from
+[Nightly](https://github.com/LoreanXavier/gravecord/releases/tag/nightly) for newer fixes. Check its SHA-256
+against the release notes before installing. Download a new package to update a local install.
+
+You can also [build from source](docs/installer.md#linux) with `packaging/arch/PKGBUILD` or run
+`cargo xtask package-linux`. The packaging task can produce three x86_64 formats:
 
 - **AppImage** (`gravecord-<version>-x86_64.AppImage`), for any distribution. Make it executable and run it:
 
@@ -714,7 +722,7 @@ or `packaging/arch/PKGBUILD`. The packaging task produces three x86_64 outputs:
 
   It carries its own libraries, so it needs only a graphics driver with Vulkan (or OpenGL). Without FUSE it starts
   through user namespaces or by extracting itself. It updates itself like the Windows installer does: Settings >
-  Updates checks the release, and the title bar's **Update Ready!** button swaps the file in place, downloading only
+  Gravecord checks the release, and the title bar's **Update Ready!** button swaps the file in place, downloading only
   the parts that changed. AppImage managers such as Gear Lever can update it through its `.zsync` file as well.
 - **Arch package** (`gravecord-<version>-1-x86_64.pkg.tar.zst`): `sudo pacman -U gravecord-*.pkg.tar.zst`. Pacman
   updates it, not the app.
@@ -726,16 +734,16 @@ Settings and sign-in live in `~/.config/gravecord`. The sign-in token goes to th
 KWallet) when one is running.
 ## Automatic updates
 
-Only an installed copy updates itself: the install folder holds the setup's `install.manifest`. Portable folders and
-development builds never replace themselves.
+On Windows the updater runs for installs with `install.manifest` in the installation folder. Portable folders and
+development builds never replace themselves. See [Linux](#linux) for updates on each Linux package format.
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
-  or Check for Updates on Settings > Gravecord > Updates.
+  or Check for Updates on Settings > Gravecord.
 - **Where it looks:** GitHub's REST API, without signing in.
   - Stable channel: `https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
-- **What a release must contain:** one asset, `gravecord-setup.exe`. The app takes the asset's SHA-256 digest from
-  GitHub's answer. An unchanged release answers `304 Not Modified`, so hourly checks stay far inside GitHub's limit for
+- **Windows installer.** The updater looks for `gravecord-setup.exe` by name and reads its SHA-256 digest from
+  GitHub's response. An unchanged release answers `304 Not Modified`, so hourly checks stay far inside GitHub's limit for
   unsigned requests.
 - **What counts as an update:** only a newer version is offered. After switching channel, any other version is taken,
   because a nightly sorts below the stable release it leads to.
@@ -748,10 +756,10 @@ development builds never replace themselves.
   5. A file that fails any check is deleted and never run.
 - **Installing:**
   - When the update is ready, the title bar shows **Update Ready!**.
-  - Clicking it (or Restart to Update on the Updates page) runs the verified setup silently and quits. If you are in a
+  - Clicking it (or Restart to Update on Settings > Gravecord) runs the verified setup silently and quits. If you are in a
     voice call, it asks first.
   - The setup swaps the files with rollback on failure and starts the new version.
-- **Failures:** a failed check shows nothing in the title bar, as in the official client. The Updates page shows the
+- **Failures:** a failed check shows nothing in the title bar, as in the official client. Settings > Gravecord shows the
   error. If there is no release, the check reports "no update".
 
 A build made by someone else with `cargo xtask package` is signed with their own key (see below). It will refuse the
@@ -890,6 +898,15 @@ More about the project:
 - [PLUGINS.md](PLUGINS.md): the built-in plugins.
 - [PRIVACY.md](PRIVACY.md): what is sent where, and what stays on your PC.
 
+## Community
+
+The official gravecord Discord server is the place to ask for help, talk about plugins, try nightly builds and follow
+releases: **[discord.gg/8UV9SQTtAB](https://discord.gg/8UV9SQTtAB)**.
+
+Bug reports and feature requests still go to [GitHub issues](https://github.com/LoreanXavier/gravecord/issues), so
+they are tracked in one place. I will never ask you to run a command or download a file from a chat message or an
+issue comment: the only downloads are on the [releases page](https://github.com/LoreanXavier/gravecord/releases).
+
 ## Contributing
 
 If you want to contribute, a few rules keep the project what it is:
@@ -909,6 +926,9 @@ If you want to contribute, a few rules keep the project what it is:
 gravecord is free software under the GNU General Public License, version 3 or (at your option) any later version. See
 [LICENSE](LICENSE). Anyone may use, change and share it; a changed version that is shared must stay open under the
 same terms.
+
+If you share a fork, keep the credit, say that it's based on gravecord and give it its own name and icon.
+[NOTICE](NOTICE) has the exact terms, added under section 7 of the GPLv3.
 
 ## Credits and attributions
 

@@ -11,7 +11,7 @@
 //! testers cannot read a private one). The setup is downloaded into the app's data folder, checked against the digest
 //! and then against the Ed25519-signed update manifest `cargo xtask package` appends to it (`verify_signed`,
 //! `dc_release`, key in `release_key.rs`), and run silently with the installer's own arguments (`docs/installer.md`).
-//! Settings > Updates shows the state, progress, failures and the channel (`ui/settings/tester.rs`). While a setup is
+//! Settings > Gravecord shows the state, progress, failures and the channel (`ui/settings/tester.rs`). While a setup is
 //! staged the hourly check goes on: a version newer than the staged one is downloaded and verified beside it, replaces
 //! it, and the old file is deleted. The staged setup stays installable throughout.
 //!
@@ -48,8 +48,25 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
     "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest";
-/// The renderer checks again every hour (`HOUR` in module 578152).
+/// The renderer checks again every hour on the stable channel (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Nightly builds publish more frequently, so check every 10 minutes while idle.
+pub const NIGHTLY_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Once an update is already staged on disk, re-check every 3 minutes (ETag `If-None-Match` makes
+/// unchanged 304 responses free against GitHub's rate limit) so a newer nightly or hotfix silently
+/// replaces the staged installer before the user restarts.
+pub const STAGED_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60);
+
+/// How long the background updater sleeps before checking again.
+pub(crate) fn next_check_interval(channel: Channel, has_staged: bool) -> Duration {
+    if has_staged {
+        STAGED_CHECK_INTERVAL
+    } else if channel == Channel::Nightly {
+        NIGHTLY_CHECK_INTERVAL
+    } else {
+        CHECK_INTERVAL
+    }
+}
 /// A release answer larger than this is not read (release notes and assets make it some kilobytes).
 const MAX_FEED_BYTES: usize = 1024 * 1024;
 /// The last release answer with its ETag, for a conditional request next time.
@@ -133,6 +150,7 @@ pub fn set_channel(channel: Channel) {
         launch::forget_staged(&dir.join("update"));
     }
     set_state(State::NotAvailable);
+    set_status(|status| status.release_notes = None);
     let capture = crate::storage::is_capture_run();
     CHECK_REQUESTS.request_or_recheck(capture, state().allows_check());
 }
@@ -150,6 +168,26 @@ impl Version {
     /// A tester build's version: `x.y.z-nightly.N`.
     pub fn is_nightly(&self) -> bool {
         self.pre.first().is_some_and(|part| part == "nightly")
+    }
+
+    /// The `major.minor.patch` core without any pre-release suffix.
+    pub fn core_string(&self) -> String {
+        format!("{}.{}.{}", self.core[0], self.core[1], self.core[2])
+    }
+
+    /// Date `(year, month, day)` from a nightly version's `YYYYMMDD...` timestamp identifier, if present.
+    pub fn nightly_stamp_date(&self) -> Option<(i32, u32, u32)> {
+        if !self.is_nightly() {
+            return None;
+        }
+        let stamp = self.pre.get(1)?;
+        if stamp.len() < 8 || !stamp.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let year = stamp[0..4].parse().ok()?;
+        let month = stamp[4..6].parse().ok()?;
+        let day = stamp[6..8].parse().ok()?;
+        Some((year, month, day))
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -341,6 +379,8 @@ pub struct Manifest {
     pub prerelease: bool,
     /// For an AppImage, its control file and signed manifest.
     pub appimage: Option<AppImageAssets>,
+    /// The release's markdown body from the GitHub API answer, if present.
+    pub body: Option<String>,
 }
 
 fn decode_hash(text: &str) -> Result<[u8; 32]> {
@@ -378,6 +418,7 @@ impl Manifest {
             bail!("the release is a draft");
         }
         let prerelease = raw["prerelease"].as_bool().unwrap_or(false);
+        let body = raw["body"].as_str().map(str::to_owned);
         let version = raw["tag_name"]
             .as_str()
             .and_then(|tag| Version::parse(tag).ok())
@@ -464,6 +505,7 @@ impl Manifest {
             sha256,
             prerelease,
             appimage,
+            body,
         })
     }
 }
@@ -543,14 +585,13 @@ pub async fn check(
     .await
 }
 
-/// [`check`] with the channel's own rule for what counts as an offer ([`is_offer`]).
-pub async fn check_offer(
+/// Fetches and parses the feed's release manifest. 404 and 410 return `Ok(None)`.
+async fn fetch_release(
     client: &reqwest::Client,
     feed: &Url,
     policy: Policy,
     kind: Asset,
-    accept: &(dyn Fn(&Version) -> bool + Sync),
-) -> Result<Check> {
+) -> Result<Option<Manifest>> {
     // GitHub answers an unchanged release with 304, which does not count against the 60 requests an hour an address
     // may make without signing in.
     let cached = LAST_FEED
@@ -568,7 +609,7 @@ pub async fn check_offer(
     let response = request.send().await?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
-        return Ok(Check::NoUpdate);
+        return Ok(None);
     }
     let body = if status == reqwest::StatusCode::NOT_MODIFIED
         && let Some((_, _, body)) = cached
@@ -589,7 +630,20 @@ pub async fn check_offer(
         }
         body
     };
-    let manifest = Manifest::parse_for(&body, feed, policy, kind)?;
+    Ok(Some(Manifest::parse_for(&body, feed, policy, kind)?))
+}
+
+/// [`check`] with the channel's own rule for what counts as an offer ([`is_offer`]).
+pub async fn check_offer(
+    client: &reqwest::Client,
+    feed: &Url,
+    policy: Policy,
+    kind: Asset,
+    accept: &(dyn Fn(&Version) -> bool + Sync),
+) -> Result<Check> {
+    let Some(manifest) = fetch_release(client, feed, policy, kind).await? else {
+        return Ok(Check::NoUpdate);
+    };
     Ok(if accept(&manifest.version) {
         Check::Available(Box::new(manifest))
     } else {
@@ -1254,8 +1308,8 @@ impl State {
     }
 }
 
-/// What the Updates settings page shows beyond the title bar's states, which the official client keeps silent about:
-/// a check running, its failure, the download's progress, the last check's time and what the feed offered.
+/// What the Gravecord settings page shows beyond the title bar's states, which the official client keeps silent about:
+/// a check running, its failure, the download's progress, the last check's time and the fetched release's notes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub checking: bool,
@@ -1267,6 +1321,8 @@ pub struct Status {
     pub progress: Option<(u64, u64)>,
     /// This copy was not started from an install, so nothing here could apply an update.
     pub not_installed: bool,
+    /// Release notes from the last release answer on this channel.
+    pub release_notes: Option<ReleaseNotes>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -1275,6 +1331,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     error: None,
     progress: None,
     not_installed: false,
+    release_notes: None,
 });
 
 pub fn status() -> Status {
@@ -1462,7 +1519,7 @@ pub fn attach(sender: UnboundedSender<Update>) {
                                 .map_or(0, |elapsed| elapsed.as_secs());
                             let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
                             if let Some(error) = &error {
-                                // The official client shows nothing for an update error; the Updates page does. A
+                                // The official client shows nothing for an update error; Settings > Gravecord does. A
                                 // staged setup stays ready: only a failed download falls back.
                                 tracing::debug!(%error, "update check failed");
                                 if matches!(state(), State::Downloading { .. }) {
@@ -1481,8 +1538,10 @@ pub fn attach(sender: UnboundedSender<Update>) {
                                 continue;
                             }
                         }
+                        let has_staged = READY.lock().ok().is_some_and(|ready| ready.is_some());
+                        let sleep_for = next_check_interval(channel(), has_staged);
                         requested = tokio::select! {
-                            _ = tokio::time::sleep(CHECK_INTERVAL) => false,
+                            _ = tokio::time::sleep(sleep_for) => false,
                             _ = CHECK_REQUESTS.wake.notified() => true,
                         };
                     }
@@ -1520,21 +1579,39 @@ async fn cycle() -> Result<()> {
         kind,
         running: running.as_deref(),
     };
-    let found = refresh(
+    let record_notes = |manifest: &Manifest| {
+        let Some(body) = manifest.body.as_ref().filter(|text| !text.trim().is_empty()) else {
+            return;
+        };
+        if let Some(staged) = staged.as_ref()
+            && manifest.version != staged.manifest.version
+        {
+            return;
+        }
+        let notes = ReleaseNotes {
+            version: manifest.version.clone(),
+            body: body.clone(),
+        };
+        set_status(|status| status.release_notes = Some(notes));
+    };
+    let found = refresh_with_notes(
         &source,
         &current,
         channel,
         staged.as_ref(),
-        &|_| false,
-        &|manifest| {
-            // A staged setup keeps the "ready" state, and with it the button, while its successor downloads.
-            if staged.is_none() {
-                set_state(State::Downloading {
-                    version: manifest.version.to_string(),
-                });
-            }
+        RefreshHooks {
+            refuse: &|_| false,
+            on_release: &record_notes,
+            begin: &|manifest| {
+                // A staged setup keeps the "ready" state, and with it the button, while its successor downloads.
+                if staged.is_none() {
+                    set_state(State::Downloading {
+                        version: manifest.version.to_string(),
+                    });
+                }
+            },
+            progress: &report_progress,
         },
-        &report_progress,
     )
     .await?;
     let Some(ready) = found else {
@@ -1548,12 +1625,31 @@ async fn cycle() -> Result<()> {
     if kind == Asset::Setup {
         launch::record_staged(&dir, &ready, channel);
     }
+    let ready_notes = ready
+        .manifest
+        .body
+        .as_ref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|body| ReleaseNotes {
+            version: ready.manifest.version.clone(),
+            body: body.clone(),
+        });
     let version = install_staged(&READY, &dir, ready);
+    if let Some(notes) = ready_notes {
+        set_status(|status| status.release_notes = Some(notes));
+    }
     set_state(State::Ready { version });
     Ok(())
 }
 
-/// Shows a download's progress on the Updates page. A step per percent is enough for the page; every chunk would wake
+/// Capture only: shows `body` as the running version's release notes on Settings > Gravecord.
+#[cfg(feature = "capture")]
+pub fn script_release_notes(body: String) {
+    let version = current_version();
+    set_status(|status| status.release_notes = Some(ReleaseNotes { version, body }));
+}
+
+/// Shows a download's progress on Settings > Gravecord. A step per percent is enough for the page; every chunk would wake
 /// the window thousands of times.
 fn report_progress(done: u64, total: u64) {
     let percent = |bytes: u64| bytes.saturating_mul(100) / total.max(1);
@@ -1614,10 +1710,15 @@ fn offer_rule(
     }
 }
 
-/// Checks the feed and, for an acceptable version that `refuse` does not turn down, downloads and verifies it
-/// ([`fetch_verified`]). `begin` runs just before the download. The staged setup is deleted only after its successor is complete and verified; until then
-/// it stays, so a failed or interrupted download never costs the update already waiting. Everything else in the
-/// folder is removed. `None` means nothing newer was offered.
+/// Callbacks observed by [`refresh_with_notes`] during one check/download cycle.
+struct RefreshHooks<'a> {
+    refuse: &'a (dyn Fn(&Version) -> bool + Sync),
+    on_release: &'a dyn Fn(&Manifest),
+    begin: &'a dyn Fn(&Manifest),
+    progress: &'a dyn Fn(u64, u64),
+}
+
+/// [`refresh_with_notes`] without the release notes.
 async fn refresh(
     source: &Source<'_>,
     current: &Version,
@@ -1627,11 +1728,46 @@ async fn refresh(
     begin: &dyn Fn(&Manifest),
     progress: &dyn Fn(u64, u64),
 ) -> Result<Option<Ready>> {
+    refresh_with_notes(
+        source,
+        current,
+        channel,
+        staged,
+        RefreshHooks {
+            refuse,
+            on_release: &|_| {},
+            begin,
+            progress,
+        },
+    )
+    .await
+}
+
+/// Checks the feed and, for an acceptable version that `refuse` does not turn down, downloads and verifies it
+/// ([`fetch_verified`]). `begin` runs just before the download. The staged setup is deleted only after its successor is complete and verified; until then
+/// it stays, so a failed or interrupted download never costs the update already waiting. Everything else in the
+/// folder is removed. `None` means nothing newer was offered.
+async fn refresh_with_notes(
+    source: &Source<'_>,
+    current: &Version,
+    channel: Channel,
+    staged: Option<&Ready>,
+    hooks: RefreshHooks<'_>,
+) -> Result<Option<Ready>> {
     let staged_version = staged.map(|ready| &ready.manifest.version);
     let accept = |offered: &Version| {
-        offer_rule(current, channel, staged_version, offered) && !refuse(offered)
+        offer_rule(current, channel, staged_version, offered) && !(hooks.refuse)(offered)
     };
-    let found = check_offer(source.client, source.feed, source.policy, source.kind, &accept).await?;
+    let manifest = fetch_release(source.client, source.feed, source.policy, source.kind).await?;
+    // The stable channel takes releases only, whatever the address answers.
+    let manifest = manifest.filter(|m| !(channel == Channel::Stable && m.prerelease));
+    if let Some(manifest) = &manifest {
+        (hooks.on_release)(manifest);
+    }
+    let found = match manifest {
+        Some(manifest) if accept(&manifest.version) => Check::Available(Box::new(manifest)),
+        _ => Check::NoUpdate,
+    };
     tracing::debug!(
         channel = channel.key(),
         current = %current,
@@ -1642,13 +1778,6 @@ async fn refresh(
         },
         "update check"
     );
-    let found = match found {
-        // The stable channel takes releases only, whatever the address answers.
-        Check::Available(manifest) if channel == Channel::Stable && manifest.prerelease => {
-            Check::NoUpdate
-        }
-        found => found,
-    };
     let mut keep: Vec<PathBuf> = staged.map(|ready| ready.path.clone()).into_iter().collect();
     let Check::Available(manifest) = found else {
         sweep(source.dir, &keep);
@@ -1665,7 +1794,7 @@ async fn refresh(
         PathBuf::from(format!("{}.zsync-tmp", wanted.display())),
     ]);
     sweep(source.dir, &keep);
-    begin(&manifest);
+    (hooks.begin)(&manifest);
     let path = match (source.kind, source.running) {
         #[cfg(target_os = "linux")]
         (Asset::AppImage, Some(running)) => {
@@ -1675,7 +1804,7 @@ async fn refresh(
                 source.dir,
                 source.public_key,
                 running,
-                progress,
+                hooks.progress,
             )
             .await?
         }
@@ -1689,7 +1818,7 @@ async fn refresh(
                 &manifest,
                 source.dir,
                 source.public_key,
-                progress,
+                hooks.progress,
             )
             .await?
         }
@@ -1968,6 +2097,8 @@ fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {
 }
 
 pub mod launch;
+pub mod notes;
+pub use notes::ReleaseNotes;
 
 #[cfg(test)]
 mod tests;

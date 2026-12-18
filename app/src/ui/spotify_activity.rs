@@ -280,7 +280,168 @@ fn loading_dots(key: &str, tint: gpui::Rgba) -> AnyElement {
         .into_any_element()
 }
 
+/// Device transfer changes where audio plays. Match the selected output
+/// rather than using the video-input icon from the Go Live picker.
+fn playback_device_icon(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "smartphone" | "tablet" => "platform_mobile",
+        "speaker" | "avr" | "audio_dongle" => "sound_speaker",
+        "headphones" => "headphones",
+        _ => "platform_desktop",
+    }
+}
+
+// Avoid formatting a party ID for every unrelated presence in a busy guild.
+fn joins_party(data: &Value, me: Id, following: Option<&str>) -> bool {
+    data["activities"].as_array().is_some_and(|activities| {
+        activities
+            .iter()
+            .filter_map(|a| a["party"]["id"].as_str())
+            .any(|id| {
+                if let Some(party) = following {
+                    !party.is_empty() && id == party
+                } else {
+                    id.strip_prefix(PARTY_PREFIX)
+                        .and_then(|v| v.parse::<Id>().ok())
+                        == Some(me)
+                }
+            })
+    })
+}
+
+/// The player's own activity is local. Do not require Discord to echo it
+/// back before counting the first remote participant. Never infer a listener
+/// from a matching song or a connected account.
+fn panel_members(mut members: Vec<Id>, me: Id, host: Id, excluded: impl Fn(Id) -> bool) -> Vec<Id> {
+    members.retain(|&user| user == me || !excluded(user));
+    if !members.contains(&me) {
+        members.push(me);
+    }
+    if host != me && !members.contains(&host) && !excluded(host) {
+        members.insert(0, host);
+    }
+    members
+}
+
 impl Root {
+    /// A first-time listener may have no previous presence readers. Register
+    /// the panel before the unseen-presence shortcut. Departures are then
+    /// handled by the normal reader bits. Other parties never wake this panel.
+    pub(super) fn watch_spotify_arrivals(&self, event: &str, data: &Value) {
+        if !matches!(event, "PRESENCE_UPDATE" | "GUILD_MEMBER_LIST_UPDATE") {
+            return;
+        }
+        let Some(me) = self.stores.current_user.as_ref().map(|me| me.id) else {
+            return;
+        };
+        let following = self
+            .stores
+            .spotify
+            .syncing_with()
+            .map(|sync| sync.party_id.as_str());
+        if following.is_none() && self.stores.spotify.player().is_none() {
+            return;
+        }
+        let observe = |user: &Value, presence: &Value| {
+            if joins_party(presence, me, following)
+                && let Some(id) = user["id"]
+                    .as_str()
+                    .or_else(|| presence["user_id"].as_str())
+                    .and_then(|s| s.parse::<Id>().ok())
+                && id != me
+                && !self.is_blocked(id)
+                && !self.stores.is_ignored(id)
+            {
+                let _panel = dc_state::presence::reading(super::regions::reader_bit(
+                    super::regions::Kind::UserPanel,
+                ));
+                self.stores.presence.mark_asked(id);
+            }
+        };
+        if event == "PRESENCE_UPDATE" {
+            observe(&data["user"], data);
+        } else {
+            for op in data["ops"].as_array().into_iter().flatten() {
+                for item in op["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(std::iter::once(&op["item"]))
+                {
+                    let member = &item["member"];
+                    if let Some(presence) = member.get("presence") {
+                        observe(&member["user"], presence);
+                    }
+                }
+            }
+        }
+    }
+
+    fn listening_members(&self, party: &str, me: Id, host: Id) -> Vec<Id> {
+        panel_members(self.stores.presence.party_members(party), me, host, |u| {
+            self.is_blocked(u) || self.stores.is_ignored(u)
+        })
+    }
+}
+
+impl Root {
+    /// Model an incoming party update before the local host activity has
+    /// been echoed. No service calls or user settings in this replay.
+    #[cfg(feature = "capture")]
+    pub(crate) fn script_spotify_party(&mut self, mode: &str, cx: &mut Context<Self>) -> String {
+        if std::env::var("GRAVECORD_INERT").as_deref() != Ok("1")
+            || std::env::var("GRAVECORD_NO_SETTINGS_WRITE").as_deref() != Ok("1")
+            || !std::env::var("GRAVECORD_REPLAY").is_ok_and(|s| s.starts_with("http://127.0.0.1:"))
+        {
+            return "requires an inert local replay".into();
+        }
+        let Some(me) = self.stores.current_user.as_ref().map(|m| m.id) else {
+            return "missing user".into();
+        };
+        let other = 220000000000000006u64;
+        let now = dc_http::spotify::server_now_ms();
+        match mode {
+            "host" | "listener" => {
+                let mut store = dc_state::spotify::SpotifyStore::default();
+                store.dispatch("READY",&json!({"connected_accounts":[{"id":"fixture","type":"spotify","show_activity":false}]}),now);
+                store.dispatch(
+                    "SPOTIFY_ACCOUNT_ACCESS_TOKEN",
+                    &json!({"accountId":"fixture"}),
+                    now,
+                );
+                store.dispatch("SPOTIFY_SET_DEVICES",&json!({"accountId":"fixture","devices":[{"id":"pc","name":"Desktop","type":"Computer","is_active":true},{"id":"phone","name":"Phone","type":"Smartphone"}]}),now);
+                if mode == "listener" {
+                    let activity = json!({"type":2,"name":"Spotify","sync_id":"track","party":{"id":format!("spotify:{other}")},"timestamps":{"start":now-1000,"end":now+199000}});
+                    if store.start_sync(other, &activity, now).is_none() {
+                        return "sync unavailable".into();
+                    }
+                }
+                store.dispatch("SPOTIFY_PLAYER_STATE",&json!({"accountId":"fixture","isPlaying":true,"position":1000,"track":{"id":"track","name":"Track","duration":200000},"repeat":false}),now);
+                self.stores.spotify = store;
+                cx.notify();
+            }
+            "join" | "leave" | "unrelated" => {
+                let activities = if mode == "leave" {
+                    json!([])
+                } else {
+                    let id = if mode == "join" { me } else { other };
+                    json!([{"type":2,"name":"Spotify","sync_id":"track","party":{"id":format!("spotify:{id}")}}])
+                };
+                self.apply_update(crate::net::Update::Dispatch{name:"PRESENCE_UPDATE".to_owned(),data:json!({
+                    "user":{"id":other.to_string()},"status":"online","activities":activities
+                })},cx);
+            }
+            _ => return "unknown party step".into(),
+        }
+        let readers = self.stores.presence.asked_by(other);
+        format!(
+            "mode={mode} playing={} listener={} panel_reader={}",
+            self.stores.spotify.player().is_some(),
+            self.stores.spotify.syncing_with().is_some(),
+            readers & super::regions::reader_bit(super::regions::Kind::UserPanel) != 0
+        )
+    }
+
     #[cfg(feature = "capture")]
     pub(crate) fn script_spotify_state(&self) -> String {
         format!(
@@ -369,6 +530,69 @@ impl Root {
             .initial_sync_generations
             .retain(|_, tracked| *tracked != generation);
         self.spotify_loading_changed();
+        cx.notify();
+    }
+
+    /// A background sync play or seek failed. Only the session's current command changes its phase; a rate
+    /// limit retries once its wait is over, a missing device once one is active again (`spotify_devices_changed`).
+    pub(super) fn spotify_sync_failed(
+        &mut self,
+        generation: u64,
+        reason: FailureReason,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .stores
+            .spotify
+            .syncing_with()
+            .is_none_or(|sync| sync.generation != generation)
+        {
+            return;
+        }
+        let now = dc_http::spotify::server_now_ms();
+        let (issue, retry_at) = match reason {
+            FailureReason::PremiumRequired => {
+                self.stop_listen_along(cx);
+                self.spotify_actions.premium_dialog = true;
+                cx.notify();
+                return;
+            }
+            // The revoke dispatch that follows removes the account and the session with it.
+            FailureReason::Revoked => return,
+            FailureReason::RateLimited(wait) => (
+                SyncIssue::RateLimited,
+                Some(now.saturating_add(wait.as_millis().min(i64::MAX as u128) as i64)),
+            ),
+            FailureReason::NoActiveDevice => (SyncIssue::DeviceUnavailable, None),
+            FailureReason::DeviceIgnored
+            | FailureReason::Restricted
+            | FailureReason::Transport
+            | FailureReason::Status(_) => (SyncIssue::Transport, None),
+        };
+        tracing::info!("Spotify listen along command failed; waiting to resync");
+        if !self
+            .stores
+            .spotify
+            .sync_command_failed(generation, issue, retry_at)
+        {
+            return;
+        }
+        if let Some(at) = retry_at {
+            let wait = Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .stores
+                        .spotify
+                        .take_reconnect(dc_http::spotify::server_now_ms().max(at))
+                    {
+                        this.listen_along_recheck(cx);
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -513,6 +737,17 @@ impl Root {
         self.update_spotify_member_subscription();
         self.spotify_sync_hint();
         self.spotify_presence_changed(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the Listen Along bar's device list, refreshing every connected account's devices on open.
+    pub(super) fn toggle_listen_along_device_picker(&mut self, cx: &mut Context<Self>) {
+        self.spotify_actions.device_picker_open = !self.spotify_actions.device_picker_open;
+        if self.spotify_actions.device_picker_open {
+            for account in self.stores.spotify.connected_account_ids() {
+                self.spotify_perform(0, Operation::RefreshDevices(account));
+            }
+        }
         cx.notify();
     }
 
@@ -960,6 +1195,14 @@ impl Root {
     }
 
     pub(super) fn spotify_devices_changed(&mut self, cx: &mut Context<Self>) {
+        // A session that lost its device, or waited out a rate limit, tries again (`take_reconnect`).
+        if self
+            .stores
+            .spotify
+            .take_reconnect(dc_http::spotify::server_now_ms())
+        {
+            self.listen_along_recheck(cx);
+        }
         if !self
             .spotify_actions
             .pending
@@ -1188,46 +1431,9 @@ impl Root {
 
     pub(super) fn spotify_reply(&mut self, request: u64, reply: Reply, cx: &mut Context<Self>) {
         if request == 0 {
-            // Background sync reply (host track switch / seek / auto-drift).
-            let account = self
-                .stores
-                .spotify
-                .syncing_with()
-                .map(|sync| sync.account_id.clone());
-            match reply {
-                Reply::PremiumRequired | Reply::Failed(FailureReason::PremiumRequired) => {
-                    self.stop_listen_along(cx);
-                    self.spotify_actions.premium_dialog = true;
-                }
-                Reply::RateLimited(wait) | Reply::Failed(FailureReason::RateLimited(wait)) => {
-                    if let Some(acc) = account {
-                        let retry_at = dc_http::spotify::server_now_ms()
-                            .saturating_add(wait.as_millis().min(i64::MAX as u128) as i64);
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::RateLimited,
-                            Some(retry_at),
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::NoActiveDevice) => {
-                    if let Some(acc) = account {
-                        self.stores.spotify.set_sync_reconnecting(
-                            &acc,
-                            SyncIssue::DeviceUnavailable,
-                            None,
-                        );
-                    }
-                }
-                Reply::Failed(FailureReason::Transport | FailureReason::Status(_)) => {
-                    if let Some(acc) = account {
-                        self.stores
-                            .spotify
-                            .set_sync_reconnecting(&acc, SyncIssue::Transport, None);
-                    }
-                }
-                _ => {}
-            }
+            // Background commands share request 0 (sync play and seek, the delayed host pause, repeat restore,
+            // device refreshes, player controls). Their replies never move the Listen Along session: a failed sync
+            // command arrives separately with its generation (`spotify_sync_failed`).
             cx.notify();
             return;
         }
@@ -1483,16 +1689,7 @@ impl Root {
         };
 
         if let Some(sync) = self.stores.spotify.syncing_with() {
-            let mut party_members = self.stores.presence.party_members(&sync.party_id);
-            if !party_members.contains(&sync.user_id) {
-                party_members.insert(0, sync.user_id);
-            }
-            if let Some(my_id) = me
-                && !party_members.contains(&my_id)
-            {
-                party_members.push(my_id);
-            }
-
+            let party_members = self.listening_members(&sync.party_id, me?, sync.user_id);
             let is_drifted = matches!(sync.phase, SyncPhase::Drifted { .. });
             let (subtext, subtext_warn) = match &sync.phase {
                 SyncPhase::Synced => (dc_intl::t("0ZHLIi").to_owned(), false),
@@ -1516,8 +1713,40 @@ impl Root {
                 )),
                 cx,
             );
-
+            let resync_btn = self.with_tip(
+                "listen-along-resync-tip",
+                tooltip::Tip::text("Re-sync playback", tooltip::Side::Top),
+                panel_btn("listen-along-resync", "overlay_refresh")
+                    .when(is_drifted, |button| {
+                        button.bg(color("--control-secondary-background-hover"))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.resync_listen_along(cx);
+                    })),
+                cx,
+            );
             let picker_open = self.spotify_actions.device_picker_open;
+            let device_btn = self.with_tip(
+                "listen-along-device-tip",
+                tooltip::Tip::text("Switch Spotify device", tooltip::Side::Top),
+                panel_btn(
+                    "listen-along-device",
+                    playback_device_icon(
+                        self.stores
+                            .spotify
+                            .active_device()
+                            .map_or("", |(_, d)| d.kind.as_str()),
+                    ),
+                )
+                .when(picker_open, |button| {
+                    button.bg(color("--control-secondary-background-hover"))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_listen_along_device_picker(cx);
+                })),
+                cx,
+            );
+
             let device_picker = picker_open.then(|| {
                 let devices: Vec<(String, String, String, String, bool)> = self
                     .stores
@@ -1658,14 +1887,7 @@ impl Root {
                     .on_mouse_up(
                         gpui::MouseButton::Right,
                         cx.listener(|this, _, _, cx| {
-                            this.spotify_actions.device_picker_open =
-                                !this.spotify_actions.device_picker_open;
-                            if this.spotify_actions.device_picker_open {
-                                for account in this.stores.spotify.connected_account_ids() {
-                                    this.spotify_perform(0, Operation::RefreshDevices(account));
-                                }
-                            }
-                            cx.notify();
+                            this.toggle_listen_along_device_picker(cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -1722,6 +1944,8 @@ impl Root {
                                     .ml(px(4.))
                                     .flex()
                                     .items_center()
+                                    .child(resync_btn)
+                                    .child(device_btn)
                                     .child(stop_btn),
                             ),
                     )
@@ -1734,7 +1958,7 @@ impl Root {
         let me = me?;
         let _player = self.stores.spotify.player()?;
         let own_party = format!("{PARTY_PREFIX}{me}");
-        let party_members = self.stores.presence.party_members(&own_party);
+        let party_members = self.listening_members(&own_party, me, me);
         if party_members.len() <= 1 {
             return None;
         }
@@ -2035,6 +2259,36 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_party_counts_the_first_listener_without_a_gateway_echo_of_me() {
+        let visible = |_| false;
+        assert_eq!(panel_members(vec![], 1, 1, visible), [1]);
+        assert_eq!(panel_members(vec![2], 1, 1, visible), [2, 1]);
+        assert_eq!(panel_members(vec![1, 2], 1, 1, visible), [1, 2]);
+        assert_eq!(panel_members(vec![2, 3], 1, 1, |uid| uid == 2), [3, 1]);
+        assert_eq!(panel_members(vec![2], 1, 1, |uid| uid == 2), [1]);
+        assert_eq!(panel_members(vec![], 1, 2, visible), [2, 1]);
+        let joined = json!({"activities":[{"type":0},{"type":2,"party":{"id":"spotify:1"}}]});
+        assert!(joins_party(&joined, 1, None));
+        assert!(joins_party(&joined, 2, Some("spotify:1")));
+        assert!(!joins_party(&joined, 1, Some("spotify:2")));
+        assert!(!joins_party(&joined, 2, None));
+        assert!(!joins_party(
+            &json!({"activities":[{"name":"Spotify","sync_id":"same"}]}),
+            1,
+            None
+        ));
+        assert!(!joins_party(&json!({"activities":[]}), 1, None));
+    }
+
+    #[test]
+    fn switching_audio_outputs_never_uses_the_camera_icon() {
+        assert_eq!(playback_device_icon("Smartphone"), "platform_mobile");
+        assert_eq!(playback_device_icon("Computer"), "platform_desktop");
+        assert_eq!(playback_device_icon("Speaker"), "sound_speaker");
+        assert_eq!(playback_device_icon(""), "platform_desktop");
+    }
 
     #[test]
     fn downloaded_icon_is_data_only_and_requires_the_two_pinned_paths() {

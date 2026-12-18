@@ -170,6 +170,7 @@ pub fn settings_for(
         cursor: false,
         audio: false,
         max_resolution: Some((out_width, out_height)),
+        codec: dc_media::VideoCodec::H264,
         overrides: dc_media::screen::Overrides {
             max_bitrate: Some(target_bps.max(screen::BITRATE_HIGH)),
             clips_preset: true,
@@ -193,6 +194,24 @@ pub fn exclusive_fullscreen(window: u64) -> bool {
         SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
             && GetForegroundWindow().0 as usize as u64 == window
     }
+}
+
+/// Whether `window` is currently minimized (iconic), in which case WGC naturally pauses delivering frames
+/// until the user restores it.
+#[cfg(windows)]
+fn is_window_minimized(window: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    if window == TEST_WINDOW {
+        return false;
+    }
+    // SAFETY: `IsIconic` safely returns FALSE for invalid or closed handles.
+    unsafe { IsIconic(HWND(window as usize as _)).as_bool() }
+}
+
+#[cfg(not(windows))]
+fn is_window_minimized(_window: u64) -> bool {
+    false
 }
 
 /// How long after a game is first detected its window capture starts: `handleClipsInitOnGamesChange` of module
@@ -272,6 +291,8 @@ pub type Running<'a> = (&'a Game, (u32, u32, u32), Option<String>);
 pub struct Situation<'a> {
     /// Enable Clipping is on and the account is listed for it.
     pub enabled: bool,
+    /// Recording detected games without an active stream is enabled.
+    pub decoupled: bool,
     /// Our own stream feeds the buffer (one capture serves both).
     pub own_stream: bool,
     /// A storage location was chosen.
@@ -298,11 +319,11 @@ pub struct Plan {
     pub start: bool,
 }
 
-/// The decoupled branch of `yd` (module 489496): capture the visible game window while Clipping is on, nothing of
-/// ours streams and a game with a window is visible; stop when that no longer holds, the game or the quality changes,
-/// or the capture ended by itself.
+/// The decoupled branch of `yd` (module 489496): capture the visible game window while Clipping and no-stream game
+/// recording are on, nothing of ours streams and a game with a window is visible; stop when that no longer holds, the
+/// game or the quality changes, or the capture ended by itself.
 pub fn plan(s: &Situation) -> Plan {
-    let wanted = s.enabled && !s.own_stream && s.location_set && s.game.is_some();
+    let wanted = s.enabled && s.decoupled && !s.own_stream && s.location_set && s.game.is_some();
     let mut stop = None;
     let mut running = false;
     if let Some((game, quality, ended)) = &s.running {
@@ -312,7 +333,14 @@ pub fn plan(s: &Situation) -> Plan {
         } else if s.own_stream {
             stop = Some("a stream took over the clip buffer".to_owned());
         } else if !wanted {
-            stop = Some("clipping off, no game or no storage location".to_owned());
+            stop = Some(
+                if !s.decoupled {
+                    "background game clipping turned off"
+                } else {
+                    "clipping off, no game or no storage location"
+                }
+                .to_owned(),
+            );
         } else if s.game.is_none_or(|candidate| !candidate.same_target(game)) {
             stop = Some("the game changed".to_owned());
         } else if *quality != s.quality {
@@ -416,7 +444,10 @@ impl GameCapture {
         let video_keyframe = last_keyframe.clone();
         let on_video = move |frame: dc_media::EncodedFrame| {
             if frame.keyframe && video_tap.recording() {
-                video_keyframe.store(encode_keyframe_ms(origin, Instant::now()), Ordering::Release);
+                video_keyframe.store(
+                    encode_keyframe_ms(origin, Instant::now()),
+                    Ordering::Release,
+                );
             }
             video_tap.push_video(&frame);
         };
@@ -489,8 +520,8 @@ impl GameCapture {
         false
     }
 
-    /// Why the capture has ended, when it has: the game's window went away, or a stream took the buffer over (its
-    /// sender feeds the same clips, so this capture steps aside).
+    /// Why the capture has ended, when it has: the game's window went away, stalled on a frozen frame,
+    /// or a stream took the buffer over (its sender feeds the same clips, so this capture steps aside).
     pub fn ended(&self) -> Option<String> {
         if !self.tap.is_live() {
             return Some("a stream took over the clip buffer".to_owned());
@@ -501,6 +532,13 @@ impl GameCapture {
                     .error()
                     .unwrap_or_else(|| "the capture ended".to_owned()),
             ),
+            Source::Window(worker)
+                if worker.captured() > 0
+                    && worker.stale_for() >= Duration::from_secs(20)
+                    && !is_window_minimized(self.game.window) =>
+            {
+                Some("the game capture stalled on a still frame; restarting".to_owned())
+            }
             Source::Test(test) if test.finished() => Some("the test source ended".to_owned()),
             _ => None,
         }
@@ -628,6 +666,7 @@ mod tests {
     fn base(game: &Game) -> Situation<'_> {
         Situation {
             enabled: true,
+            decoupled: true,
             own_stream: false,
             location_set: true,
             game: Some(game),
@@ -786,7 +825,10 @@ mod tests {
         assert_eq!(since_keyframe(origin, 0, origin + s(5)), None);
         let raw_at_origin = encode_keyframe_ms(origin, origin);
         assert_eq!(raw_at_origin, 1);
-        assert_eq!(since_keyframe(origin, raw_at_origin, origin + s(2)), Some(s(2)));
+        assert_eq!(
+            since_keyframe(origin, raw_at_origin, origin + s(2)),
+            Some(s(2))
+        );
         let raw_later = encode_keyframe_ms(origin, origin + ms(1250));
         assert_eq!(
             since_keyframe(origin, raw_later, origin + ms(3250)),
@@ -876,7 +918,10 @@ mod tests {
         let mut debounce = GameChangeDebounce::default();
 
         // Start a pending switch at t0.
-        assert_eq!(debounce.resolve(Some(&g), false, Some(&other), t0), Some(&g));
+        assert_eq!(
+            debounce.resolve(Some(&g), false, Some(&other), t0),
+            Some(&g)
+        );
 
         // Capture ended (`ended.is_some()`): passes `other` through immediately and stops with ended reason.
         let eff = debounce.resolve(Some(&g), true, Some(&other), t0 + ms(100));
@@ -886,7 +931,10 @@ mod tests {
         assert_eq!(plan(&s).stop.as_deref(), Some("window closed"));
 
         // Visible game becomes `None`: stops immediately.
-        assert_eq!(debounce.resolve(Some(&g), false, Some(&other), t0), Some(&g));
+        assert_eq!(
+            debounce.resolve(Some(&g), false, Some(&other), t0),
+            Some(&g)
+        );
         let none_eff = debounce.resolve(Some(&g), false, None, t0 + ms(100));
         assert_eq!(none_eff, None);
         let mut s = base(&g);
@@ -964,5 +1012,65 @@ mod tests {
         };
         assert!(!initial.same_target(&diff_hwnd));
         assert!(!initial.same_target(&diff_pid));
+    }
+
+    #[test]
+    fn decoupled_option_gates_no_stream_capture_and_leaves_stream_handover_alone() {
+        let g = game(1);
+
+        // No stream, decoupled off: never starts a standalone capture.
+        let mut s = base(&g);
+        s.decoupled = false;
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: None,
+                start: false,
+            }
+        );
+
+        // Turning decoupled off while a standalone capture is running stops it immediately.
+        s.running = Some((&g, s.quality, None));
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: Some("background game clipping turned off".to_owned()),
+                start: false,
+            }
+        );
+
+        // No stream, decoupled on: starts standalone capture.
+        let mut s = base(&g);
+        s.decoupled = true;
+        assert_eq!(
+            plan(&s),
+            Plan {
+                stop: None,
+                start: true,
+            }
+        );
+
+        // Active stream with decoupled off or on: standalone capture does not start,
+        // and any running standalone capture yields to the stream.
+        for decoupled in [false, true] {
+            let mut s = base(&g);
+            s.decoupled = decoupled;
+            s.own_stream = true;
+            assert_eq!(
+                plan(&s),
+                Plan {
+                    stop: None,
+                    start: false,
+                }
+            );
+            s.running = Some((&g, s.quality, None));
+            assert_eq!(
+                plan(&s),
+                Plan {
+                    stop: Some("a stream took over the clip buffer".to_owned()),
+                    start: false,
+                }
+            );
+        }
     }
 }

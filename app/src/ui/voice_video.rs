@@ -6,7 +6,9 @@
 //! stream can be shown, as soon as it is decoded.
 
 use super::Root;
-use super::video_tiles::{Cover, Key, ShownSizes, Slots, Spare, TileBounds, bgra_fitted};
+use super::video_tiles::{
+    Cover, Key, ShownSizes, Slots, Spare, TileBounds, bgra_fitted, mirror_rows, mirrored,
+};
 use crate::net::Request;
 use dc_proto::op::Op;
 use dc_voice::{
@@ -66,6 +68,17 @@ fn synthetic_spec(text: &str) -> Option<(u32, u32, u32, u64)> {
     .then_some((width, height, fps, seconds))
 }
 
+/// Whether the capture build was told to leave a new picture's frame to the view's notify and to trim under a shown
+/// picture, as before each picture woke its window (`GRAVECORD_PERF_LEGACY=stream-wake`).
+fn stream_wake_legacy() -> bool {
+    #[cfg(feature = "capture")]
+    {
+        crate::perf::legacy("stream-wake")
+    }
+    #[cfg(not(feature = "capture"))]
+    false
+}
+
 /// A source's latest picture: its sequence number, the picture and the colour its stream declares.
 type Latest = (u64, Arc<dc_media::Picture>, dc_media::Colour);
 
@@ -93,6 +106,10 @@ impl Frames {
             return;
         }
         let seq = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(feature = "capture")]
+        if matches!(frame.source, VideoSource::Stream(_)) {
+            super::stream_probe::stored(seq);
+        }
         {
             let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
             let entry = arrived
@@ -242,6 +259,32 @@ fn allows_multiple(forced: bool, others_watched: usize) -> bool {
     forced || others_watched >= 2
 }
 
+/// Watchers have an error on their video tile. A failed sender loses that
+/// tile, so surface the error after removing it. A stopped share stays quiet.
+fn share_error_message(
+    role: Role,
+    previous: StreamStatus,
+    ended: EndReason,
+) -> Option<&'static str> {
+    if role != Role::Send {
+        return None;
+    }
+    match (ended, previous) {
+        (_, StreamStatus::Ended(_)) => None,
+        // STREAM_DELETE (616356): a refusal and a server safety limit are
+        // terminal even when the capture device itself is working.
+        (EndReason::Unauthorized, _) => Some(dc_intl::t("uQn9B8")),
+        (EndReason::RateLimited, _) => Some(dc_intl::t("kJwpBW")),
+        (EndReason::Failed, StreamStatus::Starting | StreamStatus::Connecting) => {
+            Some(dc_intl::t("0jrNET"))
+        }
+        (EndReason::Failed, StreamStatus::Live | StreamStatus::Paused) => {
+            Some(dc_intl::t("GFr0GR"))
+        }
+        _ => None,
+    }
+}
+
 /// One stream this client sends or watches.
 struct Live {
     generation: u64,
@@ -275,13 +318,72 @@ fn stream_backoff() -> dc_gateway::backoff::Backoff {
     dc_gateway::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(10))
 }
 
+/// What a stream we send captures: a display/window or a capture device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StartedSource {
+    Screen(dc_media::screen::SourceId, u32, u32, u32, String),
+    Device {
+        device_id: String,
+        audio_device: Option<String>,
+    },
+}
+
+impl StartedSource {
+    pub(super) fn from_screen(source: &dc_media::screen::Source) -> Self {
+        Self::Screen(
+            source.id,
+            source.width,
+            source.height,
+            source.refresh_hz,
+            source.name.clone(),
+        )
+    }
+
+    pub(super) fn to_screen_source(&self) -> Option<dc_media::screen::Source> {
+        match self {
+            Self::Screen(id, width, height, refresh_hz, name) => Some(dc_media::screen::Source {
+                id: *id,
+                name: name.clone(),
+                width: *width,
+                height: *height,
+                refresh_hz: *refresh_hz,
+                icon: None,
+            }),
+            Self::Device { .. } => None,
+        }
+    }
+}
+
 /// What a stream we send was started with.
 #[derive(Clone, Debug)]
 pub(super) struct Started {
+    /// The last owner releases the desktop portal, including on a server-side stop.
+    #[cfg(target_os = "linux")]
+    pub _pick: Option<Arc<dc_media::screen::StreamPick>>,
     pub name: String,
-    pub info: dc_media::screen::Source,
+    pub source: StartedSource,
     pub quality: (dc_media::screen::Resolution, u32),
     pub icon: Option<Arc<RenderImage>>,
+}
+
+impl Started {
+    pub(super) fn screen_id(&self) -> Option<dc_media::screen::SourceId> {
+        match &self.source {
+            StartedSource::Screen(id, ..) => Some(*id),
+            StartedSource::Device { .. } => None,
+        }
+    }
+
+    pub(super) fn device_id(&self) -> Option<&str> {
+        match &self.source {
+            StartedSource::Device { device_id, .. } => Some(device_id.as_str()),
+            StartedSource::Screen(..) => None,
+        }
+    }
+
+    pub(super) fn is_device(&self) -> bool {
+        matches!(self.source, StartedSource::Device { .. })
+    }
 }
 
 /// What the call view needs of a stream: its state and, for ours, what it was started with.
@@ -330,6 +432,9 @@ pub(super) struct Video {
     /// Own stream queued to restart after Change Stream / Stream Quality / Share Stream Audio once `STREAM_DELETE`
     /// completes (or the short fallback timer fires).
     pending_restart: Option<PendingRestart>,
+    /// Follows a running game across launcher and match windows (`ApplicationSwitchingManager` / `StreamDirector`,
+    /// module 596339), reconfiguring video and soundshare in place when the active game window changes.
+    pub(super) stream_director: Option<dc_state::running_games::StreamDirector>,
     /// The focused stream we watched, which its owner ended: `ApplicationStreamingStore` keeps it `ENDED` (module
     /// 616356 closes every other ended stream at once), and its tile says "This stream has ended." (module 566331)
     /// until Close Stream.
@@ -852,6 +957,27 @@ pub(super) fn set_pause_own_preview_unfocused(on: bool) {
     crate::storage::set("UnsyncedUserSettingsStore", store);
 }
 
+/// Message shown when the user tries to open or switch to a camera held by their own Go Live device stream.
+pub(in crate::ui) const GO_LIVE_CAMERA_CONFLICT: &str = "This device is currently being shared as a Go Live stream. Stop streaming or choose another camera.";
+
+fn apply_camera_choice(
+    id: &str,
+    camera_wanted: bool,
+    stream_device_id: Option<&str>,
+    devices: &[dc_media::camera::CameraDevice],
+    persist: impl FnOnce(&str),
+) -> Result<(), &'static str> {
+    if camera_wanted
+        && stream_device_id.is_some_and(|stream_id| {
+            super::go_live::same_camera_device(Some(id), stream_id, devices)
+        })
+    {
+        return Err(GO_LIVE_CAMERA_CONFLICT);
+    }
+    persist(id);
+    Ok(())
+}
+
 impl Root {
     /// Records the main window's native handle (once) and wakes paused video conversion as soon as focus returns.
     pub(super) fn video_note_window(&mut self, window: &gpui::Window, cx: &mut Context<Self>) {
@@ -897,6 +1023,7 @@ impl Root {
         };
         call.controls
             .set_video_gpu_adapter_luid(self.video.gpu_adapter_luid);
+        self.apply_disabled_cameras();
         call.controls
             .set_video_sink(Some(Arc::new(move |frame| frames.store(frame))));
         self.apply_stream_attenuation();
@@ -941,6 +1068,36 @@ impl Root {
                 && (call.fockytv_cameras.viewing(state.user_id)
                     || (call.camera && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)))
         })
+    }
+
+    /// Whether a call or stream picture is on screen: one was presented or drawn within the last [`NV12_FRESH`].
+    /// Pictures presented in place do not count as window draws, so the idle trim would otherwise take such a window
+    /// for a quiet one.
+    pub(super) fn video_showing(&self, now: std::time::Instant) -> bool {
+        !stream_wake_legacy()
+            && self.call.is_some()
+            && (self
+                .video
+                .nv12_drawn
+                .borrow()
+                .values()
+                .any(|at| now.saturating_duration_since(*at) < NV12_FRESH)
+                || self.video.shown.borrow().any_fresh(now))
+    }
+
+    /// A new picture needs a frame of the window that shows it. Notifying the view dirties the window, but a window
+    /// already marked dirty is not woken again; a next-frame callback always wakes the window's frame source, so every
+    /// picture gets its own frame whether or not anything else (pointer, motion, another view) asks for one.
+    fn video_wake_frame(&self, cx: &mut Context<Self>) {
+        if stream_wake_legacy() {
+            return;
+        }
+        let popout = self.vv.popout.map(gpui::AnyWindowHandle::from);
+        for handle in [self.video.main_window, popout].into_iter().flatten() {
+            let _ = gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                window.on_next_frame(|_, _| {});
+            });
+        }
     }
 
     /// Whether the picture of a source can still be on a tile: a camera is on in the call's voice states (ours by
@@ -1126,7 +1283,16 @@ impl Root {
                     generation: seq,
                     width: picture.width,
                     height: picture.height,
-                    source: nv12_source(picture),
+                    source: {
+                        let source = nv12_source(picture);
+                        #[cfg(feature = "capture")]
+                        let source = if matches!(key.1, VideoSource::Stream(_)) {
+                            super::stream_probe::wrap(source, seq)
+                        } else {
+                            source
+                        };
+                        source
+                    },
                     colour: gpui::Nv12Colour {
                         bt709: colour.bt709,
                         full_range: colour.full_range,
@@ -1139,14 +1305,26 @@ impl Root {
                 #[cfg(windows)]
                 let presented = held.is_some()
                     && target_window.is_some_and(|handle| {
-                        gpui::AppContext::update_window(cx, handle, |_, window, _| {
-                            window.present_nv12(frame.clone())
-                        })
-                        .unwrap_or(false)
+                        #[cfg(windows)]
+                        {
+                            gpui::AppContext::update_window(cx, handle, |_, window, _| {
+                                window.present_nv12(frame.clone())
+                            })
+                            .unwrap_or(false)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = (handle, &frame);
+                            false
+                        }
                     });
                 #[cfg(not(windows))]
                 let presented = false;
                 if presented {
+                    #[cfg(feature = "capture")]
+                    if matches!(key.1, VideoSource::Stream(_)) {
+                        super::stream_probe::taken();
+                    }
                     self.video.nv12_drawn.borrow_mut().insert(key, now);
                     self.video.nv12.insert(key, (seq, frame));
                     self.video.nv12_tally[0] += 1;
@@ -1175,6 +1353,10 @@ impl Root {
                     }
                     continue;
                 }
+                #[cfg(feature = "capture")]
+                if matches!(key.1, VideoSource::Stream(_)) {
+                    super::stream_probe::taken();
+                }
                 self.video.nv12.insert(key, (seq, frame));
                 self.video.nv12_tally[1] += 1;
                 self.video.health.borrow_mut().converted(key, true, now);
@@ -1193,11 +1375,14 @@ impl Root {
         }
         if root_changed {
             cx.notify();
-        } else if popout_changed
-            && let Some(popout) = self.vv.popout
-            && popout.update(cx, |_, _, cx| cx.notify()).is_err()
-        {
-            cx.notify();
+            self.video_wake_frame(cx);
+        } else if popout_changed {
+            if let Some(popout) = self.vv.popout
+                && popout.update(cx, |_, _, cx| cx.notify()).is_err()
+            {
+                cx.notify();
+            }
+            self.video_wake_frame(cx);
         }
         // A source converted on the CPU that waits because no view drew it lately asks for a redraw now and then, as
         // an NV12 one does: a view that still shows it draws it and asks for its latest picture (`video_shown`).
@@ -1216,6 +1401,7 @@ impl Root {
         }
         if probe {
             cx.notify();
+            self.video_wake_frame(cx);
         }
         self.video.held = holding;
         // Gate outgoing screen-share GPU->CPU NV12 preview readbacks when own preview isn't visibly drawn.
@@ -1296,13 +1482,23 @@ impl Root {
                 .borrow()
                 .fit(&key, picture.width, picture.height, now);
             let spare = self.video.spares.remove(&key).unwrap_or_default();
+            let mirror = mirrored(
+                key,
+                me,
+                super::plugin_hooks::equi_tweaks::no_mirrored_camera(),
+            );
             cx.spawn(async move |this, cx| {
                 let (pixels, spare) = cx
                     .background_executor()
                     .spawn(async move {
                         // A panic here must still free the tile for its next picture.
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            bgra_fitted(&picture, fit, colour, spare)
+                            let (mut pixels, spare) = bgra_fitted(&picture, fit, colour, spare);
+                            if mirror && let Some(pixels) = pixels.as_mut() {
+                                let width = pixels.width() as usize;
+                                mirror_rows(pixels, width);
+                            }
+                            (pixels, spare)
                         }))
                         .unwrap_or_else(|_| {
                             warn!("video tile: a picture conversion panicked");
@@ -1334,6 +1530,10 @@ impl Root {
                         None
                     };
                     let had_image = image.is_some();
+                    #[cfg(feature = "capture")]
+                    if had_image && matches!(key.1, VideoSource::Stream(_)) {
+                        super::stream_probe::taken();
+                    }
                     if accepted {
                         root.video.health.borrow_mut().converted(
                             key,
@@ -1363,6 +1563,7 @@ impl Root {
                     root.video_convert(cx);
                     if had_image {
                         cx.notify();
+                        root.video_wake_frame(cx);
                     }
                 });
             })
@@ -1391,10 +1592,17 @@ impl Root {
         let shown = match shown {
             _ if self.call_popped_out() => Shown::Whole,
             Shown::Contain(w, h) => Shown::Contain(w * scale, h * scale),
+            Shown::Cover(w, h) => Shown::Cover(w * scale, h * scale),
             Shown::Whole => Shown::Whole,
         };
         let now = std::time::Instant::now();
         self.video.health.borrow_mut().drawn(key, now);
+        #[cfg(feature = "capture")]
+        if matches!(key.1, VideoSource::Stream(_))
+            && let Some(seq) = self.video.images.shown_seq(&key)
+        {
+            super::stream_probe::drawn(seq);
+        }
         let mut sizes = self.video.shown.borrow_mut();
         let was_drawn = sizes.fresh(&key, now);
         sizes.note(key, shown, now);
@@ -1584,20 +1792,29 @@ impl Root {
         frame: Arc<gpui::Nv12Frame>,
         corner_radius: gpui::Pixels,
     ) -> gpui::Canvas<()> {
+        Self::video_nv12_view_fitted(frame, corner_radius, gpui::ObjectFit::Contain)
+    }
+    pub(super) fn video_nv12_view_fitted(
+        frame: Arc<gpui::Nv12Frame>,
+        corner_radius: gpui::Pixels,
+        fit: gpui::ObjectFit,
+    ) -> gpui::Canvas<()> {
         gpui::canvas(
             |_, _, _| {},
             move |bounds, (), window, _| {
-                let fitted = gpui::ObjectFit::Contain.get_bounds(
-                    bounds,
-                    gpui::size(
-                        gpui::DevicePixels(frame.width as i32),
-                        gpui::DevicePixels(frame.height as i32),
-                    ),
-                );
                 #[cfg(windows)]
-                window.paint_nv12_rounded(fitted, corner_radius, frame);
+                {
+                    let fitted = fit.get_bounds(
+                        bounds,
+                        gpui::size(
+                            gpui::DevicePixels(frame.width as i32),
+                            gpui::DevicePixels(frame.height as i32),
+                        ),
+                    );
+                    window.paint_nv12_rounded(fitted, corner_radius, frame);
+                }
                 #[cfg(not(windows))]
-                let _ = (fitted, corner_radius, frame, window);
+                let _ = (bounds, corner_radius, frame, window, fit);
             },
         )
     }
@@ -1804,13 +2021,44 @@ impl Root {
         } else {
             let devices = dc_voice::camera_devices();
             let device = super::settings::voice_camera::chosen(&devices).unwrap_or_default();
+            if self.own_stream_uses_camera_device(&device, &devices) {
+                self.camera_error = Some(GO_LIVE_CAMERA_CONFLICT.to_owned());
+                cx.notify();
+                return;
+            }
             if self.fockytv_takes_go_live() {
                 self.fockytv_camera_start(device);
             } else {
-                controls.set_camera(Some(device));
+                match self.voice.camera.closing.take() {
+                    // The test camera is still closing: the call opens the device once it is free.
+                    Some(closing) => {
+                        let controls = controls.clone();
+                        cx.spawn(async move |_, _| {
+                            closing.await;
+                            controls.set_camera(Some(device));
+                        })
+                        .detach();
+                    }
+                    None => controls.set_camera(Some(device)),
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Whether our active Go Live capture-device stream currently holds `camera_device` (empty means default camera).
+    pub(in crate::ui) fn own_stream_uses_camera_device(
+        &self,
+        camera_device: &str,
+        devices: &[dc_media::camera::CameraDevice],
+    ) -> bool {
+        let Some(started) = self.own_started() else {
+            return false;
+        };
+        let Some(stream_device_id) = started.device_id() else {
+            return false;
+        };
+        super::go_live::same_camera_device(Some(camera_device), stream_device_id, devices)
     }
 
     /// `Event::VideoState` and `Event::CameraFailed`; true when the event was one of them.
@@ -1897,10 +2145,17 @@ impl Root {
 
     /// Whether we are sending a stream (`getCurrentUserActiveStream() != null`).
     pub(in crate::ui) fn own_stream_active(&self) -> bool {
+        self.own_stream_viewers().is_some()
+    }
+
+    /// An empty list still means we are sharing. Game cards only need
+    /// the current viewers, not a copy of the whole stream description.
+    pub(super) fn own_stream_viewers(&self) -> Option<&[u64]> {
         self.video
             .streams
             .values()
-            .any(|live| live.last.role == Role::Send)
+            .find(|live| live.last.role == Role::Send)
+            .map(|live| live.last.viewer_ids.as_slice())
     }
 
     /// Whether anyone but us is in the call's channel.
@@ -1943,7 +2198,7 @@ impl Root {
         };
         let (guild, channel) = (call.guild, call.channel);
         let guild = (guild != 0).then_some(guild);
-        self.clips_stream_starting(&started.name, started.info.id);
+        self.clips_stream_starting(&started.name, started.screen_id());
         let key = match guild {
             Some(guild) => StreamKey::Guild {
                 guild,
@@ -1976,7 +2231,7 @@ impl Root {
         controls.set_local_preview(initial_local_preview);
         self.video.own_preview_paused = !initial_local_preview;
         // FockyTV: the Go Live's live on its server starts with it, or goes on when this is the same Go Live.
-        self.fockytv_go_live(&controls, &started, source, carried);
+        self.fockytv_go_live(&controls, &started, source.clone(), carried);
         let tracker = Tracker::new(key, Role::Send, me, session, Instant::now());
         let last = tracker.current();
         self.video.streams.insert(
@@ -1985,7 +2240,7 @@ impl Root {
                 generation,
                 tracker,
                 controls,
-                source: Some(source),
+                source: Some(source.clone()),
                 connected: false,
                 retry: stream_backoff(),
                 last,
@@ -2055,10 +2310,10 @@ impl Root {
             let source_changed = live
                 .started
                 .as_ref()
-                .is_none_or(|prev| prev.info.id != started.info.id || prev.name != started.name);
+                .is_none_or(|prev| prev.source != started.source || prev.name != started.name);
             let quality = started.quality;
-            let clip_meta = source_changed.then(|| (started.name.clone(), started.info.id));
-            live.source = Some(source);
+            let clip_meta = source_changed.then(|| (started.name.clone(), started.screen_id()));
+            live.source = Some(source.clone());
             live.started = Some(started);
             live.controls.reconfigure(source);
             if let Some((name, id)) = clip_meta {
@@ -2081,7 +2336,9 @@ impl Root {
             .streams
             .get(&key)
             .and_then(|live| live.controls.mirror());
+        let director = self.video.stream_director.clone();
         self.stream_stop_key(key, cx);
+        self.video.stream_director = director;
         self.video.pending_restart = Some(PendingRestart {
             key,
             mirror,
@@ -2231,8 +2488,10 @@ impl Root {
                 format!("push-to-talk mode={}", self.kb_push_to_talk())
             }
             ["ptt-event", value @ ("on" | "off")] => {
-                dc_voice::prefs().processing.set_push_to_talk_held(*value == "on");
-                self.ptt_held_changed(*value == "on");
+                use crate::ui::settings::{Talk, set_push_to_talk_held};
+                // A report of the system-wide hook.
+                set_push_to_talk_held(Talk::Hook, *value == "on");
+                self.ptt_held_changed();
                 cx.notify();
                 format!(
                     "ptt={} engine={}",
@@ -2283,6 +2542,38 @@ impl Root {
             _ => "usage: voice join | voice leave | voice state | voice engine | voice status <text|clear>"
                 .to_owned(),
         }
+    }
+
+    /// Supply two different pictures to the local DM call fixture without
+    /// opening a camera or contacting a peer. Use after fake-live watch.
+    #[cfg(feature = "capture")]
+    pub(super) fn fixture_cameras(
+        &mut self,
+        me: u64,
+        other: u64,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        if !crate::inert::on() || self.call.is_none() {
+            return "requires an inert call";
+        }
+        if !self.video.pumping {
+            self.video_call_started(cx);
+        }
+        for (user, phase) in [(other, 7), (me, 83)] {
+            self.video.frames.store(dc_voice::RemoteFrame {
+                user,
+                source: dc_voice::VideoSource::Camera,
+                picture: dc_media::Picture::from_bytes(
+                    320,
+                    180,
+                    dc_media::Layout::I420,
+                    dc_media::synthetic::pattern_i420(320, 180, phase),
+                ),
+                colour: dc_media::Colour::default(),
+            });
+        }
+        cx.notify();
+        "two synthetic camera frames"
     }
 
     /// Capture only: a stream shown as live without a connection, ours (`watch` false) or the test person's that this
@@ -2390,15 +2681,16 @@ impl Root {
                 bitrate,
             },
             Started {
+                #[cfg(target_os = "linux")]
+                _pick: None,
                 name: "Synthetic".to_owned(),
-                info: dc_media::screen::Source {
-                    id: dc_media::screen::SourceId::Display(1),
-                    name: "Synthetic".to_owned(),
+                source: StartedSource::Screen(
+                    dc_media::screen::SourceId::Display(1),
                     width,
                     height,
-                    refresh_hz: fps,
-                    icon: None,
-                },
+                    fps,
+                    "Synthetic".to_owned(),
+                ),
                 quality: if asked.is_some() {
                     (dc_media::screen::Resolution::Source, fps)
                 } else {
@@ -2467,8 +2759,12 @@ impl Root {
 
     /// The call is left: every stream watched or sent in it ends, and no watch waits for it any more.
     pub(crate) fn streams_stop_all(&mut self, cx: &mut Context<Self>) {
+        if dc_media::screen::DESKTOP_PICKS && self.go_live.is_some() {
+            self.close_go_live(cx);
+        }
         self.video.pending_watch = None;
         self.video.pending_restart = None;
+        self.video.stream_director = None;
         self.video.ended_focus = None;
         self.video.ended_failed = false;
         self.video.watched_owners.clear();
@@ -2515,9 +2811,27 @@ impl Root {
         cx.notify();
     }
 
+    pub(in crate::ui) fn toggle_screen_share_keybind(&mut self, cx: &mut Context<Self>) {
+        // Allow stopping even when the channel's permissions just changed.
+        // Do not end a stream being watched, or the call itself.
+        if self.own_stream_active() || self.video.pending_restart.is_some() {
+            if self.go_live.is_some() {
+                self.close_go_live(cx);
+            }
+            self.stream_stop(cx);
+        } else if self.go_live.is_some() {
+            self.close_go_live(cx);
+        } else if self.call.as_ref().is_some_and(|call| call.connected)
+            && self.game_stream_allowed()
+        {
+            self.go_live_from_keybind(cx);
+        }
+    }
+
     /// Ends the stream we send, if any (op 19 and the connection).
     pub(crate) fn stream_stop(&mut self, cx: &mut Context<Self>) {
         self.video.pending_restart = None;
+        self.video.stream_director = None;
         let own: Vec<StreamKey> = self
             .video
             .streams
@@ -2529,8 +2843,6 @@ impl Root {
         for key in own {
             self.stream_stop_key(key, cx);
         }
-        // What the desktop's picker gave ends with the stream, and the desktop stops showing it as shared.
-        dc_media::screen::forget_pick();
         // `stopStream` (`D` of module 401843) closes the stream with `canShowFeedback` (module 220162, STREAM_CLOSE).
         if stopped {
             self.possibly_show_feedback(super::feedback::Kind::Stream { streamer: true }, cx);
@@ -2546,6 +2858,7 @@ impl Root {
         live.controls.stop();
         self.video_forget_stream(key.owner(), cx);
         if live.last.role == Role::Send {
+            self.video.stream_director = None;
             self.streamer_mode_on_stream(false);
             self.sync_quest_heartbeats(cx);
         }
@@ -2674,9 +2987,32 @@ impl Root {
     }
 
     /// Picks the camera in Voice & Video or the camera menu: stored in `audio.video_device`, and switched to at once
-    /// when our camera is on.
+    /// when our camera is on. Refuses before updating storage when our active camera would collide with our own Go Live
+    /// capture-device stream.
     pub(super) fn choose_camera(&mut self, id: String, cx: &mut Context<Self>) {
-        crate::storage::set("audio.video_device", Value::String(id.clone()));
+        let camera_wanted = self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.controls.camera_wanted());
+        let stream_device_id = self
+            .own_started()
+            .and_then(|started| started.device_id().map(str::to_owned));
+        let devices = if camera_wanted && stream_device_id.is_some() {
+            dc_voice::camera_devices()
+        } else {
+            Vec::new()
+        };
+        if let Err(error) = apply_camera_choice(
+            &id,
+            camera_wanted,
+            stream_device_id.as_deref(),
+            &devices,
+            |chosen| crate::storage::set("audio.video_device", Value::String(chosen.to_owned())),
+        ) {
+            self.camera_error = Some(error.to_owned());
+            cx.notify();
+            return;
+        }
         if let Some(call) = &self.call {
             if call.fockytv_cameras.publishing() {
                 self.fockytv_camera_stop();
@@ -3005,7 +3341,7 @@ impl Root {
                     info!("stream: both dispatches in, connecting");
                 }
                 live.connected = true;
-                let source = live.source;
+                let source = live.source.clone();
                 let controls = live.controls.clone();
                 let generation = live.generation;
                 let _ = self.requests.send(Request::StreamConnect {
@@ -3125,8 +3461,12 @@ impl Root {
             .detach();
             return;
         }
+        let device_error = match &event {
+            StreamEvent::Ended { reason } => dc_voice::device_stream_error(reason),
+            _ => None,
+        };
         if let Some(update) = live.tracker.connection(&event) {
-            self.stream_changed(update, true, cx);
+            self.stream_changed_with_detail(update, true, device_error, cx);
         }
     }
 
@@ -3191,15 +3531,135 @@ impl Root {
         let hub = call.controls.hub();
         let _ = self.requests.send(Request::StreamConnect {
             join,
-            source: live.source,
+            source: live.source.clone(),
             hub,
             controls: live.controls.clone(),
             generation,
         });
     }
 
+    /// `ApplicationSwitchingManager._onGameDetectionUpdate` (module 596339): while our own stream follows a detected
+    /// game (such as a launcher transitioning into a match window), re-evaluates the target window on each scan and
+    /// switches both video and process-loopback audio in place when the target window changes.
+    #[cfg(all(windows, not(feature = "capture")))]
+    pub(super) fn stream_follow_running_games(&mut self, cx: &mut Context<Self>) {
+        use dc_state::running_games::{DirectorAction, StreamApp};
+        let Some(director) = self.video.stream_director.clone() else {
+            return;
+        };
+        if !self.own_stream_active() {
+            // A restart has no stream for a moment and goes on with the same game.
+            if self.video.pending_restart.is_none() {
+                self.video.stream_director = None;
+            }
+            return;
+        }
+        let expected_current = director.current().clone();
+        let running: Vec<dc_state::running_games::Game> =
+            self.detect.store.running_games().to_vec();
+        cx.spawn(async move |this, cx| {
+            let switched = cx
+                .background_executor()
+                .spawn(async move {
+                    let apps: Vec<StreamApp> = running
+                        .iter()
+                        .filter_map(|game| {
+                            let hwnd = game.pid.and_then(dc_detect::main_window);
+                            StreamApp::from_game(game, hwnd)
+                        })
+                        .collect();
+                    let mut next = director;
+                    match next.on_update(&apps) {
+                        DirectorAction::Switch(target) => {
+                            let hwnd = target.window_handle?;
+                            let source = dc_media::screen::window_source_fallback(
+                                hwnd,
+                                &target.name,
+                            )?;
+                            Some((next, target, source))
+                        }
+                        DirectorAction::Keep | DirectorAction::Pause | DirectorAction::Stop => None,
+                    }
+                })
+                .await;
+            let Some((next_director, target, source)) = switched else {
+                return;
+            };
+            let _ = this.update(cx, |root, cx| {
+                if !root.own_stream_active()
+                    || root
+                        .video
+                        .stream_director
+                        .as_ref()
+                        .is_none_or(|current| current.current() != &expected_current)
+                {
+                    return;
+                }
+                let prefs = super::go_live::Prefs::load();
+                let account = root.stream_account();
+                let (_, resolution, fps) = prefs.start_choice(account);
+                let Some((settings, resolution_used, fps_used)) =
+                    super::go_live::settings_for(&source, resolution, fps, prefs.sound)
+                else {
+                    return;
+                };
+                let icon = source
+                    .icon
+                    .as_ref()
+                    .and_then(super::video_tiles::render_image);
+                let display_name = if target.name.is_empty() {
+                    source.name.clone()
+                } else {
+                    target.name.clone()
+                };
+                info!(
+                    from_pid = expected_current.pid,
+                    from_window = ?expected_current.window_handle,
+                    to_pid = target.pid,
+                    to_window = ?target.window_handle,
+                    exe = %target.exe_name,
+                    sound = prefs.sound,
+                    "stream: following detected game to new window"
+                );
+                root.video.stream_director = Some(next_director);
+                let focus = root.vv.focus.tile;
+                root.stream_restart(
+                    StreamSource::Screen(settings),
+                    Started {
+                        #[cfg(target_os = "linux")]
+                        _pick: None,
+                        name: display_name,
+                        source: StartedSource::from_screen(&source),
+                        quality: (resolution_used, fps_used),
+                        icon,
+                    },
+                    focus,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(all(windows, not(feature = "capture"))))]
+    pub(super) fn stream_follow_running_games(&mut self, _cx: &mut Context<Self>) {
+        if self.video.stream_director.is_some() && !self.own_stream_active() {
+            self.video.stream_director = None;
+        }
+    }
+
     /// Records a status change; an ended stream is dropped, and the gateway told when it does not know yet.
     fn stream_changed(&mut self, update: StreamUpdate, tell_gateway: bool, cx: &mut Context<Self>) {
+        self.stream_changed_with_detail(update, tell_gateway, None, cx);
+    }
+
+    fn stream_changed_with_detail(
+        &mut self,
+        update: StreamUpdate,
+        tell_gateway: bool,
+        device_error: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
         info!(status = ?update.status, viewers = update.viewers, "stream status");
         let key = update.key;
         if let StreamStatus::Ended(reason) = update.status {
@@ -3210,6 +3670,7 @@ impl Root {
                 let focused =
                     self.vv.focus.tile == Some((key.owner(), super::video_tiles::TileKind::Stream));
                 if live.last.role == Role::Send {
+                    self.video.stream_director = None;
                     self.streamer_mode_on_stream(false);
                     self.video.pending_restart = None;
                     if focused {
@@ -3233,7 +3694,7 @@ impl Root {
                     self.video.ended_failed = false;
                 }
                 // Module 768088: a watched stream on screen that failed stays as "Stream failed to start :(".
-                if reason == EndReason::Failed
+                if matches!(reason, EndReason::Failed | EndReason::Unauthorized)
                     && live.last.role == Role::Watch
                     && focused
                     && !self.is_stage_voice_channel(key.guild().unwrap_or(0), key.channel())
@@ -3242,6 +3703,21 @@ impl Root {
                     self.video.ended_failed = true;
                 }
                 live.controls.stop();
+                if reason == EndReason::CaptureDenied
+                    && live.last.role == Role::Send
+                    && !matches!(live.last.status, StreamStatus::Ended(_))
+                {
+                    self.screen_capture_denied(cx);
+                } else if let Some(detail) = device_error
+                    && live.last.role == Role::Send
+                    && !matches!(live.last.status, StreamStatus::Ended(_))
+                {
+                    self.put_critical_toast(detail.to_owned(), cx);
+                } else if let Some(message) =
+                    share_error_message(live.last.role, live.last.status, reason)
+                {
+                    self.put_critical_toast(message.to_owned(), cx);
+                }
                 if tell_gateway && reason != EndReason::StreamFull && !live.local {
                     let _ = self.requests.send(Request::StreamOp {
                         op: Op::StreamDelete,
@@ -3281,6 +3757,171 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sender_failures_are_visible_without_warning_on_normal_stops_or_watched_streams() {
+        for status in [
+            StreamStatus::Starting,
+            StreamStatus::Connecting,
+            StreamStatus::Live,
+            StreamStatus::Paused,
+        ] {
+            assert!(share_error_message(Role::Send, status, EndReason::Failed).is_some());
+            for reason in [
+                EndReason::Failed,
+                EndReason::Unauthorized,
+                EndReason::RateLimited,
+            ] {
+                assert!(share_error_message(Role::Watch, status, reason).is_none());
+            }
+            assert!(share_error_message(Role::Send, status, EndReason::UserRequested).is_none());
+        }
+        assert_eq!(
+            share_error_message(Role::Send, StreamStatus::Connecting, EndReason::Failed),
+            Some(dc_intl::t("0jrNET"))
+        );
+        assert_eq!(
+            share_error_message(Role::Send, StreamStatus::Live, EndReason::Failed),
+            Some(dc_intl::t("GFr0GR"))
+        );
+    }
+
+    #[cfg(feature = "capture")]
+    fn test_stream(key: StreamKey, generation: u64, role: Role) -> Live {
+        let me = if role == Role::Send { key.owner() } else { 8 };
+        let tracker = Tracker::new(key, role, me, "session".into(), Instant::now());
+        Live {
+            generation,
+            last: tracker.current(),
+            tracker,
+            controls: StreamControls::new(),
+            source: None,
+            connected: false,
+            retry: stream_backoff(),
+            started: None,
+            remote_quality: None,
+            privacy_code: None,
+            video_known: false,
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn active_share_failures_report_once_and_stale_or_normal_stops_are_quiet() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut app = gpui::TestAppContext::single();
+                let (requests, _queue) = crate::net::request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let (root, cx) = app.add_window_view(|_, cx| Root::new(requests, updates, cx));
+                root.update(cx, |root, cx| {
+                    let key = StreamKey::Call {
+                        channel: 7,
+                        owner: 9,
+                    };
+                    let failure = || StreamEvent::Ended {
+                        reason: dc_voice::DisconnectReason::Failed(
+                            "Screen capture could not start",
+                        ),
+                    };
+                    for generation in [1, 2] {
+                        root.video.streams.insert(key, test_stream(key, generation, Role::Send));
+                        root.on_stream_event(generation - 1, key, failure(), cx);
+                        assert!(root.video.streams.contains_key(&key));
+                        assert!(root.app_toast.is_none());
+                        if generation == 1 {
+                            root.on_stream_event(generation, key, failure(), cx);
+                            let toast = root.app_toast.take().expect("sender failure");
+                            assert!(toast.critical);
+                            assert_eq!(toast.message, dc_intl::t("0jrNET"));
+                            root.on_stream_event(generation, key, failure(), cx);
+                        } else {
+                            let stopped = StreamEvent::Ended {
+                                reason: dc_voice::DisconnectReason::Requested,
+                            };
+                            root.on_stream_event(generation, key, stopped, cx);
+                        }
+                        assert!(!root.video.streams.contains_key(&key));
+                        assert!(root.app_toast.is_none());
+                    }
+                    let denied = || StreamEvent::Ended {
+                        reason: dc_voice::DisconnectReason::Failed(
+                            "Windows denied screen capture access",
+                        ),
+                    };
+                    root.video.streams.insert(key, test_stream(key, 11, Role::Send));
+                    root.on_stream_event(10, key, denied(), cx);
+                    assert!(root.voice_alert.is_none());
+                    root.on_stream_event(11, key, denied(), cx);
+                    assert!(!root.video.streams.contains_key(&key));
+                    assert!(matches!(root.voice_alert.take(), Some(crate::ui::voice_alerts::VoiceAlert::CaptureDenied)));
+                    assert!(root.app_toast.is_none());
+                    root.on_stream_event(11, key, denied(), cx);
+                    assert!(root.voice_alert.is_none());
+                    root.video.streams.insert(key, test_stream(key, 12, Role::Send));
+                    root.voice_alert = Some(crate::ui::voice_alerts::VoiceAlert::ChannelFull);
+                    root.on_stream_event(12, key, denied(), cx);
+                    assert!(matches!(root.voice_alert.take(), Some(crate::ui::voice_alerts::VoiceAlert::ChannelFull)));
+                    assert!(root.app_toast.take().unwrap().critical);
+                    for (reason, title) in [
+                        ("unauthorized", Some("uQn9B8")),
+                        ("safety_guild_rate_limited", Some("kJwpBW")),
+                        ("user_requested", None),
+                        ("other", None),
+                    ] {
+                        let key = StreamKey::Guild {
+                            guild: 5,
+                            channel: 7,
+                            owner: 9,
+                        };
+                        root.video.streams.insert(key, test_stream(key, 3, Role::Send));
+                        let data = serde_json::json!({"stream_key": key.to_string(), "reason": reason});
+                        root.stream_dispatch("STREAM_DELETE", &data, cx);
+                        assert!(!root.video.streams.contains_key(&key));
+                        let toast = root.app_toast.take();
+                        if let Some(title) = title {
+                            let toast = toast.expect("server refusal");
+                            assert!(toast.critical);
+                            assert_eq!(toast.message, dc_intl::t(title));
+                        } else {
+                            assert!(toast.is_none());
+                        }
+                        root.stream_dispatch("STREAM_DELETE", &data, cx);
+                        assert!(root.app_toast.is_none());
+                    }
+                    root.video.streams.insert(key, test_stream(key, 4, Role::Send));
+                    root.stream_dispatch(
+                        "STREAM_DELETE",
+                        &serde_json::json!({"stream_key": key.to_string(), "unavailable": true, "reason": "unauthorized"}),
+                        cx,
+                    );
+                    assert_eq!(root.video.streams[&key].last.status, StreamStatus::Connecting);
+                    assert!(root.app_toast.is_none());
+                    // A refused viewer gets the failed tile only if it was focused.
+                    let watched = StreamKey::Guild { guild: 5, channel: 7, owner: 10 };
+                    for focused in [false, true] {
+                        root.vv.focus.tile = focused.then_some((watched.owner(), crate::ui::video_tiles::TileKind::Stream));
+                        root.video.streams.insert(watched, test_stream(watched, 5, Role::Watch));
+                        root.stream_dispatch(
+                            "STREAM_DELETE",
+                            &serde_json::json!({"stream_key": watched.to_string(), "reason":"unauthorized"}),
+                            cx,
+                        );
+                        assert!(!root.video.streams.contains_key(&watched));
+                        assert_eq!(root.video.ended_focus, focused.then_some(watched));
+                        assert_eq!(root.video.ended_failed, focused);
+                        assert!(root.app_toast.is_none());
+                    }
+                });
+                cx.run_until_parked();
+                app.update(|cx| cx.quit());
+                app.run_until_parked();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn a_third_stream_joins_the_two_already_watched() {
         assert!(!super::allows_multiple(false, 0));
@@ -3849,5 +4490,52 @@ mod camera_text_tests {
         assert!(should_read_own_stream_preview(
             false, false, false, true, true, false, true
         ));
+    }
+
+    #[test]
+    fn choose_camera_leaves_storage_untouched_when_rejected_by_go_live_conflict() {
+        use super::{GO_LIVE_CAMERA_CONFLICT, apply_camera_choice};
+        let devices = vec![
+            dc_media::camera::CameraDevice {
+                id: "mf:card-1".into(),
+                name: "Capture Card".into(),
+            },
+            dc_media::camera::CameraDevice {
+                id: "mf:cam-2".into(),
+                name: "Webcam".into(),
+            },
+        ];
+        let mut stored = "mf:cam-2".to_owned();
+        let rejected = apply_camera_choice(
+            "mf:card-1",
+            true,
+            Some("mf:card-1"),
+            &devices,
+            |chosen| stored = chosen.to_owned(),
+        );
+        assert_eq!(rejected, Err(GO_LIVE_CAMERA_CONFLICT));
+        assert_eq!(stored, "mf:cam-2", "rejected choice must not overwrite stored camera");
+
+        // Choosing a different camera succeeds and persists.
+        let allowed = apply_camera_choice(
+            "mf:cam-2",
+            true,
+            Some("mf:card-1"),
+            &devices,
+            |chosen| stored = chosen.to_owned(),
+        );
+        assert_eq!(allowed, Ok(()));
+        assert_eq!(stored, "mf:cam-2");
+
+        // When call camera is off, choosing the device still updates storage (camera is not opened).
+        let when_off = apply_camera_choice(
+            "mf:card-1",
+            false,
+            Some("mf:card-1"),
+            &devices,
+            |chosen| stored = chosen.to_owned(),
+        );
+        assert_eq!(when_off, Ok(()));
+        assert_eq!(stored, "mf:card-1");
     }
 }

@@ -75,7 +75,7 @@ impl ExternalStream {
                         decoders.codec = unit.codec;
                     }
                     let now = tokio::time::Instant::now();
-                    let dropped = decoders.offer(owner, unit.data, unit.rtp_time, now) == Offer::Dropped;
+                    let dropped = decoders.offer(owner, crate::signal::VideoCodec::H264, unit.data, unit.rtp_time, now) == Offer::Dropped;
                     if dropped | !decoders.take_lost().is_empty() {
                         flag.store(true, Ordering::Release);
                     }
@@ -88,14 +88,8 @@ impl ExternalStream {
             asked: Mutex::new(None),
             ssrc: rand::random(),
             announced: AtomicBool::new(false),
-            audio: (!camera).then(|| ForgetAudio {
-                hub: hub.clone(),
-                playout: hub.playout(),
-                owner,
-                audio_queue: hub.begin_stream_audio(owner),
-                // No stream telemetry is kept for it: the key matches none.
-                stream_key: String::new(),
-            }),
+            // No stream telemetry is kept for it: the key matches none.
+            audio: (!camera).then(|| ForgetAudio::enter(hub.clone(), owner, String::new())),
         }
     }
 
@@ -141,14 +135,14 @@ impl ExternalStream {
         let Some(audio) = &self.audio else {
             return;
         };
-        let Some(playout) = &audio.playout else {
+        let Some(playout) = audio.playout() else {
             return;
         };
-        let owner = audio.owner;
+        let owner = audio.owner();
         if !self.announced.swap(true, Ordering::AcqRel) {
-            playout.announce_stream(owner, self.ssrc, audio.hub.stream_volume(owner));
+            playout.announce_stream_for(audio.stream_gen(), owner, self.ssrc, audio.hub().stream_volume(owner));
         }
-        playout.push_stream_packet(owner, self.ssrc, sequence, rtp_time, packet);
+        playout.push_stream_packet_for(audio.stream_gen(), owner, self.ssrc, sequence, rtp_time, packet);
     }
 }
 

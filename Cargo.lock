@@ -2387,6 +2387,7 @@ dependencies = [
  "gstreamer-video",
  "image",
  "libc",
+ "libopus_sys",
  "libpulse-sys",
  "openh264",
  "pkg-config",
@@ -2479,6 +2480,15 @@ dependencies = [
  "regex",
  "serde_json",
  "unicode-normalization",
+]
+
+[[package]]
+name = "dc-themes"
+version = "0.0.0"
+dependencies = [
+ "cssparser",
+ "dc-tokens",
+ "serde",
 ]
 
 [[package]]
@@ -4378,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "gravecord"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4402,6 +4412,7 @@ dependencies = [
  "dc-rpc",
  "dc-shared-controller",
  "dc-state",
+ "dc-themes",
  "dc-tokens",
  "dc-voice",
  "dc-webauthn",
@@ -4414,6 +4425,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "iana-time-zone",
+ "icu_segmenter",
  "image",
  "ksni",
  "log",

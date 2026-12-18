@@ -37,9 +37,8 @@ pub(crate) struct PopoutMessage {
     _events: Subscription,
 }
 
-fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
-    let mut roles: Vec<_> = member
-        .roles
+fn ordered_role_ids(guild: &dc_state::Guild, ids: &[Id]) -> Vec<Id> {
+    let mut roles: Vec<_> = ids
         .iter()
         .copied()
         .filter(|id| *id != guild.id && guild.roles.contains_key(id))
@@ -51,6 +50,10 @@ fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) ->
     roles
 }
 
+fn ordered_roles(guild: &dc_state::Guild, member: &dc_state::members::Member) -> Vec<Id> {
+    ordered_role_ids(guild, &member.roles)
+}
+
 impl Root {
     pub(super) fn profile_role_chips(
         &self,
@@ -58,7 +61,7 @@ impl Root {
         strong: Hsla,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(self.guild?, user, strong, Some(cx))
+        self.profile_role_chip_list(self.guild?, user, strong, None, Some(cx))
     }
 
     pub(super) fn profile_role_chips_for(
@@ -67,7 +70,17 @@ impl Root {
         user: Id,
         strong: Hsla,
     ) -> Option<AnyElement> {
-        self.profile_role_chip_list(guild, user, strong, None)
+        self.profile_role_chip_list(guild, user, strong, None, None)
+    }
+
+    pub(super) fn profile_role_chips_with_palette(
+        &self,
+        guild: Id,
+        user: Id,
+        strong: Hsla,
+        palette: &super::dm_profile::Palette,
+    ) -> Option<AnyElement> {
+        self.profile_role_chip_list(guild, user, strong, Some(palette), None)
     }
 
     fn profile_role_chip_list(
@@ -75,11 +88,22 @@ impl Root {
         guild: Id,
         user: Id,
         strong: Hsla,
+        palette_override: Option<&super::dm_profile::Palette>,
         mut cx: Option<&mut Context<Self>>,
     ) -> Option<AnyElement> {
         let guild = self.stores.guilds.iter().find(|known| known.id == guild)?;
-        let member = self.stores.members.get(guild.id, user)?;
-        let roles = ordered_roles(guild, member);
+        let is_me = self
+            .stores
+            .current_user
+            .as_ref()
+            .is_some_and(|me| me.id == user);
+        let roles = if let Some(member) = self.stores.members.get(guild.id, user) {
+            ordered_roles(guild, member)
+        } else if is_me && !guild.my_roles.is_empty() {
+            ordered_role_ids(guild, &guild.my_roles)
+        } else {
+            return None;
+        };
         let none = roles.is_empty();
         // 403369 passes allowEditing for the profile popout, including a member with no roles.
         let can_add =
@@ -92,7 +116,14 @@ impl Root {
         if none && !can_add {
             return None;
         }
-        let palette = self.profile_palette(user, Some(guild.id), false);
+        let owned_palette;
+        let palette = match palette_override {
+            Some(palette) => palette,
+            None => {
+                owned_palette = self.profile_palette(user, Some(guild.id), false);
+                &owned_palette
+            }
+        };
         let border = palette.token(if palette.themed {
             "--user-profile-border"
         } else {
@@ -300,7 +331,7 @@ impl Root {
             .map(|known| known.display_name().to_owned())
             .unwrap_or_default();
         let palette = self.profile_palette(user, self.guild, false);
-        let max_len = self.premium().max_message_length();
+        let max_len = self.account_premium().max_message_length();
         let editor = cx.new(|cx| {
             // `editor_q6l9qz`: 14px on 22px lines on the profile's own tokens.
             let style = crate::editor::EditorStyle {
@@ -322,7 +353,8 @@ impl Root {
                 EditorEvent::Submit(text) => {
                     let content = text.trim().to_owned();
                     if !content.is_empty()
-                        && content.encode_utf16().count() <= this.premium().max_message_length()
+                        && content.encode_utf16().count()
+                            <= this.account_premium().max_message_length()
                     {
                         this.message_from_popout(user, content, cx);
                     }
@@ -343,17 +375,7 @@ impl Root {
     /// `p.p({userId, content, openChannel: true})`: the message in their DM (made first when there is none), the DM
     /// opened, the popout closed.
     fn message_from_popout(&mut self, user: Id, content: String, cx: &mut Context<Self>) {
-        let existing = self
-            .stores
-            .private_channels
-            .iter()
-            .find(|channel| channel.recipients == [user])
-            .map(|channel| channel.id);
-        self.send_link_to_dm(user, content);
-        match existing {
-            Some(channel) => self.select_home(Some(channel)),
-            None => self.open_dm_after_send = true,
-        }
+        self.send_person_dm(user, content, true);
         self.profile = None;
         cx.notify();
     }
@@ -481,9 +503,12 @@ impl Root {
                                             this.profile = None;
                                             this.open_full_profile(id, window, cx);
                                         }))
-                                        .child(self.profile_avatar(&user, &presence, cx))
-                                        .child(super::profile::popout_avatar_hover_overlay(
+                                        .child(self.profile_avatar_hoverable(
+                                            &user,
+                                            self.guild,
+                                            &presence,
                                             "other-popout-avatar",
+                                            cx,
                                         )),
                                     cx,
                                 ),
@@ -736,7 +761,13 @@ impl Root {
                     cx,
                 ))
             })
-            .children(self.game_collection("popout", id, &palette, cx))
+            .children(self.game_collection(
+                "popout",
+                super::dm_profile::BreadcrumbSurface::Popout,
+                id,
+                &palette,
+                cx,
+            ))
             .children(self.live_activity_cards(
                 id,
                 super::live_activity::Surface::Popout,
@@ -806,7 +837,7 @@ impl Root {
                                             },
                                         )
                                         .child(message.editor.clone())
-                                        .child(super::caret_follow(
+                                        .child(crate::editor::caret_follow(
                                             message.editor.clone(),
                                             scroll.clone(),
                                             message.caret_seen.clone(),
@@ -1009,6 +1040,10 @@ impl Root {
             point(popout.anchor.right() + px(popout.gap), popout.anchor.top())
         };
         let card = card.child(self.popout_card_probe(super::keyboard::Layer::Profile));
+        // A user popout opened from the activity popout's header is one of its portals.
+        let card = card.when(self.inventory_profile_child(), |card| {
+            card.child(self.inventory_child_probe(cx))
+        });
         let card = super::keyboard::outside(card, super::keyboard::Layer::Profile, cx);
         Some(
             deferred(
@@ -1076,9 +1111,9 @@ impl Root {
             .when(!outgoing, |this| this.cursor_pointer())
             .on_click(cx.listener(move |this, _, _, cx| match relationship {
                 Some(super::friends::RELATIONSHIP_OUTGOING) if cancel => {
-                    this.set_relationship(user, None, cx)
+                    this.set_relationship(user, false, cx)
                 }
-                None | Some(0) => this.set_relationship(user, Some(0), cx),
+                None | Some(0) => this.add_friend(user, super::relationship_write::location::profile(probe), cx),
                 Some(
                     super::friends::RELATIONSHIP_OUTGOING | super::blocked::RELATIONSHIP_BLOCKED,
                 ) => {}
