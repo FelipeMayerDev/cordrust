@@ -16,7 +16,7 @@ pkgver=0.6.0.r0
 pkgrel=1
 pkgdesc='Unofficial native Discord client written in Rust on GPUI (experimental on Linux)'
 arch=('x86_64')
-url='https://github.com/FelipeMayerDev/gravecord-fockytv'
+url='https://github.com/FelipeMayerDev/cordrust'
 license=('GPL-3.0-or-later')
 depends=(
   'alsa-lib'

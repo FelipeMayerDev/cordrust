@@ -7,7 +7,7 @@ exclude = ["vendor", "third_party"]
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-repository = "https://github.com/FelipeMayerDev/gravecord-fockytv"
+repository = "https://github.com/FelipeMayerDev/cordrust"
 
 [workspace.dependencies]
 anyhow = "1"

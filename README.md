@@ -8,7 +8,7 @@ Everything below describes gravecord, which Cordrust is built from. See [NOTICE]
 **The Discord desktop client, rebuilt as a native Windows app in Rust.**<br>
 No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
 
-<a href="https://github.com/FelipeMayerDev/gravecord-fockytv/releases/latest"><img src="https://img.shields.io/badge/Download%20Cordrust-5865F2?style=for-the-badge&logo=github&logoColor=white" alt="Download Cordrust"></a>
+<a href="https://github.com/FelipeMayerDev/cordrust/releases/latest"><img src="https://img.shields.io/badge/Download%20Cordrust-5865F2?style=for-the-badge&logo=github&logoColor=white" alt="Download Cordrust"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
 <a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 
@@ -685,7 +685,7 @@ Developer and Log Out:
 ### Installer
 
 1. Download `gravecord-setup.exe` from the repository's
-   [Releases](https://github.com/FelipeMayerDev/gravecord-fockytv/releases) page.
+   [Releases](https://github.com/FelipeMayerDev/cordrust/releases) page.
 2. Run it. It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\gravecord` by default.
    - **Change** picks another folder.
    - The desktop shortcut is optional.
@@ -741,7 +741,7 @@ development builds never replace themselves. See [Linux](#linux) for updates on 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > Gravecord.
 - **Where it looks:** GitHub's REST API, without signing in.
-  - Stable channel: `https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest`. Pre-releases are ignored.
+  - Stable channel: `https://api.github.com/repos/FelipeMayerDev/cordrust/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
 - **Windows installer.** The updater looks for `gravecord-setup.exe` by name and reads its SHA-256 digest from
   GitHub's response. An unchanged release answers `304 Not Modified`, so hourly checks stay far inside GitHub's limit for

@@ -928,24 +928,24 @@ fn nightly_builds_update_in_order_and_channels_do_not_cross_by_themselves() {
 
 #[test]
 fn each_channel_has_a_feed_on_github_and_its_downloads_are_allowed() {
-    let repository = "https://github.com/FelipeMayerDev/gravecord-fockytv";
+    let repository = "https://github.com/FelipeMayerDev/cordrust";
     assert_eq!(Channel::Stable.feed(repository), DEFAULT_FEED);
     let nightly = Channel::Nightly.feed(&format!("{repository}/"));
     assert_eq!(
         nightly,
-        "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/tags/nightly"
+        "https://api.github.com/repos/FelipeMayerDev/cordrust/releases/tags/nightly"
     );
     let feed = Policy::STRICT.feed_url(&nightly).unwrap();
     let go = |to: &str| redirect_allowed(&feed, &Url::parse(to).unwrap(), Policy::STRICT);
     assert!(go(
-        "https://github.com/FelipeMayerDev/gravecord-fockytv/releases/download/nightly/gravecord-setup.exe"
+        "https://github.com/FelipeMayerDev/cordrust/releases/download/nightly/gravecord-setup.exe"
     ));
     assert!(go("https://release-assets.githubusercontent.com/x"));
     assert!(go("https://objects.githubusercontent.com/x"));
     assert!(!go("https://example.com/x"));
     // The API names the file on github.com, which the API's answer may point at; another host may not.
     let at =
-        "https://github.com/FelipeMayerDev/gravecord-fockytv/releases/download/nightly/gravecord-setup.exe";
+        "https://github.com/FelipeMayerDev/cordrust/releases/download/nightly/gravecord-setup.exe";
     let json = feed_json("0.0.0-nightly.202611171830", at, b"x");
     let manifest = Manifest::parse(json.as_bytes(), &feed, Policy::STRICT).unwrap();
     assert_eq!(manifest.url.as_str(), at);
@@ -1629,6 +1629,7 @@ fn the_appimage_is_replaced_whole_and_started_again_but_never_from_a_capture_run
             sha256: digest(b"new image"),
             prerelease: false,
             appimage: None,
+            body: None,
         },
         path: staged.clone(),
     };

@@ -47,7 +47,7 @@ use tokio::sync::mpsc::UnboundedSender;
 /// The stable channel's default GitHub release feed.
 #[cfg(test)]
 pub const DEFAULT_FEED: &str =
-    "https://api.github.com/repos/FelipeMayerDev/gravecord-fockytv/releases/latest";
+    "https://api.github.com/repos/FelipeMayerDev/cordrust/releases/latest";
 /// The renderer checks again every hour on the stable channel (`HOUR` in module 578152).
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Nightly builds publish more frequently, so check every 10 minutes while idle.
