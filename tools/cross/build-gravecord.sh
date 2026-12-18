@@ -24,7 +24,7 @@
 #       through the system's d3dcompiler_47.dll. That path needs patches/gpui-runtime-shaders.patch on vendor/zed,
 #       which compiles the shader sources embedded in the crate instead of reading a path fixed at build time.
 #
-# The result is target/x86_64-pc-windows-gnu/release/gravecord.exe. It is a portable copy once it stands next to an
+# The result is target/x86_64-pc-windows-gnu/release/cordrust.exe. It is a portable copy once it stands next to an
 # app/assets folder and WebView2Loader.dll (see package-portable.sh).
 set -euo pipefail
 

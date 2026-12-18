@@ -85,6 +85,8 @@ pub(crate) enum UpdaterAction {
     None,
     Check,
     Restart,
+    /// A portable copy's newer release: its page, to download by hand.
+    OpenReleases,
 }
 
 /// Button state and accompanying status note derived from [`updater::State`] and [`updater::Status`].
@@ -225,13 +227,24 @@ pub(crate) fn updater_view_for(
             note: Some("Checking for updates.".to_owned()),
             is_error: false,
         },
+        State::NotAvailable if status.not_installed && status.portable_offer.is_some() => UpdaterView {
+            button_label: "Download".to_owned(),
+            primary: true,
+            enabled: true,
+            action: UpdaterAction::OpenReleases,
+            note: Some(format!(
+                "Version {} is available. This portable copy does not update itself: download the new zip from the Cordrust releases.",
+                status.portable_offer.as_deref().unwrap_or_default()
+            )),
+            is_error: false,
+        },
         State::NotAvailable if status.not_installed => {
             let note = match platform {
                 UpdatePlatform::Linux => {
                     "Updates need the AppImage. This copy was not started from the AppImage, so it is updated by the package or archive it came from."
                 }
                 UpdatePlatform::Windows => {
-                    "Updates need the installed app. This copy was not started from an install (gravecord-setup.exe), so it cannot replace itself."
+                    "This portable copy does not update itself. Cordrust checks its releases and says here when a new version is out."
                 }
                 UpdatePlatform::Unsupported => {
                     "This build does not update itself. Install updates from the package or archive it came from."
@@ -477,6 +490,7 @@ impl Root {
                     cx.notify();
                 }
                 UpdaterAction::Restart => this.update_clicked(cx),
+                UpdaterAction::OpenReleases => this.settings_open_url(&releases_url(), cx),
                 UpdaterAction::None => {}
             }))
             .into_any_element()
@@ -1088,7 +1102,20 @@ mod tests {
             UpdatePlatform::Windows,
         );
         assert!(!win_portable.enabled);
-        assert!(win_portable.note.unwrap().contains("gravecord-setup.exe"));
+        assert!(win_portable.note.unwrap().contains("portable"));
+
+        let win_offer = updater_view_for(
+            &State::NotAvailable,
+            &updater::Status {
+                not_installed: true,
+                portable_offer: Some("0.6.3".to_owned()),
+                ..Default::default()
+            },
+            UpdatePlatform::Windows,
+        );
+        assert!(win_offer.enabled);
+        assert_eq!(win_offer.action, UpdaterAction::OpenReleases);
+        assert!(win_offer.note.unwrap().contains("0.6.3"));
 
         let no_updater = updater_view_for(
             &State::NotAvailable,

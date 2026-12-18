@@ -19,7 +19,7 @@
 //! The source checks are the Windows package's: a clean tree on `integration` or `main`, or `--allow-dirty` for a
 //! local test package, stamped dirty. `--channel nightly` stamps the version and channel as there and writes to
 //! `gravecord-dist/nightly/linux`. With `--appimage` the release key (`GRAVECORD_RELEASE_KEYS`, else
-//! `~/gravecord-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`.
+//! `~/cordrust-release-keys`) must be the one `app/src/release_key.rs` holds, as for `cargo xtask package`.
 //! `GRAVECORD_DIST_DIR`, `GRAVECORD_PACKAGE_SKIP_BUILD` and `GRAVECORD_UPDATE_REPOSITORY` work as they do there.
 
 use crate::package;
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TARGET_DIR: &str = "target/dist-linux";
-const NAME: &str = "gravecord";
+const NAME: &str = "cordrust";
 
 /// The desktop entry every Linux package carries (the PKGBUILD's source build reads the same file). `Exec` and `Icon`
 /// name the installed program and icon, which the archive's install script rewrites to its folder.
@@ -46,7 +46,7 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"
-sed -e "s|^Exec=gravecord|Exec=\"$here/gravecord\"|" -e "s|^Icon=gravecord|Icon=$here/gravecord.png|" \
+sed -e "s|^Exec=cordrust|Exec=\"$here/cordrust\"|" -e "s|^Icon=gravecord|Icon=$here/gravecord.png|" \
   "$here/gravecord.desktop" > "$apps/gravecord.desktop"
 command -v xdg-mime >/dev/null && xdg-mime default gravecord.desktop x-scheme-handler/discord || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" || true
@@ -125,7 +125,7 @@ fn update_information(repository: &str, nightly: bool) -> Result<String> {
         .context("the update repository is not owner/name")?;
     let tag = if nightly { "nightly" } else { "latest" };
     Ok(format!(
-        "gh-releases-zsync|{owner}|{name}|{tag}|gravecord-*-x86_64.AppImage.zsync"
+        "gh-releases-zsync|{owner}|{name}|{tag}|cordrust-*-x86_64.AppImage.zsync"
     ))
 }
 
@@ -228,11 +228,11 @@ fn appimage(
     nightly: bool,
     key: &ed25519_dalek::SigningKey,
 ) -> Result<Vec<PathBuf>> {
-    let name = format!("gravecord-{version}-x86_64.AppImage");
+    let name = format!("{NAME}-{version}-x86_64.AppImage");
     // quick-sharun takes the output folder's AppImage as the one it made: an older one there would be taken instead.
     for entry in std::fs::read_dir(dist)?.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if file.starts_with("gravecord-")
+        if file.starts_with(&format!("{NAME}-"))
             && (file.ends_with("-x86_64.AppImage")
                 || file.ends_with("-x86_64.AppImage.zsync")
                 || file.ends_with("-x86_64.AppImage.manifest"))
@@ -424,7 +424,7 @@ pub fn run_args(repo: &Path, args: &[&str]) -> Result<()> {
     println!("version: {version}");
     println!("{}", package::commit_line(&source.commit, dirty));
 
-    let folder = format!("gravecord-{version}-x86_64-linux");
+    let folder = format!("{NAME}-{version}-x86_64-linux");
     let staged = dist.join(&folder);
     stage(&staged, &binary, &assets, &icon, &license)?;
     let archive: PathBuf = dist.join(format!("{folder}.tar.gz"));
@@ -463,11 +463,11 @@ mod tests {
     fn the_desktop_entry_opens_discord_links() {
         let entry = desktop_entry();
         assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("\nExec=gravecord --url -- %u\n"));
+        assert!(entry.contains("\nExec=cordrust --url -- %u\n"));
         assert!(entry.contains("\nMimeType=x-scheme-handler/discord;\n"));
         assert!(entry.contains("\nIcon=gravecord\n"));
         // The install script rewrites exactly these two lines.
-        assert!(INSTALL_SCRIPT.contains("s|^Exec=gravecord|"));
+        assert!(INSTALL_SCRIPT.contains("s|^Exec=cordrust|"));
         assert!(INSTALL_SCRIPT.contains("s|^Icon=gravecord|"));
     }
 
@@ -491,7 +491,7 @@ mod tests {
             &input.join("LICENSE"),
         )
         .unwrap();
-        assert!(out.join("gravecord").is_file());
+        assert!(out.join(NAME).is_file());
         assert!(out.join("app/assets/icons/a.svg").is_file());
         assert!(out.join("gravecord.png").is_file());
         assert!(out.join("gravecord.desktop").is_file());
@@ -507,7 +507,7 @@ mod tests {
         let signed = signed_manifest(
             "0.3.3",
             "stable",
-            "gravecord-0.3.3-x86_64.AppImage",
+            "cordrust-0.3.3-x86_64.AppImage",
             b"elf",
             &key,
         );
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(manifest["version"], "0.3.3");
         assert_eq!(
             manifest["package"]["name"],
-            "gravecord-0.3.3-x86_64.AppImage"
+            "cordrust-0.3.3-x86_64.AppImage"
         );
         assert_eq!(manifest["package"]["size"], 3);
         assert_eq!(
@@ -559,7 +559,7 @@ mod tests {
     fn the_appimage_updates_from_the_updater_s_release_and_pacman_takes_the_version() {
         assert_eq!(
             update_information("https://github.com/LoreanXavier/gravecord", false).unwrap(),
-            "gh-releases-zsync|LoreanXavier|gravecord|latest|gravecord-*-x86_64.AppImage.zsync"
+            "gh-releases-zsync|LoreanXavier|gravecord|latest|cordrust-*-x86_64.AppImage.zsync"
         );
         assert!(
             update_information("https://github.com/a/b/", true)

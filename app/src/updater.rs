@@ -359,9 +359,9 @@ pub struct AppImageAssets {
     pub manifest: Url,
 }
 
-/// Whether `name` is a release's AppImage for this machine (`gravecord-<version>-x86_64.AppImage`).
+/// Whether `name` is a release's AppImage for this machine (`cordrust-<version>-x86_64.AppImage`).
 fn is_appimage_asset(name: &str) -> bool {
-    name.starts_with("gravecord-")
+    name.starts_with("cordrust-")
         && name.ends_with(&format!("-{}.AppImage", std::env::consts::ARCH))
 }
 
@@ -1323,6 +1323,8 @@ pub struct Status {
     pub not_installed: bool,
     /// Release notes from the last release answer on this channel.
     pub release_notes: Option<ReleaseNotes>,
+    /// A portable copy's newer release on this channel: it cannot replace itself, so it is only named.
+    pub portable_offer: Option<String>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -1332,6 +1334,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     progress: None,
     not_installed: false,
     release_notes: None,
+    portable_offer: None,
 });
 
 pub fn status() -> Status {
@@ -1553,13 +1556,62 @@ pub fn attach(sender: UnboundedSender<Update>) {
     });
 }
 
+/// A portable copy's check: the channel's release, read for its version and notes only. Nothing is downloaded.
+async fn portable_check() -> Result<()> {
+    let feed = configured_feed()?;
+    let client = build_client(&feed, Policy::STRICT)?;
+    let response = client
+        .get(feed.clone())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        set_status(|status| status.portable_offer = None);
+        return Ok(());
+    }
+    if !status.is_success() {
+        bail!("the update feed answered {status}");
+    }
+    let offer = portable_offer(&read_limited(response, MAX_FEED_BYTES).await?, &current_version(), channel());
+    set_status(|status| {
+        if let Some((version, Some(body))) = &offer {
+            status.release_notes = Some(ReleaseNotes {
+                version: version.clone(),
+                body: body.clone(),
+            });
+        }
+        status.portable_offer = offer.map(|(version, _)| version.to_string());
+    });
+    Ok(())
+}
+
+/// The release's version and notes when it is an offer for `current` on `channel`; any release answer will do, with or
+/// without assets.
+fn portable_offer(body: &[u8], current: &Version, channel: Channel) -> Option<(Version, Option<String>)> {
+    let raw: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if raw["draft"].as_bool() == Some(true) {
+        return None;
+    }
+    let version = raw["tag_name"]
+        .as_str()
+        .and_then(|tag| Version::parse(tag).ok())
+        .or_else(|| raw["name"].as_str().and_then(|name| Version::parse(name).ok()))?;
+    is_offer(current, &version, channel).then(|| (version, raw["body"].as_str().map(str::to_owned)))
+}
+
 /// One check, and the download when something newer is offered. With a setup staged, only a version newer than it is
 /// offered; it replaces the staged one once verified.
 async fn cycle() -> Result<()> {
     let target = updatable();
     set_status(|status| status.not_installed = target.is_none());
     let Some((kind, running)) = target else {
-        // Not an install or an AppImage: nothing here could apply an update.
+        // Not an install or an AppImage: nothing here could apply an update. A portable Windows copy still names a
+        // newer release so it can be downloaded by hand.
+        if cfg!(windows) {
+            return portable_check().await;
+        }
         return Ok(());
     };
     let dir = crate::storage::data_dir()

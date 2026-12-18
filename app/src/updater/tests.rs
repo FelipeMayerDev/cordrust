@@ -1462,7 +1462,7 @@ fn a_staged_version_raises_the_bar_for_what_a_check_accepts() {
 
 // ---- the AppImage ----
 
-const APPIMAGE: &str = "gravecord-0.6.0-x86_64.AppImage";
+const APPIMAGE: &str = "cordrust-0.6.0-x86_64.AppImage";
 
 /// An AppImage release as GitHub answers it: the AppImage with its digest, its control file and its signed manifest.
 fn appimage_release_json(version: &str, image: &[u8], base: &Url) -> String {
@@ -1580,8 +1580,8 @@ async fn an_appimage_update_is_assembled_from_the_running_file_and_verified() {
     let serve = |manifest: Vec<u8>| {
         let server = Server::start(HashMap::from([
             ("/update.json", Route::Body(Vec::new())),
-            ("/gravecord-0.6.0-x86_64.AppImage.zsync", Route::Body(control_file(&image))),
-            ("/gravecord-0.6.0-x86_64.AppImage.manifest", Route::Body(manifest)),
+            ("/cordrust-0.6.0-x86_64.AppImage.zsync", Route::Body(control_file(&image))),
+            ("/cordrust-0.6.0-x86_64.AppImage.manifest", Route::Body(manifest)),
         ]));
         let release = Manifest::parse_for(
             appimage_release_json("0.6.0", &image, &server.url("/")).as_bytes(),
@@ -2406,4 +2406,16 @@ mod at_launch {
             .await
         );
     }
+}
+
+#[test]
+fn a_portable_copy_names_a_newer_release_whatever_its_assets() {
+    let current = version("0.6.2");
+    let newer = br#"{"tag_name":"v0.6.3","draft":false,"body":"notes","assets":[]}"#;
+    let (offered, notes) = portable_offer(newer, &current, Channel::Stable).unwrap();
+    assert_eq!(offered, version("0.6.3"));
+    assert_eq!(notes.as_deref(), Some("notes"));
+    assert!(portable_offer(br#"{"tag_name":"v0.6.2","assets":[]}"#, &current, Channel::Stable).is_none());
+    assert!(portable_offer(br#"{"tag_name":"v0.7.0","draft":true}"#, &current, Channel::Stable).is_none());
+    assert!(portable_offer(b"not json", &current, Channel::Stable).is_none());
 }

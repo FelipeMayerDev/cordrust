@@ -7,7 +7,7 @@
 # `cargo xtask package-linux --appimage` runs this with the variables below in the Arch container get-dependencies.sh
 # prepared, as Anylinux asks: the libraries come from that container, not the build machine.
 #
-# STAGED   the release folder: the gravecord binary, app/assets, gravecord.desktop and gravecord.png
+# STAGED   the release folder: the cordrust binary, app/assets, gravecord.desktop and gravecord.png
 # OUTPATH  where the AppImage and its .zsync go
 # OUTNAME  the AppImage's file name; the .zsync is named after it, so it must not be renamed afterwards
 # UPINFO   the update information embedded (gh-releases-zsync|owner|repo|tag|pattern): the app updates itself from the
@@ -40,7 +40,7 @@ export STARTUPWMCLASS=gravecord
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR"/bin
 # Not an FHS install: the program and app/assets beside it, as the tarball has them, go to bin together.
-cp -r "$STAGED"/gravecord "$STAGED"/app "$APPDIR"/bin/
+cp -r "$STAGED"/cordrust "$STAGED"/app "$APPDIR"/bin/
 
 # Deploy dependencies. gst-launch-1.0 runs the Vulkan encoder's probe, so it comes too.
 "$QUICK_SHARUN" "$APPDIR"/bin/* /usr/bin/gst-launch-1.0

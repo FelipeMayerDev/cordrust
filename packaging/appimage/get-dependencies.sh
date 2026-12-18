@@ -68,6 +68,7 @@ _pacman -S --noconfirm --needed \
 	gst-plugins-good \
 	gstreamer \
 	libpulse \
+	libvpx \
 	libxcb \
 	libxkbcommon \
 	libxkbcommon-x11 \

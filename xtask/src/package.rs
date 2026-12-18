@@ -49,7 +49,7 @@ pub(crate) fn app_version(repo: &Path) -> Result<String> {
 }
 
 /// The branches a release may be packaged from: HEAD must be one of their commits.
-const RELEASE_BRANCHES: &[&str] = &["integration", "main"];
+const RELEASE_BRANCHES: &[&str] = &["integration", "main", "fockytv"];
 
 /// The source a package is made from, as git reports it.
 #[derive(Debug)]
@@ -324,7 +324,7 @@ const SEED_NAME: &str = "gravecord-release-ed25519.seed";
 const PUBLIC_NAME: &str = "gravecord-release-ed25519.pub";
 pub(crate) const KEY_SOURCE: &str = "app/src/release_key.rs";
 
-/// `GRAVECORD_RELEASE_KEYS`, else `gravecord-release-keys` in the user's folder (`%USERPROFILE%`, or `$HOME` on Linux).
+/// `GRAVECORD_RELEASE_KEYS`, else `cordrust-release-keys` in the user's folder (`%USERPROFILE%`, or `$HOME` on Linux).
 pub(crate) fn keys_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("GRAVECORD_RELEASE_KEYS") {
         return Ok(PathBuf::from(dir));
@@ -332,7 +332,7 @@ pub(crate) fn keys_dir() -> Result<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .context("no USERPROFILE or HOME for the release keys")?;
-    Ok(PathBuf::from(home).join("gravecord-release-keys"))
+    Ok(PathBuf::from(home).join("cordrust-release-keys"))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -382,7 +382,7 @@ fn key_source(public: &[u8; 32]) -> String {
         .collect();
     format!(
         "//! The release public key: the Ed25519 key `cargo xtask package` signs every setup with (`xtask/src/package.rs`).\n\
-         //! Written by that command from the key in `%USERPROFILE%\\gravecord-release-keys`; the updater refuses any setup\n\
+         //! Written by that command from the key in `%USERPROFILE%\\cordrust-release-keys`; the updater refuses any setup\n\
          //! whose signed update manifest this key does not verify (`updater::verify_signed`).\n\n\
          pub const PUBLIC_KEY: [u8; 32] = [\n{}\n];\n",
         rows.join("\n")

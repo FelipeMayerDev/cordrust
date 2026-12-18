@@ -139,7 +139,7 @@ impl<'a> MakeWriter<'a> for Writer {
 
 /// Whether a debug log file takes an event of this target: the app and its own crates, not the HTTP stack's chatter.
 fn ours(target: &str) -> bool {
-    target.starts_with("gravecord") || target.starts_with("dc_") || target.starts_with("app")
+    target.starts_with("gravecord") || target.starts_with("cordrust") || target.starts_with("dc_") || target.starts_with("app")
 }
 
 /// Passes what gpui and its platform crates log through the `log` crate into the log file: their warnings and errors

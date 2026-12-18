@@ -7,7 +7,7 @@ em `~/.cache/gravecord-fockytv` (variável `GPUI_SHIM_TOOLS`), nunca no reposit�
 tools/cross/build-gravecord.sh      # exe do Windows: target/x86_64-pc-windows-gnu/release/gravecord.exe
 tools/cross/package-portable.sh     # cópia portátil em gravecord-portable/ (para zipar)
 cargo build --release -p gravecord --bin gravecord
-tools/cross/package-appimage.sh     # gravecord-<versão>-x86_64.AppImage
+# Linux: cargo xtask package-linux --appimage  # cordrust-<versão>-x86_64.AppImage + .zsync + .manifest
 ```
 
 O `build-gravecord.sh` espera o `vendor/zed` no lugar (commit fixado + `patches/gpui.patch`, como no README do
@@ -29,7 +29,6 @@ estável do host.
 | `build-libvpx.sh` | compila o decoder VP8 do libvpx 1.17.0 como biblioteca estática para o alvo (zig + nasm); o tarball é conferido por SHA-256 |
 | `build-gravecord.sh` | o build do exe |
 | `package-portable.sh` | monta a cópia portátil, com o `LEIA-ME.txt` |
-| `package-appimage.sh` | monta o AppImage do Linux, com o `libvpx.so` junto |
 | `patches/gpui-runtime-shaders.patch` | ver abaixo |
 | `compat-libs/libWebView2Loader.dll.a` | import lib GNU do loader do WebView2, gerada com `llvm-dlltool` a partir de `webview2.def` |
 | `compat-libs/WebView2Loader.dll` | o loader do WebView2 (redistribuível da Microsoft, do crate `webview2-com-sys`), que vai ao lado do exe |

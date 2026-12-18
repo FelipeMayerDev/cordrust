@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=gravecord
+Name=Cordrust
 GenericName=Discord Client
 Comment=Text and voice chat for gamers.
-Exec=gravecord --url -- %u
+Exec=cordrust --url -- %u
 Icon=gravecord
 Terminal=false
 Categories=Network;InstantMessaging;Chat;

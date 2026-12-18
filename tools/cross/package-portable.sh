@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Assembles a portable Cordrust (gravecord + FockyTV) from the cross-built exe, in the layout the project's own `cargo xtask package` uses:
-# gravecord.exe next to an app\assets folder. It adds what this build needs besides that:
+# cordrust.exe next to an app\assets folder. It adds what this build needs besides that:
 #
 #   WebView2Loader.dll   the GNU build loads the WebView2 loader as a DLL; the MSVC build has it linked in
 #   LEIA-ME.txt          what this copy is, how to run it, what it does not do yet
@@ -13,7 +13,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(cd "$HERE/../.." && pwd)}"
 OUT="${1:-$REPO/gravecord-portable}"
-EXE="${CARGO_TARGET_DIR:-$REPO/target}/x86_64-pc-windows-gnu/release/gravecord.exe"
+EXE="${CARGO_TARGET_DIR:-$REPO/target}/x86_64-pc-windows-gnu/release/cordrust.exe"
 ASSETS="$REPO/app/assets"
 
 [ -f "$EXE" ] || { echo "package-portable.sh: no $EXE (build first: build-gravecord.sh)" >&2; exit 2; }
@@ -28,7 +28,7 @@ DIRTY=$(git -C "$REPO" status --porcelain | grep -q . && echo ", with local chan
 
 rm -rf "$OUT"
 mkdir -p "$OUT/app"
-cp "$EXE" "$OUT/gravecord.exe"
+cp "$EXE" "$OUT/cordrust.exe"
 cp -r "$ASSETS" "$OUT/app/assets"
 cp "$HERE/compat-libs/WebView2Loader.dll" "$OUT/WebView2Loader.dll"
 cp "$REPO/LICENSE" "$REPO/NOTICE" "$OUT/"
@@ -48,9 +48,10 @@ recebem a live direto de voce; os outros e o site continuam pelo servidor. Quali
 da live no FockyTV corrigidas.
 
 Como usar
-  1. Copie esta pasta inteira para o Windows. O gravecord.exe precisa estar ao lado da pasta app e do
+  1. Copie esta pasta inteira para o Windows. O cordrust.exe precisa estar ao lado da pasta app e do
      WebView2Loader.dll.
-  2. Abra gravecord.exe. É uma cópia portátil: não se instala, não cria atalho e não se atualiza sozinha.
+  2. Abra cordrust.exe. É uma cópia portátil: não se instala, não cria atalho e não se atualiza sozinha
+     (avisa em Configurações > Cordrust quando sai versão nova nos releases).
      Não assinado: o SmartScreen pode avisar ("Mais informações" > "Executar assim mesmo").
   3. O FockyTV vem ligado, no servidor insider e com P2P (Configurações > Cordrust > Plugins > FockyTV).
      Trocar para main e reiniciar volta ao servidor estável.
