@@ -218,7 +218,7 @@ fn report_fatal(error: &anyhow::Error) {
         append_log(&dir, &format!("fatal startup error: {error:#}\n"));
     }
     if !storage::is_capture_run() {
-        native_message("gravecord", &text);
+        native_message("Cordrust", &text);
     }
 }
 
@@ -687,7 +687,7 @@ fn run() -> Result<()> {
     let (mut instance, instance_error) = match instance::claim() {
         Ok(instance::Launch::Forwarded) => return Ok(()),
         Ok(instance::Launch::Unresponsive) => {
-            native_message("gravecord", instance::NOT_RESPONDING);
+            native_message("Cordrust", instance::NOT_RESPONDING);
             return Ok(());
         }
         Ok(instance::Launch::Primary(instance)) => (instance, None),
@@ -953,7 +953,7 @@ fn run() -> Result<()> {
                             window_min_size: Some(min_size),
                             titlebar: Some(TitlebarOptions {
                                 title: Some(
-                            crate::ui::plugin_hooks::title::window_base_title("gravecord").into(),
+                            crate::ui::plugin_hooks::title::window_base_title("Cordrust").into(),
                         ),
                                 appears_transparent: true,
                                 ..Default::default()

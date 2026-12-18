@@ -92,7 +92,7 @@ fn show(
         Some(SERVICE),
         "Notify",
         &(
-            "gravecord",
+            "Cordrust",
             0u32,
             icon.as_str(),
             notice.title.as_str(),

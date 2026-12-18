@@ -116,7 +116,7 @@ impl ksni::Tray for Item {
     }
 
     fn title(&self) -> String {
-        "gravecord".into()
+        "Cordrust".into()
     }
 
     fn category(&self) -> ksni::Category {
@@ -129,7 +129,7 @@ impl ksni::Tray for Item {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "gravecord".into(),
+            title: "Cordrust".into(),
             ..Default::default()
         }
     }
@@ -141,7 +141,7 @@ impl ksni::Tray for Item {
     fn menu(&self) -> Vec<KsniItem<Self>> {
         let mut menu: Vec<KsniItem<Self>> = vec![
             StandardItem {
-                label: "Open gravecord".into(),
+                label: "Open Cordrust".into(),
                 activate: Box::new(|item: &mut Self| item.send(Action::Show)),
                 ..Default::default()
             }

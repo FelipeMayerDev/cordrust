@@ -9966,7 +9966,7 @@ pub(crate) const DEFS: &[Def] = &[
                 label: "Watermark",
                 description: "Custom watermark text (max 32 characters)",
                 kind: Kind::Text {
-                    default: "Made with Gravecord",
+                    default: "Made with Cordrust",
                     max_len: 32,
                 },
             },

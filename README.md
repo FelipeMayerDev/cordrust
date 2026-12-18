@@ -1,13 +1,14 @@
 <div align="center">
 
-# gravecord
+# Cordrust
 
-<img src="docs/media/icon.svg" alt="gravecord icon" width="128" height="128">
+**Cordrust is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) by LoreanXavier, with the FockyTV plugin.**<br>
+Everything below describes gravecord, which Cordrust is built from. See [NOTICE](NOTICE) for the terms.
 
 **The Discord desktop client, rebuilt as a native Windows app in Rust.**<br>
 No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
 
-<a href="https://github.com/LoreanXavier/gravecord/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-5865F2?style=for-the-badge&logo=windows&logoColor=white" alt="Download gravecord for Windows"></a>
+<a href="https://github.com/FelipeMayerDev/gravecord-fockytv/releases/latest"><img src="https://img.shields.io/badge/Download%20Cordrust-5865F2?style=for-the-badge&logo=github&logoColor=white" alt="Download Cordrust"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
 <a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 

@@ -65,7 +65,7 @@ const CLIPS_TITLES: &[&str] = &[
 
 /// The Gravecord page and its nested Report a Bug page are drawn by hand, so their search terms live here.
 const GRAVECORD_TITLES: &[&str] = &[
-    "Gravecord",
+    "Cordrust",
     "Updates",
     "Check for Updates",
     "Restart to Update",

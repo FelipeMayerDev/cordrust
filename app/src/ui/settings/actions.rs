@@ -112,7 +112,7 @@ pub(in crate::ui) enum Subpage {
 impl Subpage {
     pub(in crate::ui) fn parent_label(self) -> &'static str {
         match self {
-            Self::ReportBug => "Gravecord",
+            Self::ReportBug => "Cordrust",
             Self::BackupRestore => "Plugins",
         }
     }

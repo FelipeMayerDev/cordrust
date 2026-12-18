@@ -179,11 +179,11 @@ pub(crate) fn updater_view_for(
                     .to_owned()
             } else if status.last_checked.is_some() {
                 format!(
-                    "Version {version} is ready. Restart to install it. Gravecord opens again on its own. {checked}"
+                    "Version {version} is ready. Restart to install it. Cordrust opens again on its own. {checked}"
                 )
             } else {
                 format!(
-                    "Version {version} is ready. Restart to install it. Gravecord opens again on its own."
+                    "Version {version} is ready. Restart to install it. Cordrust opens again on its own."
                 )
             };
             UpdaterView {
@@ -260,7 +260,7 @@ pub(crate) fn updater_view_for(
                 primary: false,
                 enabled: true,
                 action: UpdaterAction::Check,
-                note: Some(format!("Gravecord is up to date. {checked}").trim().to_owned()),
+                note: Some(format!("Cordrust is up to date. {checked}").trim().to_owned()),
                 is_error: false,
             },
             None => UpdaterView {
@@ -521,9 +521,11 @@ impl Root {
                                             .line_height(px(30.))
                                             .font_weight(FontWeight(600.))
                                             .text_color(color("--text-strong"))
-                                            .child("gravecord"),
+                                            .child("Cordrust"),
                                     )
-                                    .child(subtle(subtitle)),
+                                    .child(subtle(subtitle))
+                                    // NOTICE 1: a fork credits gravecord where it shows its legal notices.
+                                    .child(subtle("Based on gravecord by LoreanXavier · github.com/LoreanXavier/gravecord")),
                             ),
                     )
                     .child(action_btn),
@@ -693,7 +695,7 @@ impl Root {
         let memory_row = self.settings_extra.memory.bytes.map(|bytes| {
             row(
                 "Memory in use",
-                "What gravecord is using right now.",
+                "What Cordrust is using right now.",
                 vec![
                     div()
                         .flex_none()

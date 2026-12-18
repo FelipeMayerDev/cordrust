@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packs the Linux build of gravecord (with the FockyTV plugin) into an AppImage.
+# Packs the Linux build of Cordrust (gravecord with the FockyTV plugin) into an AppImage.
 #
 #   package-appimage.sh [repo-dir]
 #
@@ -36,6 +36,7 @@ for library in libvpx libspeechd; do
     cp -L "$path" "$OUT/usr/lib/"
 done
 cp -r "$REPO/app/assets" "$OUT/app/assets"
+cp "$REPO/LICENSE" "$REPO/NOTICE" "$OUT/"
 cp "$REPO/app/assets/branding/gravecord/app/gravecord_256.png" "$OUT/gravecord.png"
 cp "$REPO/app/assets/branding/gravecord/app/gravecord_256.png" \
    "$OUT/usr/share/icons/hicolor/256x256/apps/gravecord.png"
@@ -44,8 +45,8 @@ ln -s gravecord.png "$OUT/.DirIcon"
 cat > "$OUT/gravecord.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=Gravecord
-Comment=Cliente Discord nao oficial, com o plugin FockyTV
+Name=Cordrust
+Comment=Cliente Discord nao oficial baseado no gravecord, com o plugin FockyTV
 Exec=gravecord
 Icon=gravecord
 Terminal=false
@@ -61,7 +62,7 @@ APPRUN
 chmod +x "$OUT/AppRun" "$OUT/gravecord"
 
 cd "$REPO"
-VERSION="$(git -C "$REPO" describe --tags --always 2>/dev/null || echo dev)"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/app/Cargo.toml" | head -1)"
 "$HOME/.local/bin/appimagetool-x86_64.AppImage" --appimage-extract-and-run \
-    -n "$OUT" "$REPO/gravecord-$VERSION-x86_64.AppImage"
-echo "appimage: $REPO/gravecord-$VERSION-x86_64.AppImage"
+    -n "$OUT" "$REPO/Cordrust-$VERSION-x86_64.AppImage"
+echo "appimage: $REPO/Cordrust-$VERSION-x86_64.AppImage"

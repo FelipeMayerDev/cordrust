@@ -5,7 +5,7 @@
 
 /// The repository the binaries are built from.
 pub const REPOSITORY: &str = "https://github.com/LoreanXavier/gravecord";
-pub const PRODUCT: &str = "gravecord";
+pub const PRODUCT: &str = "Cordrust";
 pub const COPYRIGHT: &str =
     "Copyright (C) gravecord contributors. Licensed under GPL-3.0-or-later.";
 
@@ -113,12 +113,12 @@ mod tests {
         assert!(text.starts_with("1 VERSIONINFO\nFILEVERSION 0,3,0,0\n"));
         assert!(text.contains("FILEFLAGS 0x2L"));
         for field in [
-            "\"CompanyName\", \"gravecord\"",
+            "\"CompanyName\", \"Cordrust\"",
             "\"FileDescription\", \"gravecord Setup\"",
             "\"FileVersion\", \"0.3.0-nightly.1\"",
             "\"InternalName\", \"gravecord-setup\"",
             "\"OriginalFilename\", \"gravecord-setup.exe\"",
-            "\"ProductName\", \"gravecord\"",
+            "\"ProductName\", \"Cordrust\"",
             "\"ProductVersion\", \"0.3.0-nightly.1\"",
             "GPL-3.0-or-later",
             "BLOCK \"040904B0\"",
