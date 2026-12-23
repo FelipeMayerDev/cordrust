@@ -1,34 +1,59 @@
 <div align="center">
 
+<img src="docs/media/icon.svg" alt="The Cordrust icon: a letter C shaped like a crab claw, from blurple to rust orange" width="128">
+
 # Cordrust
 
-**Cordrust is a fork of [gravecord](https://github.com/LoreanXavier/gravecord) by LoreanXavier, with the FockyTV plugin.**<br>
-Everything below describes gravecord, which Cordrust is built from. See [NOTICE](NOTICE) for the terms.
+**A native Discord desktop client in Rust, for Linux and Windows.**<br>
+Cordrust is an unofficial fork of [gravecord](https://github.com/LoreanXavier/gravecord) by [LoreanXavier](https://github.com/LoreanXavier), with FockyTV built in.
 
-**The Discord desktop client, rebuilt as a native Windows app in Rust.**<br>
 No Electron and no browser engine behind the interface. It looks and behaves like the official client, and it ships with 328 Vencord and Equicord plugins built in.
 
 <a href="https://github.com/FelipeMayerDev/cordrust/releases/latest"><img src="https://img.shields.io/badge/Download%20Cordrust-5865F2?style=for-the-badge&logo=github&logoColor=white" alt="Download Cordrust"></a>
+<a href="https://github.com/LoreanXavier/gravecord"><img src="https://img.shields.io/badge/Based%20on%20gravecord-F74C00?style=for-the-badge&logo=github&logoColor=white" alt="Based on gravecord"></a>
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>
-<a href="https://discord.gg/8UV9SQTtAB"><img src="https://img.shields.io/badge/Join%20the%20Discord%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the official gravecord Discord server"></a>
 
-![Release](https://img.shields.io/github/v/release/LoreanXavier/gravecord?style=flat-square&label=release&color=5865F2)
-![Downloads](https://img.shields.io/github/downloads/LoreanXavier/gravecord/total?style=flat-square&color=2b2b2b)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-2b2b2b?style=flat-square)
+![Release](https://img.shields.io/github/v/release/FelipeMayerDev/cordrust?style=flat-square&label=release&color=5865F2)
+![Downloads](https://img.shields.io/github/downloads/FelipeMayerDev/cordrust/total?style=flat-square&color=2b2b2b)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%20%2F%2011-2b2b2b?style=flat-square)
 ![Built with](https://img.shields.io/badge/Rust%20%2B%20GPUI-2b2b2b?style=flat-square&logo=rust&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2b2b2b?style=flat-square)
 
 <img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
 
-**[Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
+**[About this fork](#about-this-fork) · [Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
 
 </div>
 
 > [!IMPORTANT]
-> **gravecord is made by one person in their spare time.** If you want to see it finished, please consider supporting it on [**Patreon**](https://www.patreon.com/loreanxavier).
+> **Cordrust is a fork, not the original project.** Almost all of this client is the work of LoreanXavier and the gravecord contributors. If you like it, please support gravecord on [**Patreon**](https://www.patreon.com/loreanxavier).
 
 > [!WARNING]
-> gravecord is an unofficial client. It is not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account. It is pre-1.0, so some screens are still missing (see [Status](#status)).
+> Cordrust is an unofficial client. It is not made or endorsed by Discord, and third-party clients are against Discord's terms: using one is your own decision, on your own account. It is pre-1.0, so some screens are still missing (see [Status](#status)).
+
+## About this fork
+
+Cordrust is maintained by [Felipe Mayer](https://github.com/FelipeMayerDev) and follows gravecord's `main` branch. It
+is a separate project: it is not an official gravecord build, and gravecord's author does not support it.
+
+**What Cordrust changes:**
+
+- **FockyTV built in.** The plugin sends your Go Live and camera to the FockyTV service and plays FockyTV streams inside
+  calls. **It is on by default**, and while it is on your Go Live goes to FockyTV instead of Discord. Turn it off in
+  Settings > Plugins to share through Discord as usual. [PRIVACY.md](PRIVACY.md) says what it sends.
+- **Its own releases.** Cordrust updates from [its own repository](https://github.com/FelipeMayerDev/cordrust/releases),
+  signed with its own key. gravecord and Cordrust never install each other's updates.
+- **Its own name and icon**, so the two are not mistaken for each other.
+
+**What stays the same:** the code base, the settings and the `gravecord` name in internal places such as the data
+folder, so an existing gravecord login and settings carry over.
+
+**Where to report a problem:** open it in the
+[Cordrust issues](https://github.com/FelipeMayerDev/cordrust/issues). Please report to gravecord only what also happens
+in an unmodified gravecord.
+
+The rest of this page comes from gravecord's README. Where it says "gravecord", it describes the client both projects
+share, and its measurements and screenshots were made with gravecord. "I" and "me" there are gravecord's author.
 
 ## Why gravecord
 
@@ -52,9 +77,10 @@ UI framework of the Zed editor.
 - **Spotify Listen Along.** Launches Spotify if it is closed, stays in sync with clock-skew and drift correction,
   supports podcasts and shared-server listeners, and includes a native status bar with re-sync and device picker controls.
 - **328 plugins built in.** Vencord and Equicord plugins rewritten in Rust and compiled into the client. Nothing is
-  injected and nothing is patched, so a Discord update cannot break them. All of them are off until you turn them on.
-- **Nothing phones home.** There is no gravecord server, account or analytics. It talks to Discord, and to GitHub
-  for updates.
+  injected and nothing is patched, so a Discord update cannot break them. All of them are off until you turn them on,
+  except FockyTV and MessageClickActions.
+- **No analytics and no account of its own.** It talks to Discord, to GitHub for updates and, while the FockyTV plugin
+  is on, to the FockyTV service.
 
 Web content that has to stay web content (Activities, the captcha, embedded video players) runs in a separate
 WebView2 host. Everything else is native.
@@ -120,6 +146,9 @@ trimming.
 
 ## Your account and your data
 
+**In Cordrust, the FockyTV plugin is on by default and connects to the FockyTV service, which Cordrust's maintainer
+runs.** Turn it off in Settings > Plugins and what follows holds for Cordrust too.
+
 gravecord talks to Discord. It does not talk to me: there is no gravecord server, no gravecord account and no
 analytics service, so there is nothing of yours that I receive, keep or could sell.
 
@@ -130,6 +159,7 @@ analytics service, so there is nothing of yours that I receive, keep or could se
     - GitHub, for update checks
     - content Discord shows from other sites, loaded as the official app loads it: Spotify players and cover art,
       Twitch and YouTube previews, GIF previews, and hCaptcha when Discord asks for a captcha
+    - the FockyTV service, while the FockyTV plugin is on (it is by default in Cordrust)
   - YouTube, Twitch and TikTok players load only when you press Play.
   - If your system's DNS cannot reach Discord, gravecord looks up Discord's host names through Cloudflare and
     Google DNS-over-HTTPS for the rest of that session.
@@ -153,7 +183,8 @@ analytics service, so there is nothing of yours that I receive, keep or could se
     kept in gravecord's own files, logs or backups.
   - **Where it goes:** only to Discord. Picture and file downloads, plugin services and update checks never carry it.
 - **Plugins:**
-  - Every plugin is off until you turn it on, except MessageClickActions, which talks only to Discord.
+  - Every plugin is off until you turn it on, except two: MessageClickActions, which talks only to Discord, and
+    FockyTV, which sends your Go Live and camera to the FockyTV service.
   - The few plugins that use another service say so in the list below and in [PRIVACY.md](PRIVACY.md). For example,
     Translate+ sends a message's text to Google's translation service when you click Translate.
 - **On your PC:** settings, a start cache (your server list and the last channel's recent messages) and picture
@@ -167,6 +198,7 @@ analytics service, so there is nothing of yours that I receive, keep or could se
 | Discord (API, gateway, CDN, media proxy, voice) | Everything the client does | Yes |
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
 | Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
+| FockyTV (`fockytv.felipemayer.com.br`) and its LiveKit | FockyTV plugin: Go Live, camera and the streams of a call | Yes, until you turn the plugin off |
 | BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
@@ -235,15 +267,15 @@ gravecord ships native ports of popular [Vencord](https://github.com/Vendicated/
 - **How they are built:** they are rewritten in Rust and compiled into the client. There is no injection, no mod
   loader and no patching of Discord's code, so a Discord update cannot break them the way it breaks a client-mod
   patch. They update with the app.
-- **Defaults:** every plugin is off until you turn it on in Settings > Gravecord > Plugins. The one exception is
-  MessageClickActions, which provides double-click to edit.
+- **Defaults:** every plugin is off until you turn it on in Settings > Cordrust > Plugins. The exceptions are
+  FockyTV and MessageClickActions, which provides double-click to edit.
 - **Turning them all off:** the master switch at the top of the Plugins page turns every plugin off at once.
 - **Plugins off means official:** `cargo xtask plugins-off` checks a set of scenarios with the plugins off against
   the app without plugin code, and fails on one differing pixel.
 - **Settings:** plugin ids and setting names are the originals', so an Equicord or Vencord backup imports as it is
   (see [Backup & Restore](#backup--restore)).
 
-**Omarchy (Linux):** Enable **OmarchyTheme** under **Settings > Gravecord > Plugins** to follow the desktop colors
+**Omarchy (Linux):** Enable **OmarchyTheme** under **Settings > Cordrust > Plugins** to follow the desktop colors
 and light or dark mode without restarting. This does not change account appearance settings.
 
 **Credit:** every port is a rewrite of a Vencord or Equicord plugin and follows its behaviour, so each one is a
@@ -694,69 +726,53 @@ Developer and Log Out:
 - Taskbar badges and flashing, and Windows notifications.
 - One instance at a time, and spellcheck.
 - The login token is kept in Windows Credential Manager, never in a file.
-- Branding: Gravecord artwork by default, with an Original option and your own picture for the Home button under
-  Settings > Appearance. The executable and installer keep the Gravecord icon.
+- Branding: Cordrust artwork by default, with an Original option and your own picture for the Home button under
+  Settings > Appearance. The executable and installer keep the Cordrust icon.
 
 ## Install
 
-### Installer
+Download Cordrust only from its [Releases](https://github.com/FelipeMayerDev/cordrust/releases/latest) page.
 
-1. Download `gravecord-setup.exe` from the repository's
-   [Releases](https://github.com/FelipeMayerDev/cordrust/releases) page.
-2. Run it. It installs per user, without administrator rights, into `%LOCALAPPDATA%\Programs\gravecord` by default.
-   - **Change** picks another folder.
-   - The desktop shortcut is optional.
-   - It adds a Start Menu shortcut and an Apps & features entry.
-3. The setup checks that the WebView2 Runtime is present, which the captcha and Activities need. If it is missing,
-   the setup links Microsoft's download page; it downloads nothing itself.
-4. The executable is not code-signed, so Windows SmartScreen warns on first run.
+### Windows (portable)
 
-Running the setup again over an existing install updates it in place and keeps your settings. Settings and sign-in
-live in `%LOCALAPPDATA%\gravecord`. The uninstaller removes exactly what the setup created and asks whether to keep
-that folder (keeping is the default). See [docs/installer.md](docs/installer.md).
+1. Download `Cordrust-<version>-windows-x86_64.zip` and unpack it anywhere.
+2. Run `cordrust.exe`. Keep it next to its `app` folder.
+3. The executable is not code-signed, so Windows SmartScreen warns on first run.
 
-### Portable
-
-A portable copy is the folder with `gravecord.exe` next to its `app\assets` folder. Download `gravecord-portable.zip`
-from the [Releases](https://github.com/LoreanXavier/gravecord/releases) page, unpack it and run `gravecord.exe` (or
-build one yourself with `cargo xtask package --portable-zip`). A portable copy does not update itself.
+The captcha and Activities need the WebView2 Runtime, which Windows 11 already has. Settings and sign-in live in
+`%LOCALAPPDATA%\gravecord`. Cordrust has no Windows installer yet: Settings > Cordrust says when a new version is out,
+and you download the new zip.
 
 ### Linux
 
-Linux support is experimental. On x86_64 Arch Linux and CachyOS, download the `.pkg.tar.zst` file from the
-[latest release](https://github.com/LoreanXavier/gravecord/releases/latest), or from
-[Nightly](https://github.com/LoreanXavier/gravecord/releases/tag/nightly) for newer fixes. Check its SHA-256
-against the release notes before installing. Download a new package to update a local install.
+Linux support is experimental. Download `cordrust-<version>-x86_64.AppImage`, make it executable and run it:
 
-You can also [build from source](docs/installer.md#linux) with `packaging/arch/PKGBUILD` or run
-`cargo xtask package-linux`. The packaging task can produce three x86_64 formats:
+```bash
+chmod +x cordrust-*-x86_64.AppImage
+./cordrust-*-x86_64.AppImage
+```
 
-- **AppImage** (`gravecord-<version>-x86_64.AppImage`), for any distribution. Make it executable and run it:
+It runs on any x86_64 distribution. It carries its own libraries, so it needs only a graphics driver with Vulkan (or
+OpenGL). Without FUSE it starts through user namespaces or by extracting itself. It updates itself: Settings > Cordrust
+checks the release, and the title bar's **Update Ready!** button swaps the file in place, downloading only the parts
+that changed. AppImage managers such as Gear Lever can update it through its `.zsync` file as well.
 
-  ```bash
-  chmod +x gravecord-*-x86_64.AppImage
-  ./gravecord-*-x86_64.AppImage
-  ```
-
-  It carries its own libraries, so it needs only a graphics driver with Vulkan (or OpenGL). Without FUSE it starts
-  through user namespaces or by extracting itself. It updates itself like the Windows installer does: Settings >
-  Gravecord checks the release, and the title bar's **Update Ready!** button swaps the file in place, downloading only
-  the parts that changed. AppImage managers such as Gear Lever can update it through its `.zsync` file as well.
-- **Arch package** (`gravecord-<version>-1-x86_64.pkg.tar.zst`): `sudo pacman -U gravecord-*.pkg.tar.zst`. Pacman
-  updates it, not the app.
-- **Tarball** (`gravecord-<version>-x86_64-linux.tar.gz`): unpack it and run `./install.sh` to add gravecord to your
-  application menu and make it open `discord://` links. It needs a recent distribution (glibc 2.39 or newer). It does
-  not update itself.
+You can also build an Arch package or a tarball yourself with `cargo xtask package-linux`, or use
+`packaging/arch/PKGBUILD` (see [docs/installer.md](docs/installer.md#linux)). Those do not update themselves.
 
 Settings and sign-in live in `~/.config/gravecord`. The sign-in token goes to the Secret Service (GNOME Keyring,
 KWallet) when one is running.
+
 ## Automatic updates
+
+Cordrust publishes a self-updating AppImage and a portable Windows zip. The Windows installer steps below apply to a
+setup you build yourself with `cargo xtask package`.
 
 On Windows the updater runs for installs with `install.manifest` in the installation folder. Portable folders and
 development builds never replace themselves. See [Linux](#linux) for updates on each Linux package format.
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
-  or Check for Updates on Settings > Gravecord.
+  or Check for Updates on Settings > Cordrust.
 - **Where it looks:** GitHub's REST API, without signing in.
   - Stable channel: `https://api.github.com/repos/FelipeMayerDev/cordrust/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
@@ -774,10 +790,10 @@ development builds never replace themselves. See [Linux](#linux) for updates on 
   5. A file that fails any check is deleted and never run.
 - **Installing:**
   - When the update is ready, the title bar shows **Update Ready!**.
-  - Clicking it (or Restart to Update on Settings > Gravecord) runs the verified setup silently and quits. If you are in a
+  - Clicking it (or Restart to Update on Settings > Cordrust) runs the verified setup silently and quits. If you are in a
     voice call, it asks first.
   - The setup swaps the files with rollback on failure and starts the new version.
-- **Failures:** a failed check shows nothing in the title bar, as in the official client. Settings > Gravecord shows the
+- **Failures:** a failed check shows nothing in the title bar, as in the official client. Settings > Cordrust shows the
   error. If there is no release, the check reports "no update".
 
 A build made by someone else with `cargo xtask package` is signed with their own key (see below). It will refuse the
@@ -816,7 +832,7 @@ development (see [Credits](#credits-and-attributions)); nothing compiles from th
 cargo build --release -p gravecord
 ```
 
-Run `target\release\gravecord.exe` from the repository root, so it finds `app\assets`.
+Run `target\release\cordrust.exe` from the repository root, so it finds `app\assets`.
 
 **Linux (experimental, [#2](https://github.com/LoreanXavier/gravecord/issues/2))**
 
@@ -877,7 +893,7 @@ cargo test
 ## Project layout
 
 ```
-app/              the GPUI application (binary `gravecord`)
+app/              the GPUI application (binary `cordrust`)
   src/ui/         screens, settings pages, menus, popouts, plugin hooks
   src/plugins/    built-in plugin registry and Backup & Restore
   src/updater.rs  automatic updates
@@ -919,12 +935,9 @@ More about the project:
 
 ## Community
 
-The official gravecord Discord server is the place to ask for help, talk about plugins, try nightly builds and follow
-releases: **[discord.gg/8UV9SQTtAB](https://discord.gg/8UV9SQTtAB)**.
-
-Bug reports and feature requests still go to [GitHub issues](https://github.com/LoreanXavier/gravecord/issues), so
-they are tracked in one place. I will never ask you to run a command or download a file from a chat message or an
-issue comment: the only downloads are on the [releases page](https://github.com/LoreanXavier/gravecord/releases).
+- **Cordrust** bugs and requests: [Cordrust issues](https://github.com/FelipeMayerDev/cordrust/issues).
+- **gravecord**, the original project: its [repository](https://github.com/LoreanXavier/gravecord) and its official
+  Discord server, [discord.gg/8UV9SQTtAB](https://discord.gg/8UV9SQTtAB). Please don't ask for Cordrust support there.
 
 ## Contributing
 
@@ -936,14 +949,15 @@ If you want to contribute, a few rules keep the project what it is:
 - **A feature comes with a test:** a unit test for logic, a replay for protocol, a parity map for UI.
 - **Run the checks before sending:** `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test`.
 - **Never commit a token.** Never paste one in an issue, a screenshot or a log.
-- **Bug reports:** Settings > Gravecord > Report a Bug shows which log files to attach. Log files write every address
+- **Bug reports:** Settings > Cordrust > Report a Bug shows which log files to attach. Log files write every address
   without its query string, so searches and signed links stay out, but they can name user ids: read a log before
   posting it.
 
 ## License
 
-gravecord is free software under the GNU General Public License, version 3 or (at your option) any later version. See
-[LICENSE](LICENSE). Anyone may use, change and share it; a changed version that is shared must stay open under the
+Cordrust is based on [gravecord](https://github.com/LoreanXavier/gravecord), Copyright (C) 2026 LoreanXavier and the
+gravecord contributors. Both are free software under the GNU General Public License, version 3 or (at your option) any
+later version. See [LICENSE](LICENSE). Anyone may use, change and share it; a changed version that is shared must stay open under the
 same terms.
 
 If you share a fork, keep the credit, say that it's based on gravecord and give it its own name and icon.
@@ -951,6 +965,8 @@ If you share a fork, keep the credit, say that it's based on gravecord and give 
 
 ## Credits and attributions
 
+- **[gravecord](https://github.com/LoreanXavier/gravecord)** (GPL-3.0-or-later) by LoreanXavier: the client Cordrust
+  is built from.
 - **[GPUI](https://github.com/zed-industries/zed)** (Apache-2.0), the UI framework of the Zed editor, built from a
   pinned commit with the patch in `patches/gpui.patch`.
 - **[Serein](https://github.com/ViceVerse-cz/Serein)** (MIT OR Apache-2.0). Parts are adapted from it, and every
@@ -981,7 +997,7 @@ Noise suppression uses the DeepFilterNet machine-learning model when enabled.
 
 ## Support
 
-gravecord is built in spare time by one person. If you want to see it reach 1.0 and beyond, supporting it
-on Patreon is the way to help:
+gravecord, which Cordrust is built from, is made in spare time by one person. If you want to see it reach 1.0 and
+beyond, supporting its author on Patreon is the way to help:
 
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20gravecord%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support gravecord on Patreon"></a>

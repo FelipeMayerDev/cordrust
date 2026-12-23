@@ -256,7 +256,7 @@ impl Root {
         use crate::branding::{self, IconSet};
         let selected = branding::selected();
         let options = [
-            (IconSet::Gravecord, "Gravecord"),
+            (IconSet::Gravecord, "Cordrust"),
             (IconSet::Original, dc_intl::tr("Original")),
             (IconSet::Custom, dc_intl::tr("Custom")),
         ]

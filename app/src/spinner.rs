@@ -1,6 +1,5 @@
 //! The connecting and updater screen's spinner: an embedded 60 fps animated WebP loop of the
-//! Gravecord gravestone emerging from a sculpted graveyard soil mound, snapping its eyes open,
-//! blinking, and sinking back underground.
+//! Cordrust claw snapping twice and blinking (drawn by `tools/gen-brand-icons.py`).
 //!
 //! Also keeps the lightweight MP4/H.264 box readers shared by `mp4_info`, `video_container`, and `gif_maker`.
 
@@ -11,7 +10,7 @@ use openh264::formats::YUVSource;
 use std::io::Cursor;
 use std::sync::Arc;
 
-/// Embedded 200 x 200 @ 60 fps transparent animated WebP for the Gravecord splash spinner.
+/// Embedded 200 x 200 @ 60 fps transparent animated WebP for the Cordrust splash spinner.
 const SPINNER_WEBP: &[u8] = include_bytes!("../assets/branding/gravecord/spinner.webp");
 #[cfg(test)]
 /// Canvas edge in pixels for the bundled loop (200 x 200).
@@ -720,7 +719,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn gravecord_soil_spinner_decodes_all_frames_without_edge_clipping() {
+    fn spinner_decodes_all_frames_without_edge_clipping() {
         let clip = super::gravecord_clip().expect("gravecord spinner clip decodes");
         let w = SPINNER_SIZE as usize;
         let h = w;
@@ -732,7 +731,7 @@ mod cache_tests {
             let frame = frame.as_raw();
             let alpha_at = |x: usize, y: usize| frame[(y * w + x) * 4 + 3];
             peak_lit = peak_lit.max(frame.as_chunks::<4>().0.iter().filter(|px| px[3] > 128).count());
-            // Perimeter stays clean (no edge clipping during emergence, clod bursts, or sink).
+            // Perimeter stays clean (no edge clipping while the claw opens).
             for x in 0..w {
                 assert!(alpha_at(x, 0) <= 4, "top edge clipped on frame {idx}");
                 assert!(alpha_at(x, h - 1) <= 4, "bottom edge clipped on frame {idx}");
@@ -744,9 +743,9 @@ mod cache_tests {
         }
         assert!(
             peak_lit > 4_000,
-            "standing grave frame should draw full soil mound and stone: {peak_lit}"
+            "a frame should draw the whole icon: {peak_lit}"
         );
-        assert_ne!(clip.bgra(0), clip.bgra(72), "frames should animate");
+        assert_ne!(clip.bgra(0), clip.bgra(22), "the claw should open");
     }
 
     #[test]

@@ -5,8 +5,9 @@ code of this repository. If you find something this page does not mention, pleas
 
 ## The short version
 
-- **No servers of ours.** gravecord has no server, no account system and no analytics service of its own. Nothing is
-  sent to the project or to anyone working on it, so there is nothing for us to collect, keep or sell.
+- **No servers of ours, except FockyTV.** gravecord has no server, no account system and no analytics service of its
+  own. Cordrust adds the FockyTV plugin, whose service Cordrust's maintainer runs; with it off, nothing is sent to the
+  project or to anyone working on it.
 - **Discord gets what the official app sends it, minus the background analytics.** Your messages, actions and
   presence go to Discord, because that is how Discord works.
 - **Your token stays between your PC and Discord.** It is kept in Windows Credential Manager and sent only to
@@ -15,7 +16,8 @@ code of this repository. If you find something this page does not mention, pleas
   carry no token, no client information, no language or time zone and no Discord referer. They see your IP address
   and what was asked for. The Spotify connection that keeps Discord's origin, and the web view players that send
   Discord's referer, are listed below.
-- **Plugins are opt-in.** Every built-in plugin but one is off by default, and that one talks only to Discord.
+- **Plugins are opt-in, except two.** MessageClickActions is on by default and talks only to Discord. FockyTV, which
+  this fork (Cordrust) adds, is also on by default and connects to the FockyTV service (see the plugin table below).
   The few plugins that use other services are listed below with what they send.
 
 ## What gravecord connects to
@@ -84,7 +86,8 @@ Noise suppression (DeepFilterNet) runs on your PC with its model built in, and d
 
 ### Only when you turn a plugin on
 
-Every plugin below is off by default and contacts nothing until you switch it on.
+Every plugin below except FockyTV is off by default and contacts nothing until you switch it on. FockyTV is on by
+default in Cordrust; turn it off in Settings > Plugins.
 
 | Plugin | Service | What it sends | When |
 | - | - | - | - |
