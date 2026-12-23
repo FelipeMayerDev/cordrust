@@ -59,7 +59,7 @@ echo "installed $apps/gravecord.desktop"
 /// reads into memory. glibc 2.36 and later load it, and the build already needs a newer one.
 fn build_args() -> Vec<&'static str> {
     let mut args = vec!["rustc", "--release", "-j", "4", "--target-dir", TARGET_DIR];
-    args.extend(["-p", "gravecord", "--bin", "gravecord"]);
+    args.extend(["-p", "gravecord", "--bin", NAME]);
     args.extend(["--", "-C", "link-arg=-Wl,-z,pack-relative-relocs"]);
     args
 }
@@ -494,7 +494,7 @@ mod tests {
         let split = args.iter().position(|arg| *arg == "--").unwrap();
         // `cargo rustc` hands what follows `--` to the named target alone, so no dependency is built again.
         assert_eq!(args[0], "rustc");
-        assert!(args[..split].ends_with(&["-p", "gravecord", "--bin", "gravecord"]));
+        assert!(args[..split].ends_with(&["-p", "gravecord", "--bin", NAME]));
         assert_eq!(
             args[split + 1..],
             ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]
