@@ -205,7 +205,7 @@ fn append_log(dir: &Path, text: &str) {
 
 /// What the user is told when startup fails: the whole error chain, plainly.
 fn fatal_text(error: &anyhow::Error) -> String {
-    format!("gravecord could not start.\n\n{error:#}")
+    format!("Cordrust could not start.\n\n{error:#}")
 }
 
 /// A fatal error returned from `main`: written to the active profile's `panic.log`, and shown in a message box

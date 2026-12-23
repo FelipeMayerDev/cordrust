@@ -1475,7 +1475,7 @@ pub fn quit_and_install() -> Result<()> {
         );
     }
     let exe = std::env::current_exe()?;
-    let dir = installed_dir(&exe).context("this copy of gravecord is not installed")?;
+    let dir = installed_dir(&exe).context("this copy of Cordrust is not installed")?;
     apply_with(
         &ready,
         &dir,

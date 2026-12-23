@@ -84,7 +84,7 @@ pub enum Action {
     CheckUpdates = 6,
     Camera = 7,
     Disconnect = 8,
-    /// Brings the window back (the Linux icon's click and its "Open gravecord").
+    /// Brings the window back (the Linux icon's click and its "Open Cordrust").
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Show = 9,
     /// Quits and opens again; not in the desktop client's menu.
@@ -190,8 +190,8 @@ impl State {
                 Action::Acknowledgements,
             )),
             None,
-            Some(MenuItem::action("Restart gravecord", Action::Restart)),
-            Some(MenuItem::action("Quit gravecord", Action::Quit)),
+            Some(MenuItem::action("Restart Cordrust", Action::Restart)),
+            Some(MenuItem::action("Quit Cordrust", Action::Quit)),
         ]);
         items
     }
