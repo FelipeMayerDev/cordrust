@@ -281,9 +281,30 @@ pub fn set_enabled(on: bool) {
     }
 }
 
-/// Starts the server thread, once. It listens only while the setting is on. Nothing in a capture run.
+/// The window of the current session. Switching accounts makes a new session with a new channel, so calls follow the
+/// newest one rather than the one the server started with.
+static WINDOW: Mutex<Option<UnboundedSender<Update>>> = Mutex::new(None);
+
+/// The current session's window, else `fallback` (the tests, which start no session).
+fn window_or(fallback: &UnboundedSender<Update>) -> UnboundedSender<Update> {
+    WINDOW
+        .lock()
+        .ok()
+        .and_then(|window| window.clone())
+        .filter(|window| !window.is_closed())
+        .unwrap_or_else(|| fallback.clone())
+}
+
+/// Starts the server thread, once, and points it at this session's window. It listens only while the setting is on.
+/// Nothing in a capture run.
 pub fn start(updates: UnboundedSender<Update>) {
-    if crate::storage::is_capture_run() || CONTROL.get().is_some() {
+    if crate::storage::is_capture_run() {
+        return;
+    }
+    if let Ok(mut window) = WINDOW.lock() {
+        *window = Some(updates.clone());
+    }
+    if CONTROL.get().is_some() {
         return;
     }
     let (sender, receiver) = watch::channel(Control {
@@ -366,7 +387,7 @@ struct Presence(UnboundedSender<Update>);
 impl Presence {
     fn new(updates: UnboundedSender<Update>) -> Self {
         CONNECTED.fetch_add(1, Ordering::Relaxed);
-        let _ = updates.send(Update::McpConnection(true));
+        let _ = window_or(&updates).send(Update::McpConnection(true));
         Self(updates)
     }
 }
@@ -374,7 +395,7 @@ impl Presence {
 impl Drop for Presence {
     fn drop(&mut self) {
         CONNECTED.fetch_sub(1, Ordering::Relaxed);
-        let _ = self.0.send(Update::McpConnection(false));
+        let _ = window_or(&self.0).send(Update::McpConnection(false));
     }
 }
 
@@ -508,7 +529,7 @@ async fn call_tool(
         );
     }
     let (reply, answer) = oneshot::channel();
-    let sent = updates.send(Update::Mcp(Call {
+    let sent = window_or(updates).send(Update::Mcp(Call {
         tool: tool.clone(),
         args,
         reply,
