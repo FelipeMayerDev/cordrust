@@ -21,7 +21,7 @@ No Electron and no browser engine behind the interface. It looks and behaves lik
 
 <img src="docs/media/demo.gif" alt="gravecord running: switching servers, opening a chat, a profile and the plugin list" width="100%">
 
-**[About this fork](#about-this-fork) · [Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
+**[About this fork](#about-this-fork) · [MCP](#mcp-for-ai-agents) · [Why](#why-gravecord) · [Screenshots](#screenshots) · [Install](#install) · [Features](#features) · [Plugins](#built-in-plugins) · [Your data](#your-account-and-your-data) · [Status](#status) · [Building](#building-from-source) · [Community](#community) · [Support](#support)**
 
 </div>
 
@@ -44,6 +44,8 @@ is a separate project: it is not an official gravecord build, and gravecord's au
 - **Its own releases.** Cordrust updates from [its own repository](https://github.com/FelipeMayerDev/cordrust/releases),
   signed with its own key. gravecord and Cordrust never install each other's updates.
 - **Its own name and icon**, so the two are not mistaken for each other.
+- **MCP for AI agents**, off by default: lets an agent such as Claude Code read and send messages through your account.
+  It can get the account banned. See [MCP for AI agents](#mcp-for-ai-agents).
 
 **What stays the same:** the code base, the settings and the `gravecord` name in internal places such as the data
 folder, so an existing gravecord login and settings carry over.
@@ -54,6 +56,79 @@ in an unmodified gravecord.
 
 The rest of this page comes from gravecord's README. Where it says "gravecord", it describes the client both projects
 share, and its measurements and screenshots were made with gravecord. "I" and "me" there are gravecord's author.
+
+## MCP for AI agents
+
+<img src="docs/media/mcp-demo.gif" alt="Illustration with made-up data: an agent in a terminal finds a member and sends a birthday message; in Cordrust the account shows typing, then the message appears" width="100%">
+
+Cordrust can run an [MCP](https://modelcontextprotocol.io) server so an AI agent (Claude Code, Claude Desktop or any
+MCP client) can use your account: list your servers and channels, read the messages Cordrust has loaded, find a member,
+and send messages and DMs as you.
+
+> [!CAUTION]
+> **This automates a user account, which breaks Discord's Terms of Service. Discord can ban the account permanently.**
+> MCP is off by default and Cordrust shows a warning while it is on. Use a secondary account, not your main one.
+
+<img src="docs/media/mcp-settings.webp" alt="Illustration with made-up data: Settings > Cordrust > MCP with the ban warning, the Enable MCP and Allow direct messages switches, the agent configuration and the activity list" width="100%">
+
+### Turning it on
+
+1. Open **Settings > Cordrust > MCP** and turn on **Enable MCP**. Read the warning first.
+2. Optional: turn on **Allow direct messages** to let the agent read your DMs and send DMs.
+3. Press **Copy** under **Agent configuration** and add it to your agent. For Claude Code:
+
+   ```sh
+   claude mcp add-json cordrust '<the copied "cordrust" object>'
+   ```
+
+   The configuration looks like this. The token is secret: anyone with it can act as you while Cordrust is open.
+
+   ```json
+   {
+     "mcpServers": {
+       "cordrust": {
+         "command": "/home/you/AppImages/cordrust.appimage",
+         "args": ["--mcp"],
+         "env": { "CORDRUST_MCP_TOKEN": "<your token>" }
+       }
+     }
+   }
+   ```
+
+4. Keep Cordrust open and signed in. The agent talks to the running app; `cordrust --mcp` is only a bridge to it.
+
+**New Token** makes the old configuration stop working. Turning MCP off disconnects every agent at once.
+
+### What the agent can do
+
+| Tool | What it does |
+| - | - |
+| `whoami` | The account Cordrust is signed in with. |
+| `list_servers` | The servers the account is in. |
+| `list_channels` | The channels of a server that the account can see. |
+| `list_dms` | DMs and group DMs (only with **Allow direct messages**). |
+| `read_messages` | The newest messages Cordrust has loaded for a channel. |
+| `find_member` | Members of a server by name, nickname or username (up to 10). |
+| `send_message` | Sends a message to a channel or DM you can write in. |
+| `send_dm` | Sends a DM to someone who shares a server with you (only with **Allow direct messages**). |
+
+There is nothing else: no deleting, editing, reacting, joining servers, moderating or changing settings.
+
+### Limits
+
+Messages go out at a person's pace, so an agent cannot flood:
+
+- **Typing first:** Cordrust shows "typing" for 2 to 12 seconds, depending on the length, before each message.
+- **Pace:** 4 messages a minute and 100 a day; 5 seconds between messages to the same place; the same text is not sent
+  twice within 10 minutes.
+- **New DMs:** 3 an hour and 10 a day, only to people who share a server with you, never to bots.
+- **Content:** at most 2000 characters and 3 mentions; no `@everyone`, `@here` or role mentions.
+- **Discord's own rules still apply:** channel permissions and slow mode are respected.
+- **Reads:** 30 a minute per agent.
+- **Only on this computer:** the server listens on 127.0.0.1 and needs the token. It does nothing while the passcode
+  lock is on.
+
+Every connection and call is listed under **Activity** and kept in `mcp-audit.log` in the data folder.
 
 ## Why gravecord
 
@@ -706,6 +781,7 @@ Developer and Log Out:
 - **Gravecord:** version, updates and release notes, update channel (Stable or Nightly), live memory use, **Report a bug** (where the log files are, with Open Folder and Copy Path, and where to report), and the Gravecord server invite.
 - **Plugins:** master switch, search and a card per plugin (settings unfold inside the card), and **Backup & Restore** (import and export plugin settings, see below).
 - **Themes:** local themes, theme store, online themes, and Quick CSS.
+- **MCP:** lets an AI agent use your account, off by default (see [MCP for AI agents](#mcp-for-ai-agents)).
 
 ### Backup & Restore
 
