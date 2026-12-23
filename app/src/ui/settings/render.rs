@@ -4,7 +4,7 @@
 
 use super::model::{ButtonKind, Choice, Node, RadioOption, Runs};
 use super::voice;
-use super::{Root, SANS, button, category_header, color, divider, info_notice, kerning, mask_icon};
+use super::{Root, button, category_header, color, divider, info_notice, kerning, mask_icon};
 use crate::parity::Parity;
 use crate::ui::motion;
 use gpui::{
@@ -35,7 +35,7 @@ pub(super) fn measure_text(window: &mut Window, text: &str, size: f32, weight: f
 fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    type MeasureKey = (String, u32, u32, u32, u32);
+    type MeasureKey = (String, u32, u32, u32, u32, u64);
     thread_local! {
         static CACHE: RefCell<HashMap<MeasureKey, Pixels>> = RefCell::new(HashMap::new());
     }
@@ -52,6 +52,7 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
     let zoom_bits = window.ui_zoom().to_bits();
     let size_bits = size.to_bits();
     let weight_bits = weight.to_bits();
+    let theme_gen = crate::themes::generation();
     let hit = CACHE.with(|cache| {
         cache
             .borrow()
@@ -61,15 +62,17 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
                 weight_bits,
                 scale_bits,
                 zoom_bits,
+                theme_gen,
             ))
             .copied()
     });
     if let Some(width) = hit {
         return width;
     }
-    let mut run_font: Font = font(SANS);
+    let mut run_font: Font = font(crate::ui::ui_font());
     run_font.weight = FontWeight(weight);
     run_font.features = kerning();
+    run_font.letter_spacing = crate::ui::ui_letter_spacing();
     let run = TextRun {
         len: text.len(),
         font: run_font,
@@ -94,6 +97,7 @@ fn measure(window: &mut Window, text: &str, size: f32, weight: f32) -> Pixels {
                 weight_bits,
                 scale_bits,
                 zoom_bits,
+                theme_gen,
             ),
             width,
         );
@@ -352,7 +356,15 @@ fn switch(
         .h(px(24.))
         .rounded(px(16.))
         .border_1()
-        .border_color(color("--input-border-default"))
+        .border_color(color(if super::client_theme::high_contrast_enabled() {
+            if on {
+                "--switch-border-selected-default"
+            } else {
+                "--switch-border-default"
+            }
+        } else {
+            "--input-border-default"
+        }))
         .bg(background)
         // `disabled_9AraPt`: half opacity, no clicks.
         .when(disabled, |this| this.opacity(0.5))
@@ -447,7 +459,15 @@ fn row_switch(
         .h(px(24.))
         .rounded(px(16.))
         .border_1()
-        .border_color(color("--input-border-default"))
+        .border_color(color(if super::client_theme::high_contrast_enabled() {
+            if on {
+                "--switch-border-selected-default"
+            } else {
+                "--switch-border-default"
+            }
+        } else {
+            "--input-border-default"
+        }))
         .bg(palette.map_or(background, |(track, _)| track))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -492,7 +512,15 @@ pub(in crate::ui) fn plain_switch_with(
         .h(px(24.))
         .rounded(px(16.))
         .border_1()
-        .border_color(color("--input-border-default"))
+        .border_color(color(if super::client_theme::high_contrast_enabled() {
+            if on {
+                "--switch-border-selected-default"
+            } else {
+                "--switch-border-default"
+            }
+        } else {
+            "--input-border-default"
+        }))
         .bg(background)
         .when(disabled, |this| this.opacity(0.5))
         .when(!disabled, |this| {
@@ -616,7 +644,7 @@ pub(super) fn select_field_led(
         .when_some(width, |this, width| this.w(px(width)))
         .when(width.is_none(), |this| this.w_full())
         .h(px(40.))
-        .rounded(px(8.))
+        .rounded(px(super::super::theme_radii().sm_or(8.)))
         .border_1()
         .border_color(if open {
             color("--text-brand")
@@ -908,7 +936,7 @@ pub(super) fn slider(
                 .size(px(16.))
                 .rounded_full()
                 .border_1()
-                .border_color(color("--border-normal"))
+                .border_color(color(super::client_theme::slider_grabber_border_token()))
                 .bg(gpui::white()),
         )
 }
@@ -1066,7 +1094,7 @@ impl Root {
                     .h(px(40.))
                     .pl(px(8.))
                     .pr(px(4.))
-                    .rounded(px(4.))
+                    .rounded(px(super::super::theme_radii().xs_or(4.)))
                     .cursor_pointer()
                     .hover(|style| style.bg(color("--background-mod-normal")))
                     .flex()
@@ -1130,7 +1158,7 @@ impl Root {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(mask_icon("sb_discord", 18., "--white"))
+                            .child(mask_icon("sb_discord", 18., "--control-primary-text-default"))
                             .into_any_element()
                     }),
                 )
@@ -1177,7 +1205,7 @@ impl Root {
                         .left_0()
                         .right_0()
                         .p(px(4.))
-                        .rounded(px(8.))
+                        .rounded(px(super::super::theme_radii().sm_or(8.)))
                         .border_1()
                         .border_color(color("--border-subtle"))
                         .bg(color("--background-surface-higher"))
@@ -1791,7 +1819,7 @@ impl Root {
                     .gap(px(12.))
                     .mx(px(-12.))
                     .p(px(12.))
-                    .rounded(px(16.))
+                    .rounded(px(super::super::theme_radii().lg_or(16.)))
                     .cursor_pointer()
                     .hover(|style| style.bg(color("--interactive-background-hover")))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1814,7 +1842,7 @@ impl Root {
                         div()
                             .flex_none()
                             .size(px(48.))
-                            .rounded(px(8.))
+                            .rounded(px(super::super::theme_radii().sm_or(8.)))
                             .bg(color("--background-mod-subtle"))
                             .flex()
                             .items_center()

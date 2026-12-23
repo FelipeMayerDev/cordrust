@@ -21,14 +21,18 @@ use std::sync::Arc;
 pub(super) const AVATAR: f32 = 40.;
 pub(super) const FOLDER: f32 = 48.;
 
-/// `--custom-guild-list-padding` (`var(--space-md)`): 12 / 16 / 20.
+/// `--custom-guild-list-padding` (`var(--space-md)`): 12 / 16 / 20, or derived from the theme's rail width.
 fn rail_padding() -> f32 {
-    super::current_density().rail_padding()
+    if super::theme_layout().and_then(|l| l.shell.rail_width).is_some() {
+        ((rail_width() - AVATAR) / 2.).max(0.)
+    } else {
+        super::current_density().rail_padding()
+    }
 }
 
-/// `--custom-guild-list-width` (`AVATAR + 2 * rail_padding`): 64 / 72 / 80.
+/// `--custom-guild-list-width` (`AVATAR + 2 * rail_padding`): 64 / 72 / 80, or the theme's override.
 fn rail_width() -> f32 {
-    super::current_density().rail_width()
+    super::themed_rail_width()
 }
 
 /// Keep culling, hit tests and drop targets in list order. A reversed row
@@ -175,13 +179,24 @@ thread_local! {
     static ENTRIES_TOP: std::cell::Cell<Option<(Flow, f32)>> = const { std::cell::Cell::new(None) };
     /// Last observed viewport length of the rail scroller, so layout/resize refreshes the rail mentions pills.
     static LAST_RAIL_VIEW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+    /// The part of the rows the last build of the rail made (`Root::rail_near`).
+    static BUILT: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// The part of the rail's rows that is built, from the top of the first row: the view and a view's height on
-/// either side. `entries_top` is where the rows start in the scrolled content, `scrolled` how far that is scrolled.
+/// The part of the rail's rows that is built, from the top of the first row: the view and a quarter of it on either
+/// side, about three rows at least. Every scroll builds the rail again, so the margin only has to cover what moves
+/// between a build and its layout. `entries_top` is where the rows start in the scrolled content, `scrolled` how far
+/// that is scrolled.
 fn near_span(entries_top: f32, scrolled: f32, view: f32) -> (f32, f32) {
     let top = scrolled - entries_top;
-    (top - view, top + 2. * view)
+    let margin = (view / 4.).max(3. * (AVATAR + GAP));
+    (top - margin, top + view + margin)
+}
+
+/// Whether the rows in view, by where they were laid out, reach out of the part that was built.
+fn outgrown(built: Option<(f32, f32)>, start: f32, scrolled: f32, view: f32) -> bool {
+    let top = scrolled - start;
+    built.is_some_and(|(from, to)| top < from - 0.5 || top + view > to + 0.5)
 }
 
 /// Whether a row of `height` at `top` lies outside the built part (everything is built when there is none).
@@ -247,9 +262,10 @@ struct Ghost {
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let size = if self.drag.folder { FOLDER } else { AVATAR };
+        let radius = folder_radius_or(12.);
         let tile = div()
             .size(px(size))
-            .rounded(px(12.))
+            .rounded(px(radius))
             .overflow_hidden()
             .opacity(0.7)
             .flex()
@@ -257,7 +273,7 @@ impl Render for Ghost {
             .justify_center()
             .bg(color("--background-mod-subtle"));
         match &self.drag.image {
-            Some(image) => tile.child(img(image.clone()).size(px(size)).rounded(px(12.))),
+            Some(image) => tile.child(img(image.clone()).size(px(size)).rounded(px(radius))),
             None => tile
                 .text_size(px(18.))
                 .font_weight(FontWeight(500.))
@@ -549,7 +565,9 @@ impl Root {
                 }) || (LAST_RAIL_VIEW.get() - view).abs() > 0.5;
                 ENTRIES_TOP.set(Some((axis, next_start)));
                 LAST_RAIL_VIEW.set(view);
-                if changed && view > 1. && !super::regions::wake_kinds(cx, &[super::regions::Kind::Rail]) {
+                let scrolled = axis.scrolled(scroll.offset(), scroll.max_offset());
+                let changed = changed || outgrown(BUILT.get(), next_start, scrolled, view);
+                if changed && view > 1. && !super::regions::move_kinds(cx, &[super::regions::Kind::Rail]) {
                     window.refresh();
                 }
             },
@@ -641,6 +659,7 @@ impl Root {
             (0., super::rail_mentions::RailMentionsScan::inactive())
         };
         let near = self.rail_near();
+        BUILT.set(near);
         // The top of the next row, from the top of the first.
         let mut top = 0.;
         let mut far = FarRun::default();
@@ -834,7 +853,7 @@ impl Root {
             .child(
                 div()
                     .size(px(AVATAR))
-                    .rounded(px(12.))
+                    .rounded(px(folder_radius_or(12.)))
                     .bg(color("--background-mod-subtle"))
                     .p(px(3.))
                     .child(self.mini(id, 16., 0, 10.)),
@@ -845,8 +864,10 @@ impl Root {
     /// A mini server icon of a folder preview: `corner` is its quarter of the 2x2 grid (the rounded one is the
     /// outer corner: 13px at 19px, 10px at 16px; the others 4px).
     fn mini(&self, id: Id, size: f32, corner: usize, outer: f32) -> AnyElement {
+        let inner = folder_radius_or(4.);
+        let outer = folder_radius_or(outer);
         let radii = |tile: gpui::Div| {
-            let tile = tile.rounded(px(4.));
+            let tile = tile.rounded(px(inner));
             match corner {
                 0 => tile.rounded_tl(px(outer)),
                 1 => tile.rounded_tr(px(outer)),
@@ -861,7 +882,7 @@ impl Root {
                     .child(
                         img(image.clone())
                             .size(px(size))
-                            .rounded(px(4.))
+                            .rounded(px(inner))
                             .map_corner(corner, outer),
                     )
                     .into_any_element(),
@@ -1128,11 +1149,13 @@ impl Root {
         let hovered_over = self.rail_folders.over == Some(Over::Center(id));
         // The icon half and the preview half of `folderButtonContent_RTMSuZ` slide over the 48px window, 150ms
         // ease-out: the preview shows while closed, the icon while open.
+        let folder_radius = folder_radius_or(12.);
+        let folder_outer_radius = folder_radius_or(16.);
         let icon_half = div().flex_none().size(px(FOLDER)).p(px(4.)).child(
             div()
                 .id(SharedString::from(format!("folder-icon-{id}")))
                 .size(px(AVATAR))
-                .rounded(px(12.))
+                .rounded(px(folder_radius))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1153,20 +1176,24 @@ impl Root {
                 .flex_none()
                 .size(px(FOLDER))
                 .p(px(4.))
-                .rounded(px(16.))
+                .rounded(px(folder_outer_radius))
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
                     if solid { tint } else { with_alpha(tint, 0.4) }
                 }))
-                .child(img(image).size(px(icon_px)).rounded(px(8.)))
+                .child(
+                    img(image)
+                        .size(px(icon_px))
+                        .rounded(px(folder_radius_or(8.))),
+                )
         } else {
             div()
                 .flex_none()
                 .size(px(FOLDER))
                 .p(px(4.))
-                .rounded(px(16.))
+                .rounded(px(folder_outer_radius))
                 // `color-mix(in srgb, var(--custom-folder-color), transparent 60%)`.
                 .bg(tint.map_or(color("--background-mod-subtle"), |tint| {
                     with_alpha(tint, 0.4)
@@ -1187,7 +1214,7 @@ impl Root {
             .id(SharedString::from(format!("folder-{id}")))
             .relative()
             .size(px(FOLDER))
-            .rounded(px(12.))
+            .rounded(px(folder_radius))
             .overflow_hidden()
             .cursor_pointer()
             .child(content)
@@ -1361,9 +1388,22 @@ trait MapCorner {
     fn map_corner(self, corner: usize, outer: f32) -> Self;
 }
 
+/// A folder's corner radius: the official literal (`.folderPreviewGuildIcon_RTMSuZ`, `.folderPreviewWrapper_RTMSuZ`),
+/// square only under a theme that squares the rail icons.
+fn folder_radius_or(default: f32) -> f32 {
+    if super::theme_radii()
+        .rail_icon
+        .is_some_and(|radius| radius <= 0.5)
+    {
+        0.
+    } else {
+        default
+    }
+}
+
 impl MapCorner for gpui::Img {
     fn map_corner(self, corner: usize, outer: f32) -> Self {
-        let this = self.rounded(px(4.));
+        let this = self.rounded(px(folder_radius_or(4.)));
         match corner {
             0 => this.rounded_tl(px(outer)),
             1 => this.rounded_tr(px(outer)),
@@ -1517,21 +1557,27 @@ mod tests {
                 axis.length(bounds),
             )
         };
-        assert_eq!(visible(Flow::Across, 100.), (1000., 3700.));
-        assert_eq!(visible(Flow::Reverse, -3000.), (100., 2800.));
-        assert_eq!(visible(Flow::Down, 0.), (-72., 144.));
+        assert_eq!(visible(Flow::Across, 100.), (1675., 3025.));
+        assert_eq!(visible(Flow::Reverse, -3000.), (775., 2125.));
+        assert_eq!(visible(Flow::Down, 0.), (-144., 216.));
     }
 
     #[test]
-    fn rows_within_a_view_of_the_view_are_near() {
-        // The rows start 200px into the content, the view is 600px high and scrolled by 2000px.
-        let near = Some(near_span(200., 2000., 600.));
-        assert_eq!(near, Some((1200., 3000.)));
+    fn rows_within_a_quarter_view_of_the_view_are_near() {
+        // The rows start 200px into the content, the view is 800px high and scrolled by 2000px.
+        let near = Some(near_span(200., 2000., 800.));
+        assert_eq!(near, Some((1600., 2800.)));
         // A tile that ends above the span or starts below it is far.
-        assert!(is_far(near, 1100., AVATAR));
-        assert!(!is_far(near, 1160., AVATAR));
-        assert!(!is_far(near, 3000., AVATAR));
-        assert!(is_far(near, 3001., AVATAR));
+        assert!(is_far(near, 1500., AVATAR));
+        assert!(!is_far(near, 1560., AVATAR));
+        assert!(!is_far(near, 2800., AVATAR));
+        assert!(is_far(near, 2801., AVATAR));
+        // What slides or scrolls between the build and its layout stays inside; a jump does not and is built again.
+        assert!(!outgrown(near, 200., 2000., 800.));
+        assert!(!outgrown(near, 256., 2200., 800.));
+        assert!(outgrown(near, 200., 2201., 800.));
+        assert!(outgrown(near, 200., 0., 800.));
+        assert!(!outgrown(None, 200., 0., 800.));
         // With no span every row is built.
         assert!(!is_far(None, 9000., AVATAR));
     }

@@ -7,8 +7,8 @@ use dc_proto::pin;
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, DispatchPhase, ExternalPaths, FontWeight,
     HitboxBehavior, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathPromptOptions, ScrollHandle, SharedString, canvas, div, fill, hsla, img,
-    point, prelude::*, px, rgb, size,
+    MouseUpEvent, PathPromptOptions, ScrollHandle, SharedString, TouchRegion, canvas, div, fill,
+    hsla, img, point, prelude::*, px, rgb, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -143,6 +143,11 @@ pub(super) fn kind_icon_url(kind: &str) -> String {
     format!("{}/assets/{}", pin::WEBAPP_ORIGIN, kind_icon(kind))
 }
 
+/// Whether the file is a picture by its type (`type.startsWith("image/")`).
+pub(super) fn is_picture(path: &std::path::Path) -> bool {
+    mime_of(path).is_some_and(|mime| mime.starts_with("image/"))
+}
+
 fn mime_of(path: &std::path::Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_lowercase();
     Some(match extension.as_str() {
@@ -164,15 +169,17 @@ pub(crate) struct Pending {
     pub path: PathBuf,
     pub name: String,
     pub(crate) kind: &'static str,
-    preview: Option<Arc<Image>>,
+    pub(super) preview: Option<Arc<Image>>,
     /// The picture's own size, for fitting it into the card.
-    picture: Option<(u32, u32)>,
+    pub(super) picture: Option<(u32, u32)>,
     /// The picture as a card shows it under the spoiler mark: blurred, over the spoiler background.
     blurred: Option<Arc<Image>>,
     /// The alt text set in Modify Attachment.
     pub description: Option<String>,
     /// Not in the pinned client: the card's AnonymiseFileNames switch, `None` until pressed (`plugin_hooks.rs`).
     pub anonymise: Option<bool>,
+    /// The thumbnail of a media channel's new post (`isThumbnail` of module 745431 `lW`).
+    pub(super) thumbnail: bool,
 }
 
 /// The accessible name of an upload card's picture (module 914905): `8TRAzR` with the alt text, else `lXoOEZ`; a
@@ -240,7 +247,14 @@ impl Pending {
             blurred,
             description: None,
             anonymise: None,
+            thumbnail: false,
         })
+    }
+
+    /// The picture as a small card or tile shows it (blurred under the spoiler mark) and its own size.
+    pub(super) fn tile_picture(&self) -> Option<(Arc<Image>, (u32, u32))> {
+        let cover = self.is_spoiler().then(|| self.blurred.clone()).flatten();
+        Some((cover.or_else(|| self.preview.clone())?, self.picture?))
     }
 
     /// The picture and the size it is drawn at in Modify Attachment: its own size, at most 150 tall and the 430px
@@ -272,14 +286,19 @@ impl Pending {
 
     /// What the message sends for this card.
     pub fn upload(self) -> crate::net::Upload {
+        self.to_upload()
+    }
+
+    /// As [`Self::upload`], for a form that keeps its cards until the request is answered.
+    pub(super) fn to_upload(&self) -> crate::net::Upload {
         // Not in the pinned client: AnonymiseFileNames renames the file as it is sent (`plugin_hooks.rs`);
         // FixFileExtensions remaps extensions when AnonymiseFileNames is off.
         let name = super::plugin_hooks::anonymised_name(&self.name, self.anonymise)
             .unwrap_or_else(|| super::plugin_hooks::fix_file_extension(&self.name));
         crate::net::Upload {
-            path: self.path,
+            path: self.path.clone(),
             name,
-            description: self.description,
+            description: self.description.clone(),
             is_clip: false,
             clip: None,
         }
@@ -350,6 +369,7 @@ fn upload_scrollbar(handle: ScrollHandle) -> impl IntoElement {
             let scrolled = (-f32::from(handle.offset().x) / max).clamp(0., 1.);
             let thumb_local = travel * scrolled;
             let current_view = window.current_view();
+            window.insert_touch_region(TouchRegion::Drag, hitbox.clone());
 
             {
                 let handle = handle.clone();
@@ -490,7 +510,10 @@ pub(super) fn file_sizes(paths: &[PathBuf]) -> Vec<u64> {
 }
 
 impl Root {
-    fn build_pending_batch(&mut self, paths: Vec<PathBuf>) -> (Vec<Pending>, Vec<PathBuf>) {
+    pub(super) fn build_pending_batch(
+        &mut self,
+        paths: Vec<PathBuf>,
+    ) -> (Vec<Pending>, Vec<PathBuf>) {
         let mut built = Vec::new();
         let mut video_paths = Vec::new();
         for path in paths {
@@ -506,7 +529,7 @@ impl Root {
         (built, video_paths)
     }
 
-    fn spawn_video_previews(
+    pub(super) fn spawn_video_previews(
         &self,
         video_paths: Vec<PathBuf>,
         target_channel: Option<dc_state::Id>,
@@ -544,6 +567,9 @@ impl Root {
                         }
                         for side in root.side_views_mut() {
                             updated |= apply(&mut side.draft.pending_files);
+                        }
+                        for files in root.post_files_mut() {
+                            updated |= apply(files);
                         }
                         if updated {
                             cx.notify();
@@ -627,13 +653,110 @@ impl Root {
         cx.notify();
     }
 
-    /// The attach button: the system file dialog, several files allowed.
-    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
+    /// Module 316576 (`es`): whether the account may attach files in `(guild, channel)`.
+    /// Private channels (DMs and group DMs, excluding system/blocked 1:1 DMs) are allowed; guild channels and
+    /// threads require an enabled composer with `ATTACH_FILES` and `SEND_MESSAGES` (or `SEND_MESSAGES_IN_THREADS`
+    /// on the parent for unlocked, joined threads), and not behind an unaccepted NSFW/age gate.
+    pub(super) fn can_attach_files_for(
+        &self,
+        guild: Option<dc_state::Id>,
+        channel: dc_state::Id,
+    ) -> bool {
+        if self.spoiler_gating_channel() == Some(channel) {
+            return false;
+        }
+        let Some(guild) = guild else {
+            let Some(dm) = self
+                .stores
+                .private_channels
+                .iter()
+                .find(|known| known.id == channel)
+            else {
+                return false;
+            };
+            if dm.kind == 1
+                && let Some(recipient) = dm
+                    .recipients
+                    .first()
+                    .and_then(|user| self.stores.users.get(user))
+                && (recipient.system || (dm.recipients.len() == 1 && self.is_blocked(recipient.id)))
+            {
+                return false;
+            }
+            return true;
+        };
+        if self
+            .stores
+            .guild(guild)
+            .and_then(|known| known.channels.iter().find(|ch| ch.id == channel))
+            .is_some_and(dc_state::Channel::is_forum)
+        {
+            return false;
+        }
+        self.chat_input_for(guild, channel)
+            .is_some_and(|input| !input.disabled && input.can_upload())
+    }
+
+    /// Whether opening the main composer's native file picker is allowed in the current context.
+    /// Unlike `upload_area_allowed` (module 738876), an active slash command still permits picking files
+    /// through its attachment option cards, while settings/profile layers, NSFW gates, and channels without
+    /// `ATTACH_FILES` / `SEND_MESSAGES` are blocked.
+    pub(super) fn can_pick_files(&self) -> bool {
+        if self.settings.is_some()
+            || self.server_settings.is_some()
+            || self.channel_settings.is_some()
+            || self.profile_editor.is_some()
+        {
+            return false;
+        }
+        let Some(channel) = self.channel else {
+            return false;
+        };
+        self.can_attach_files_for(self.guild, channel)
+    }
+
+    fn apply_picked_files(
+        &mut self,
+        target_channel: dc_state::Id,
+        target_guild: Option<dc_state::Id>,
+        target_user: Option<dc_state::Id>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_channel_attachments();
-        let target_channel = self.channel;
+        let current_user = self.stores.current_user.as_ref().map(|user| user.id);
+        if target_user.is_some() && current_user != target_user {
+            return;
+        }
+        if !self.can_attach_files_for(target_guild, target_channel) {
+            return;
+        }
+        if self.channel == Some(target_channel) {
+            self.attach_files(paths, cx);
+        } else {
+            self.attach_files_for_inactive_channel(target_channel, target_guild, paths, cx);
+        }
+    }
+
+    fn pick_files_with(
+        &mut self,
+        open: impl FnOnce(
+            PathPromptOptions,
+            &'static [super::native_dialog::FileFilter],
+            &gpui::App,
+        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_channel_attachments();
+        let Some(target_channel) = self.channel else {
+            return false;
+        };
+        if !self.can_pick_files() {
+            return false;
+        }
         let target_guild = self.guild;
         let target_user = self.stores.current_user.as_ref().map(|user| user.id);
-        let picked = super::native_dialog::open_paths(
+        let picked = open(
             PathPromptOptions {
                 files: true,
                 directories: false,
@@ -646,20 +769,17 @@ impl Root {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.sync_channel_attachments();
-                    let current_user = this.stores.current_user.as_ref().map(|user| user.id);
-                    if target_user.is_some() && current_user != target_user {
-                        return;
-                    }
-                    if this.channel == target_channel {
-                        this.attach_files(paths, cx);
-                    } else if let Some(channel) = target_channel {
-                        this.attach_files_for_inactive_channel(channel, target_guild, paths, cx);
-                    }
+                    this.apply_picked_files(target_channel, target_guild, target_user, paths, cx);
                 });
             }
         })
         .detach();
+        true
+    }
+
+    /// The attach button: the system file dialog, several files allowed.
+    pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let _ = self.pick_files_with(super::native_dialog::open_paths, cx);
     }
 
     pub(super) fn on_drop_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {

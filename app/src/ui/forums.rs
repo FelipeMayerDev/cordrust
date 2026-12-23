@@ -1,5 +1,7 @@
 //! Forum browsing: modules 473503 (preview batches), 7909 (archive/search), 207777 (active sorting),
 //! 422844 (local filters), and the list geometry in channel/pt-forum-bugs-darker-cozy.
+mod new_post;
+
 use super::{Root, color, editor_style, icon};
 use crate::editor::{Editor, EditorEvent};
 use crate::net::Request;
@@ -103,6 +105,11 @@ struct NewPost {
     tags: BTreeSet<Id>,
     sending: bool,
     error: Option<String>,
+    /// The post's files (`UploadStore.getUploads(id, FirstThreadMessage)`).
+    files: Vec<super::uploads::Pending>,
+    media: new_post::MediaState,
+    /// The "Enter a tag..." field of the open tag list.
+    tag_search: Option<(Entity<Editor>, Subscription)>,
     _events: Vec<Subscription>,
 }
 
@@ -337,6 +344,23 @@ fn top_reaction(message: &Message) -> Option<&dc_state::Reaction> {
     message.reactions.iter().rev().max_by_key(|r| r.count)
 }
 
+/// The image key and address of a forum tag's emoji: a custom emoji from the CDN, a unicode one as the web app's
+/// picture of it (`getURL(emojiName)`, module 715434).
+fn forum_tag_emoji(tag: &dc_state::ForumTag) -> Option<(String, String)> {
+    if let Some(id) = tag.emoji_id {
+        return Some((
+            format!("custom:{id}"),
+            format!("https://cdn.discordapp.com/emojis/{id}.webp?size=96"),
+        ));
+    }
+    let name = tag.emoji_name.as_deref().filter(|name| !name.is_empty())?;
+    let file = dc_tokens::emoji_file(name)?;
+    Some((
+        format!("emoji:{name}"),
+        format!("{}/assets/{file}", dc_proto::pin::WEBAPP_ORIGIN),
+    ))
+}
+
 /// The key a reaction's picture is stored under (`emoji:` for unicode, as a message's reactions use).
 fn reaction_image_key(reaction: &dc_state::Reaction) -> String {
     match reaction.emoji_id {
@@ -429,13 +453,18 @@ fn snapped_chip_widths(start: f32, widths: &[f32], limit: f32) -> Vec<f32> {
 /// How many chips of the tag list fit on its first row (`.tagList` is 32px high and clips the wrapped rows; chips are
 /// 8px apart) and where the last of them ends. The "All" button follows that end by 8px.
 fn first_tag_row(widths: &[f32], limit: f32) -> (usize, f32) {
+    first_chip_row(widths, 8., limit)
+}
+
+/// [`first_tag_row`] of chips `gap` apart.
+fn first_chip_row(widths: &[f32], gap: f32, limit: f32) -> (usize, f32) {
     let (mut shown, mut end) = (0, 0.);
     for width in widths {
         let next = if shown == 0 {
             // A first chip wider than the list is clipped to it (`Low Prio…` in `pt-forum-post-open`).
             width.min(limit.max(0.))
         } else {
-            end + 8. + *width
+            end + gap + *width
         };
         if shown > 0 && next > limit {
             break;
@@ -462,14 +491,15 @@ fn unread_count_text(count: Option<u64>, messages: u64) -> String {
     }
 }
 
-/// The width a label takes at a size and weight, as the text system shapes it.
+/// The width a label takes at a size and weight, as the text system shapes it in the active UI font.
 fn measure_label(window: &mut Window, text: &str, size: f32, weight: f32) -> f32 {
     if text.is_empty() {
         return 0.;
     }
-    let mut font = gpui::font(super::SANS);
+    let mut font = gpui::font(super::ui_font());
     font.weight = FontWeight(weight);
     font.features = super::kerning();
+    font.letter_spacing = super::ui_letter_spacing();
     let run = gpui::TextRun {
         len: text.len(),
         font,
@@ -879,16 +909,19 @@ impl Root {
     }
 
     fn open_forum_post(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.forum_channel(id).is_some_and(|c| {
-            !self.screening_pending()
-                && self.can_in_channel(c, dc_state::permissions::SEND_MESSAGES)
-        }) {
+        if !self
+            .forum_channel(id)
+            .is_some_and(|channel| self.can_write_post(channel))
+        {
             return;
         }
+        // Module 745431 opens the guidelines with the form until the account has posted here once.
+        let guidelines = !new_post::guidelines_seen(id);
         let title = cx.new(|cx| {
             let mut style = editor_style();
+            // `title_owUmX8`: `heading-lg/semibold`.
             style.size = 20.;
-            style.line_height = 32.;
+            style.line_height = 24.;
             style.font.weight = FontWeight(600.);
             let mut editor = Editor::new(style, cx);
             editor.set_placeholder("Title".into());
@@ -899,6 +932,7 @@ impl Root {
         let body = cx.new(|cx| {
             let mut editor = Editor::new(editor_style(), cx);
             editor.set_placeholder("Enter a message...".into());
+            editor.set_max_height(px(360.));
             editor.set_enter_inserts_newline(true);
             editor.set_reports_all_edits(true);
             editor
@@ -907,10 +941,8 @@ impl Root {
             .into_iter()
             .map(|editor| {
                 cx.subscribe(editor, move |this, _, event: &EditorEvent, cx| {
-                    if matches!(event, EditorEvent::Cancel)
-                        && let Some(v) = this.forums.get_mut(&id)
-                    {
-                        v.new_post = None;
+                    if matches!(event, EditorEvent::Cancel) {
+                        this.close_post_form(id);
                     }
                     cx.notify();
                 })
@@ -918,12 +950,16 @@ impl Root {
             .collect();
         window.focus(&gpui::Focusable::focus_handle(title.read(cx), cx), cx);
         if let Some(view) = self.forums.get_mut(&id) {
+            view.guidelines |= guidelines;
             view.new_post = Some(NewPost {
                 title,
                 body,
                 tags: BTreeSet::new(),
                 sending: false,
                 error: None,
+                files: Vec::new(),
+                media: Default::default(),
+                tag_search: None,
                 _events: events,
             });
         }
@@ -934,198 +970,52 @@ impl Root {
         let Some(channel) = self.forum_channel(id).cloned() else {
             return;
         };
-        if !self.can_in_channel(&channel, dc_state::permissions::SEND_MESSAGES) {
+        if !self.can_write_post(&channel) || self.post_slowed(&channel) {
             return;
         }
         let Some(form) = self.forums.get_mut(&id).and_then(|v| v.new_post.as_mut()) else {
             return;
         };
         let name = form.title.read(cx).text().trim().to_owned();
-        let content = form.body.read(cx).text().to_owned();
+        let content = form.body.read(cx).text().trim().to_owned();
         if form.sending
-            || name.is_empty()
-            || content.trim().is_empty()
-            || (channel.flags & 16 != 0 && form.tags.is_empty())
+            || !new_post::ready(
+                &name,
+                &content,
+                form.files.len(),
+                new_post::tag_missing(&channel, &form.tags),
+            )
         {
             return;
         }
         form.sending = true;
         form.error = None;
-        let _ = self.requests.send(Request::Rest {
-            key: Some(format!("forum-create:{id}")),
-            method: reqwest::Method::POST,
-            route: format!("/channels/{id}/threads?use_nested_fields=true"),
-            body: Some(post_body(
-                &name,
-                &content,
-                channel.default_auto_archive_duration,
-                &form.tags,
-            )),
+        form.media.open = false;
+        let key = format!("forum-create:{id}");
+        let body = post_body(
+            &name,
+            &content,
+            channel.default_auto_archive_duration,
+            &form.tags,
+        );
+        let (files, thumbnail) = new_post::uploads_of(&form.files);
+        let _ = self.requests.send(if files.is_empty() {
+            Request::Rest {
+                key: Some(key),
+                method: reqwest::Method::POST,
+                route: format!("/channels/{id}/threads?use_nested_fields=true"),
+                body: Some(body),
+            }
+        } else {
+            Request::CreatePost {
+                key,
+                channel: id,
+                body,
+                files,
+                thumbnail,
+            }
         });
         cx.notify();
-    }
-
-    fn forum_form(&self, channel: &Channel, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = channel.id;
-        let form = self.forums.get(&id)?.new_post.as_ref()?;
-        let enabled = !form.sending
-            && !form.title.read(cx).text().trim().is_empty()
-            && !form.body.read(cx).text().trim().is_empty()
-            && (channel.flags & 16 == 0 || !form.tags.is_empty());
-        Some(
-            div()
-                .parity("forum-new-post")
-                .border_1()
-                .border_color(color("--border-subtle"))
-                .rounded(px(12.))
-                .bg(color("--input-background-default"))
-                .pt(px(8.))
-                .child(
-                    div()
-                        .px(px(12.))
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .id("forum-close-post")
-                                .size(px(26.))
-                                .mt(px(3.))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("close", 16., "--text-muted"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(v) = this.forums.get_mut(&id) {
-                                        v.new_post = None;
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(div().min_h(px(32.)).child(form.title.clone()))
-                                .child(div().min_h(px(80.)).child(form.body.clone())),
-                        ),
-                )
-                .when(!channel.available_tags.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .children(
-                                channel
-                                    .available_tags
-                                    .iter()
-                                    .filter(|tag| {
-                                        !tag.moderated
-                                            || self.can_in_channel(
-                                                channel,
-                                                dc_state::permissions::MANAGE_THREADS,
-                                            )
-                                    })
-                                    .map(|tag| {
-                                        let tag_id = tag.id;
-                                        div()
-                                        .id(SharedString::from(format!(
-                                            "forum-create-tag-{tag_id}"
-                                        )))
-                                        .aria_label(dc_intl::format(
-                                            "iyRTLm",
-                                            &[("tagName", tag.name.as_str().into())],
-                                        ))
-                                        .px(px(12.))
-                                        .h(px(32.))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .bg(color(if form.tags.contains(&tag_id) {
-                                            "--brand-500"
-                                        } else {
-                                            "--background-mod-subtle"
-                                        }))
-                                        .text_color(color("--text-default"))
-                                        .text_size(px(14.))
-                                        .line_height(px(32.))
-                                        .children(tag.emoji_name.clone().filter(|e| !e.is_empty()))
-                                        .child(tag.name.clone())
-                                        .on_mouse_up(
-                                            gpui::MouseButton::Right,
-                                            cx.listener(
-                                                move |this, event: &gpui::MouseUpEvent, _, cx| {
-                                                    let _ = this.open_forum_tag_menu(
-                                                        tag_id,
-                                                        event.position,
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(form) = this
-                                                .forums
-                                                .get_mut(&id)
-                                                .and_then(|v| v.new_post.as_mut())
-                                            {
-                                                if form.tags.contains(&tag_id) {
-                                                    form.tags.remove(&tag_id);
-                                                } else if form.tags.len() < 5 {
-                                                    form.tags.insert(tag_id);
-                                                }
-                                            }
-                                            cx.notify();
-                                        }))
-                                    }),
-                            ),
-                    )
-                })
-                .children(form.error.clone().map(|error| {
-                    div()
-                        .px(px(12.))
-                        .text_color(color("--text-feedback-critical"))
-                        .child(error)
-                }))
-                .child(
-                    div()
-                        .border_t_1()
-                        .border_color(color("--border-subtle"))
-                        .h(px(61.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            div()
-                                .id("forum-submit-post")
-                                .h(px(32.))
-                                .px(px(12.))
-                                .rounded(px(8.))
-                                .bg(color("--brand-500"))
-                                .when(!enabled, |row| row.opacity(0.5))
-                                .when(enabled, |row| row.cursor_pointer())
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(14.))
-                                .text_color(color("--white"))
-                                .child(icon("forum_new_post", 16., "--white"))
-                                .child("Post")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if enabled {
-                                        this.submit_forum_post(id, cx);
-                                    }
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        )
     }
 
     fn ensure_forum(&mut self, channel: &Channel, cx: &mut Context<Self>) {
@@ -1410,19 +1300,19 @@ impl Root {
                         guild.threads.retain(|t| t.id != post);
                         guild.threads.push(thread);
                     }
+                    self.close_post_form(id);
                     if let Some(view) = self.forums.get_mut(&id) {
-                        view.new_post = None;
                         view.rows_key = None;
+                        view.guidelines = false;
                     }
+                    new_post::mark_guidelines_seen(id);
+                    // `SLOWMODE_RESET_COOLDOWN` for `CreateThread` (module 971389).
+                    self.set_slowmode(id, dc_state::slowmode::Kind::CreateThread, None, cx);
                     if self.channel == Some(id) {
                         self.select(guild_id, Some(post));
                     }
-                } else if let Some(form) =
-                    self.forums.get_mut(&id).and_then(|v| v.new_post.as_mut())
-                {
-                    // A 2xx whose thread cannot be built is the same failure as an error status.
-                    form.sending = false;
-                    form.error = Some(create_failure_text(report));
+                } else {
+                    self.post_failed(id, report, cx);
                 }
             }
             cx.notify();
@@ -2589,17 +2479,13 @@ impl Root {
                 )
                 .child(
                     div()
-                        .w(px(POST_DIVIDER))
+                        .w(px(POST_DIVIDER + POST_HANDLE))
                         .flex_none()
                         .h_full()
-                        .bg(color("--background-base-lowest")),
-                )
-                .child(
-                    div()
-                        .w(px(POST_HANDLE))
-                        .flex_none()
-                        .h_full()
-                        .bg(color("--background-base-lowest")),
+                        // Between a floating-panel theme's panels the window shows.
+                        .when(super::theme_layout().is_none(), |gap| {
+                            gap.bg(color("--background-base-lowest"))
+                        }),
                 )
                 .child(panel)
                 .into_any_element(),
@@ -2608,6 +2494,7 @@ impl Root {
 
     /// The panel of an open post: its header (title, More, Close), the messages and the composer.
     fn forum_post_panel(&mut self, forum: Id, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let layout = super::theme_layout();
         let title = self.current_thread().map(|t| t.name).unwrap_or_default();
         let thread = self.channel;
         let guild = self.guild;
@@ -2634,13 +2521,17 @@ impl Root {
         };
         let header = div()
             .flex_none()
-            .h(px(49.))
-            .border_b_1()
-            .border_color(color("--background-mod-subtle"))
-            .bg(color("--background-base-lower"))
+            .h(px(super::channel_header_height()))
+            // A floating-panel theme's header is a panel with a border of its own.
+            .when(layout.is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .bg(color("--background-base-lower"))
+            })
             .pl(px(16.))
             // The toolbar ends 9px short of the panel edge (1271 of 1280 in pt-forum-post-open).
-            .pr(px(9.))
+            .pr(px(self.title_clearance(9., 0.)))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -2713,6 +2604,29 @@ impl Root {
                     cx.notify();
                 },
             )));
+        let messages = self.regions.place(
+            super::regions::Kind::Messages,
+            super::regions::style_of(super::regions::Kind::Messages),
+        );
+        let composer = if self.screening_pending() {
+            self.screening_composer(cx)
+        } else if self.follow_blocker_applies() {
+            self.follow_composer(cx)
+        } else {
+            self.regions
+                .place_composer()
+                .unwrap_or_else(|| self.composer_bar(cx).into_any_element())
+        };
+        if let Some(layout) = layout {
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(messages)
+                .child(composer);
+            return super::theme_side_chat(layout, width, header, body).into_any_element();
+        }
         div()
             .w(px(width))
             .flex_none()
@@ -2723,19 +2637,8 @@ impl Root {
             .border_color(color("--border-subtle"))
             .bg(color("--background-base-lower"))
             .child(header)
-            .child(self.regions.place(
-                super::regions::Kind::Messages,
-                super::regions::style_of(super::regions::Kind::Messages),
-            ))
-            .child(if self.screening_pending() {
-                self.screening_composer(cx)
-            } else if self.follow_blocker_applies() {
-                self.follow_composer(cx)
-            } else {
-                self.regions
-                    .place_composer()
-                    .unwrap_or_else(|| self.composer_bar(cx).into_any_element())
-            })
+            .child(messages)
+            .child(composer)
             .into_any_element()
     }
 
@@ -3248,10 +3151,14 @@ impl Root {
             self.notify_open && self.notify_anchor == Some("forum-col-notifications");
         div()
             .flex_none()
-            .h(px(49.))
-            .border_b_1()
-            .border_color(color("--background-mod-subtle"))
-            .bg(color("--background-base-lower"))
+            .h(px(super::channel_header_height()))
+            // A floating-panel theme's header is a panel with a border of its own.
+            .when(super::theme_layout().is_none(), |header| {
+                header
+                    .border_b_1()
+                    .border_color(color("--background-mod-subtle"))
+                    .bg(color("--background-base-lower"))
+            })
             .pl(px(15.))
             .pr(px(8.))
             .flex()
@@ -3347,7 +3254,8 @@ impl Root {
                             .rounded(px(8.))
                             .bg(color("--input-background-default"))
                             .border_1()
-                            .border_color(color("--border-subtle"))
+                            // `.searchBar_i16Ad0` (`599618`): `border: 1px solid var(--input-border-default)`.
+                            .border_color(color("--input-border-default"))
                             .pl(px(8.))
                             .flex()
                             .items_center()
@@ -3634,8 +3542,7 @@ impl Root {
         };
         let composing = view.new_post.is_some();
         // `canCreatePost`: `canChatInGuild` (false while membership screening is pending) and the permission.
-        let can_post = !self.screening_pending()
-            && self.can_in_channel(channel, dc_state::permissions::SEND_MESSAGES);
+        let can_post = self.can_write_post(channel);
         let can_manage_channel =
             self.can_in_channel(channel, dc_state::permissions::MANAGE_CHANNELS);
         let guidelines = view.guidelines;
@@ -3646,15 +3553,39 @@ impl Root {
         // The label is 70.328125 wide in the capture (`sortDropdownText_BkGrJJ`), the divider 0.796875.
         let sort_label = layout_unit(measure_label(window, "Sort & View", 14., 500.));
         let sort_width = 70. + sort_label;
+        let all_label = if tags.is_empty() {
+            "All".to_owned()
+        } else {
+            tags.len().to_string()
+        };
+        let all_width =
+            (layout_unit(measure_label(window, &all_label, 14., 400.)) + 42.).max(62.);
         let tag_left = sort_width + 16. + DIVIDER_WIDTH + 16.;
-        let tag_limit = row_width - tag_left - 8. - 62.;
+        let tag_limit = (row_width - tag_left - 8. - all_width).max(0.);
         let tag_widths: Vec<f32> = channel
             .available_tags
             .iter()
-            .map(|tag| tag_chip_width(measure_label(window, &tag.name, 14., 600.)))
+            .map(|tag| {
+                // `.emoji_snX-u4 { width: 14px; margin-inline-end: 6px }`.
+                let emoji_w = if forum_tag_emoji(tag).is_some() { 20. } else { 0. };
+                let label_w = measure_label(window, &tag.name, 14., 600.);
+                let exact = tag_chip_width(emoji_w + label_w);
+                // Keep exact Chromium 1/64px widths on the default font with plain text; for custom
+                // fonts or emoji tags round up each child to a whole pixel so nothing clips inside the pill.
+                if emoji_w > 0. || super::ui_font().as_ref() != super::SANS {
+                    exact.max(emoji_w + label_w.ceil() + 26.)
+                } else {
+                    exact
+                }
+            })
             .collect();
         let (_, tags_end) = first_tag_row(&tag_widths, tag_limit);
         let chip_pixels = snapped_chip_widths(tag_left, &tag_widths, tag_limit);
+        let all_left = if tags_end > 0. {
+            tag_left + tags_end + 8.
+        } else {
+            tag_left
+        };
         div()
             .w_full()
             .flex()
@@ -3676,24 +3607,7 @@ impl Root {
                     .when(composing, |row| row.hidden())
                     .child(icon("forum_search", 26., "--text-muted"))
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(field))
-                    .child(
-                        div()
-                            .id("forum-guidelines")
-                            .cursor_pointer()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(color("--background-mod-subtle"))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("forum_guidelines_btn", 16., "--text-default"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(v) = this.forums.get_mut(&id) {
-                                    v.guidelines = !v.guidelines;
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .children(self.post_guidelines_button("forum-guidelines", channel, cx))
                     .child(
                         div()
                             .id("forum-new-post-button")
@@ -3717,7 +3631,7 @@ impl Root {
                             })),
                     ),
             )
-            .children(self.forum_form(channel, cx))
+            .children(self.forum_form(channel, row_width, window, cx))
             .when(!query.is_empty() && !composing, |list| {
                 list.child(
                     div()
@@ -3885,6 +3799,7 @@ impl Root {
                                     .overflow_hidden()
                                     .child(div().max_h(px(220.)).overflow_hidden().child(
                                         self.markup_lines(
+                                            id,
                                             &topic,
                                             super::hsla("--text-default"),
                                             cx,
@@ -3906,6 +3821,8 @@ impl Root {
                     .child(
                         div()
                             .id("forum-sort")
+                            .parity_with_border("forum-sort", 1.)
+                            .flex_none()
                             .relative()
                             .child(self.anchor_probe("forum-sort-anchor"))
                             // `sortDropdown_BkGrJJ` sits at y 168.5 beside the tag list at y 168 (`pt-forum-bugs-current`).
@@ -3923,15 +3840,19 @@ impl Root {
                             .gap(px(0.))
                             .text_size(px(14.))
                             .text_color(color("--interactive-icon-default"))
-                            .child(icon("forum_sort", 16., "--interactive-icon-default"))
+                            .child(
+                                icon("forum_sort", 16., "--interactive-icon-default").flex_none(),
+                            )
                             .child(
                                 div()
                                     .ml(px(8.))
                                     .mr(px(4.))
-                                    .w(px(sort_label))
+                                    .min_w(px(sort_label))
+                                    .font_weight(FontWeight(500.))
+                                    .whitespace_nowrap()
                                     .child("Sort & View"),
                             )
-                            .child(chevron(view.menu == Some("sort")))
+                            .child(chevron(view.menu == Some("sort")).flex_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(v) = this.forums.get_mut(&id) {
                                     v.menu = if v.menu == Some("sort") {
@@ -3962,11 +3883,16 @@ impl Root {
                                 .h(px(32.))
                                 .gap(px(8.))
                                 .overflow_hidden()
-                                .children(channel.available_tags.iter().enumerate().map(
-                                    |(index, tag)| {
+                                .when(tags_end > 0., |list| {
+                                    list.children(channel.available_tags.iter().enumerate().map(
+                                        |(index, tag)| {
                                         let tag_id = tag.id;
+                                        let needs_ellipsis = tag_widths[index] > tag_limit;
                                         div()
                                             .id(SharedString::from(format!("forum-tag-{tag_id}")))
+                                            .when(index == 0, |chip| {
+                                                chip.parity_with_border("forum-tag-first", 1.)
+                                            })
                                             .aria_label(dc_intl::format(
                                                 "iyRTLm",
                                                 &[("tagName", tag.name.as_str().into())],
@@ -3974,7 +3900,6 @@ impl Root {
                                             .flex_none()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.))
                                             // The chip is its measured label plus 2 x (12 padding + 1 border), as
                                             // `pill_snX-u4` is in Chromium (101.094 for a 75.094 label), painted
                                             // between the pixels its fractional edges round to. gpui rounds an
@@ -3982,8 +3907,6 @@ impl Root {
                                             .w(px(chip_pixels[index]))
                                             .max_w(px(tag_limit.max(0.)))
                                             .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
                                             .h(px(32.))
                                             .px(px(12.))
                                             .rounded_full()
@@ -4016,10 +3939,33 @@ impl Root {
                                             .text_size(px(14.))
                                             .line_height(px(30.))
                                             .font_weight(FontWeight(600.))
-                                            .children(
-                                                tag.emoji_name.clone().filter(|e| !e.is_empty()),
+                                            // Module 715434 draws the tag's emoji as a picture in a 14px box.
+                                            .children(forum_tag_emoji(tag).map(|(key, url)| {
+                                                let picture = self.images.get(&key).cloned();
+                                                if picture.is_none() {
+                                                    self.images.want(key, url);
+                                                }
+                                                div()
+                                                    .parity("forum-tag-emoji")
+                                                    .flex_none()
+                                                    .size(px(14.))
+                                                    .mr(px(6.))
+                                                    .children(
+                                                        picture.map(|picture| img(picture).size(px(14.))),
+                                                    )
+                                            }))
+                                            // Module 376310: tag label uses `lineClamp: 1` so an over-wide first chip
+                                            // truncates with an ellipsis instead of hard-clipping mid-word.
+                                            .child(
+                                                div()
+                                                    .when(index == 0, |label| {
+                                                        label.parity("forum-tag-first-label")
+                                                    })
+                                                    .min_w_0()
+                                                    .whitespace_nowrap()
+                                                    .when(needs_ellipsis, |label| label.truncate())
+                                                    .child(tag.name.clone()),
                                             )
-                                            .child(tag.name.clone())
                                             .on_mouse_up(
                                                 gpui::MouseButton::Right,
                                                 cx.listener(
@@ -4044,20 +3990,22 @@ impl Root {
                                                 this.reload_forum(id);
                                                 cx.notify();
                                             }))
-                                    },
-                                )),
+                                        },
+                                    ))
+                                }),
                         )
                         .child(
                             div()
                                 .id("forum-all-tags")
+                                .parity_with_border("forum-all-tags", 1.)
                                 // `.tagsButton_BkGrJJ` is absolute, 8px after the last chip of the first row.
                                 .absolute()
                                 .top(px(16.))
-                                .left(px(tag_left + tags_end + 8.))
+                                .left(px(all_left))
                                 .child(self.anchor_probe("forum-tags-anchor"))
                                 .flex_none()
                                 .h(px(32.))
-                                .w(px(62.))
+                                .min_w(px(all_width))
                                 .pl(px(12.))
                                 .pr(px(4.))
                                 .border_1()
@@ -4070,12 +4018,8 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(if tags.is_empty() {
-                                    "All".to_owned()
-                                } else {
-                                    tags.len().to_string()
-                                })
-                                .child(chevron(view.menu == Some("tags")))
+                                .child(div().whitespace_nowrap().child(all_label))
+                                .child(chevron(view.menu == Some("tags")).flex_none())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(v) = this.forums.get_mut(&id) {
                                         v.menu = if v.menu == Some("tags") {
@@ -4104,7 +4048,7 @@ impl Root {
         let list_width = split.unwrap_or(
             self.page_width_for(self.viewport.0)
                 - if self.show_members {
-                    1. + self.member_list_width()
+                    Self::member_list_separation() + self.member_list_width()
                 } else {
                     0.
                 },
@@ -4140,7 +4084,67 @@ impl Root {
         .pt(px(20.))
         .when(gallery, |row| row.px(px(24.)).pt(px(24.)))
         .pb(px(24.));
-        let content = div()
+        let header = if split.is_some() {
+            self.forum_column_header(&channel, cx).into_any_element()
+        } else {
+            self.header(cx).into_any_element()
+        };
+        // `scrollerBase_tqapBM auto_tqapBM`: the list keeps a stable 16px gutter, thumb 4px clear of it
+        // (`pt-forum-bugs-current`: x 1003..1010, y 86..215).
+        let list = div()
+            .id("forum-scroll")
+            .parity("forum-list")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(rows)
+            .child(super::scrollbar::list_vertical(
+                list_state,
+                super::scrollbar::AUTO,
+                false,
+                None,
+                None,
+            ));
+        let members = super::motion::side_panel::step(
+            super::motion::side_panel::Slot::ForumMembers,
+            show_members,
+            Self::member_list_separation() + self.member_list_width(),
+        );
+        // midnight's `.chat_z_gUBg > .subtitleContainer_z_gUBg`, `.container_BkGrJJ` and
+        // `.content_z_gUBg > .membersWrap_86es0b`.
+        if let Some(layout) = super::theme_layout() {
+            let body = div().relative().flex().flex_1().min_h(px(0.)).child(list);
+            let members = members.map(|frame| {
+                let panel = div()
+                    .flex_none()
+                    .w(px(frame.full_width))
+                    .h_full()
+                    .pl(px(layout.gap))
+                    .child(
+                        super::theme_panel(
+                            "panel-frame-members",
+                            layout,
+                            self.member_panel(cx),
+                        )
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .when(!super::has_theme_panel_labels(), |p| p.overflow_hidden()),
+                    )
+                    .into_any_element();
+                super::motion::side_panel::wrap(frame, panel)
+            });
+            return self.theme_page_panels_with(
+                layout,
+                header,
+                body.into_any_element(),
+                members,
+                cx,
+            );
+        }
+        div()
             .flex()
             .flex_col()
             .flex_1()
@@ -4148,64 +4152,34 @@ impl Root {
             .h_full()
             .pt(px(1.))
             .bg(color("--background-base-lower"))
-            .child(if split.is_some() {
-                self.forum_column_header(&channel, cx).into_any_element()
-            } else {
-                self.header(cx).into_any_element()
-            })
+            .child(header)
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
-                    // `scrollerBase_tqapBM auto_tqapBM`: the list keeps a stable 16px gutter, thumb 4px clear of it
-                    // (`pt-forum-bugs-current`: x 1003..1010, y 86..215).
-                    .child(
-                        div()
-                            .id("forum-scroll")
-                            .parity("forum-list")
-                            .relative()
-                            .flex()
-                            .flex_1()
-                            .min_w(px(0.))
+                    .child(list)
+                    .when_some(members, |row, frame| {
+                        let panel = div()
+                            .flex_none()
+                            .w(px(frame.full_width))
                             .h_full()
-                            .child(rows)
-                            .child(super::scrollbar::list_vertical(
-                                list_state,
-                                super::scrollbar::AUTO,
-                                false,
-                                None,
-                                None,
-                            )),
-                    )
-                    .when_some(
-                        super::motion::side_panel::step(
-                            super::motion::side_panel::Slot::ForumMembers,
-                            show_members,
-                            1. + self.member_list_width(),
-                        ),
-                        |row, frame| {
-                            let panel = div()
-                                .flex_none()
-                                .w(px(frame.full_width))
-                                .h_full()
-                                .flex()
-                                .flex_row()
-                                .child(
-                                    div()
-                                        .w(px(1.))
-                                        .flex_none()
-                                        .h_full()
-                                        .bg(color("--background-mod-subtle")),
-                                )
-                                .child(self.member_panel(cx))
-                                .into_any_element();
-                            row.child(super::motion::side_panel::wrap(frame, panel))
-                        },
-                    ),
-            );
-        content.into_any_element()
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .flex_none()
+                                    .h_full()
+                                    .bg(color("--background-mod-subtle")),
+                            )
+                            .child(self.member_panel(cx))
+                            .into_any_element();
+                        row.child(super::motion::side_panel::wrap(frame, panel))
+                    }),
+            )
+            .into_any_element()
     }
 
     pub(super) fn forum_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4213,6 +4187,9 @@ impl Root {
         let id = channel.id;
         let view = self.forums.get(&id)?;
         let menu = view.menu?;
+        if menu == new_post::TAG_MENU {
+            return self.post_tag_list(channel, cx);
+        }
         let sort = view.sort;
         let gallery = view.gallery;
         let default_sort = channel.default_sort_order.unwrap_or(0);
@@ -4954,24 +4931,22 @@ mod tests {
                 user_limit: 0,
                 bitrate: 0,
                 video_quality_mode: 0,
-                rtc_region: None,
+                extras: dc_state::ChannelExtras {
+                    default_reaction_emoji: default_reaction.map(|emoji| {
+                        dc_state::DefaultReactionEmoji {
+                            emoji_id: None,
+                            emoji_name: Some(emoji.to_owned()),
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
                 topic: None,
                 rate_limit_per_user: 0,
                 flags: 0,
                 nsfw: false,
                 default_auto_archive_duration: None,
-                available_tags: Vec::new(),
-                default_sort_order: None,
-                default_forum_layout: 0,
-                default_reaction_emoji: default_reaction.map(|emoji| {
-                    dc_state::DefaultReactionEmoji {
-                        emoji_id: None,
-                        emoji_name: Some(emoji.to_owned()),
-                    }
-                }),
-                linked_lobby_application_id: None,
                 application_id: None,
-                member_list_id: None,
             }
         }
 
@@ -5532,6 +5507,130 @@ mod tests {
                     view.rows.get(top.item_ix).cloned()
                 });
                 assert_eq!(row_after_delete, Some(ForumRow::Card(next_post)));
+            });
+        }
+
+        #[cfg(feature = "capture")]
+        #[test]
+        fn forum_toolbar_keeps_sort_single_line_and_chips_non_overlapping_with_wide_font() {
+            use gpui::{VisualContext, size};
+            window_test(|app| {
+                let _wide_font = crate::themes::TestQuickCssGuard::install(
+                    r#":root { --font-primary: "Verdana"; }"#,
+                );
+                let (requests, _queue) = request_channel();
+                let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+                let root = app.new(|cx| Root::new(requests, updates, cx));
+                let (mut forum, _) = root.update(app, |root, _| seed_many_forum_posts(root, 4));
+                forum.available_tags = vec![
+                    dc_state::ForumTag {
+                        id: 701,
+                        name: "Done".to_owned(),
+                        moderated: false,
+                        emoji_name: Some("\u{1f7e2}".to_owned()),
+                        emoji_id: None,
+                    },
+                    dc_state::ForumTag {
+                        id: 702,
+                        name: "Very Long Forum Tag Name".to_owned(),
+                        moderated: false,
+                        emoji_name: None,
+                        emoji_id: None,
+                    },
+                ];
+                root.update(app, |root, _| {
+                    root.stores.guilds[0].channels[0] = forum.clone();
+                });
+                let shown = root.clone();
+                let (host, cx) = app.add_window_view(|_, cx| {
+                    cx.observe(&shown, |_, _, cx| cx.notify()).detach();
+                    ForumListHost {
+                        root: shown,
+                        channel: forum.clone(),
+                        split: Some(565.),
+                    }
+                });
+                let win = cx.window_handle();
+                cx.simulate_window_resize(win, size(px(940.), px(500.)));
+                root.update(cx, |root, cx| {
+                    root.viewport = (940., 500.);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                crate::parity::clear();
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                let bounds: std::collections::HashMap<String, [f32; 4]> =
+                    crate::parity::snapshot().into_iter().collect();
+
+                assert_eq!(crate::ui::ui_font().as_ref(), "Verdana");
+                let sort = bounds["forum-sort"];
+                let first_tag = bounds["forum-tag-first"];
+                let all_btn = bounds["forum-all-tags"];
+                // `.emoji_snX-u4 { height: 14px; width: 14px; margin-inline-end: 6px }`.
+                let emoji = bounds["forum-tag-emoji"];
+                let label = bounds["forum-tag-first-label"];
+                assert!(
+                    (emoji[2] - 14.).abs() <= 0.5 && (emoji[3] - 14.).abs() <= 0.5,
+                    "the tag emoji is a 14px picture: {emoji:?}"
+                );
+                assert!(
+                    (label[0] - (emoji[0] + emoji[2]) - 6.).abs() <= 0.5,
+                    "6px between the tag emoji {emoji:?} and its name {label:?}"
+                );
+                assert!(
+                    (sort[3] - 32.).abs() <= 0.5,
+                    "Sort & View pill wrapped or grew vertically under wide font: {sort:?}"
+                );
+                assert!(
+                    first_tag[2] >= 78.,
+                    "emoji tag 'Done' was clipped too narrow under wide font: {first_tag:?}"
+                );
+                assert!(
+                    sort[0] + sort[2] + 30. <= first_tag[0] + 0.5,
+                    "Sort & View {sort:?} overlaps divider or first tag {first_tag:?}"
+                );
+                assert!(
+                    first_tag[0] + first_tag[2] + 7.5 <= all_btn[0] + 0.5,
+                    "first tag {first_tag:?} overlaps All button {all_btn:?}"
+                );
+                assert!(
+                    (all_btn[3] - 32.).abs() <= 0.5 && all_btn[0] + all_btn[2] <= 565.5,
+                    "All button {all_btn:?} wrapped or overflowed 565px forum column"
+                );
+
+                // A first tag wider than the whole tag list is cut to the list with an ellipsis and leaves the
+                // All button where it was.
+                forum.available_tags = vec![dc_state::ForumTag {
+                    id: 703,
+                    name: "A Forum Tag Name Far Too Long For The Toolbar Tag List".to_owned(),
+                    moderated: false,
+                    emoji_name: None,
+                    emoji_id: None,
+                }];
+                root.update(cx, |root, _| {
+                    root.stores.guilds[0].channels[0] = forum.clone();
+                });
+                host.update(cx, |host, cx| {
+                    host.channel = forum.clone();
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                crate::parity::clear();
+                root.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                let bounds: std::collections::HashMap<String, [f32; 4]> =
+                    crate::parity::snapshot().into_iter().collect();
+                let wide_tag = bounds["forum-tag-first"];
+                let wide_all = bounds["forum-all-tags"];
+                assert!(
+                    wide_tag[2] > 40. && wide_tag[0] + wide_tag[2] + 7.5 <= wide_all[0] + 0.5,
+                    "the over-wide first tag {wide_tag:?} stops before the All button {wide_all:?}"
+                );
+                assert!(
+                    (wide_all[3] - 32.).abs() <= 0.5 && wide_all[0] + wide_all[2] <= 565.5,
+                    "All button {wide_all:?} wrapped or overflowed the forum column next to an over-wide tag"
+                );
             });
         }
     }

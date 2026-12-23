@@ -243,6 +243,10 @@ thread_local! {
     static OCCLUDED: Cell<bool> = const { Cell::new(false) };
     /// Generation counter preventing duplicate 500 ms occlusion poll loops from stacking.
     static OCCLUSION_POLL_GEN: Cell<u64> = const { Cell::new(0) };
+    /// [`page_in_front`].
+    static PAGE_IN_FRONT: Cell<bool> = const { Cell::new(false) };
+    /// The newest [`Root::watch_page_in_front`]; an older one ends.
+    static PAGE_WATCH: Cell<u64> = const { Cell::new(0) };
     /// Native main window handle (`HWND` on Windows), captured in [`watch_window`].
     #[cfg(windows)]
     static MAIN_HWND: Cell<usize> = const { Cell::new(0) };
@@ -319,6 +323,12 @@ fn should_continue_occlusion_poll(
     unfocused: bool,
 ) -> bool {
     poll_gen == current_gen && shown && unfocused
+}
+
+/// Whether the main window is shown: neither minimised nor hidden to the tray (covered by other windows counts as
+/// shown).
+pub(crate) fn window_shown() -> bool {
+    SHOWN.get()
 }
 
 /// Whether the main window is shown and not completely occluded behind another process's opaque window.
@@ -518,8 +528,7 @@ fn apply_occlusion_transition(root: &Entity<Root>, occluded: bool, cx: &mut App)
     });
 }
 
-/// Capture runs only: the id of the main window `watch_window` registered.
-#[cfg(feature = "capture")]
+/// The id of the main window `watch_window` registered (0 before it is registered).
 pub(crate) fn main_window_id() -> u64 {
     MAIN_WINDOW_ID.get()
 }
@@ -626,6 +635,33 @@ pub(crate) fn on_window_unfocused(weak: WeakEntity<Root>, window: &Window, cx: &
     #[cfg(not(windows))]
     let _ = (weak, cx, OCCLUSION_POLL_INTERVAL);
     was_occluded && !occluded
+}
+
+/// Whether a web page of the app is what the user clicked in, an activity or a player. Its window belongs to the web
+/// view, so the app's own windows are told that they lost the focus while the user is still in the app.
+pub(crate) fn page_in_front() -> bool {
+    PAGE_IN_FRONT.get()
+}
+
+/// [`dc_webhost::surface_in_front`].
+fn surface_in_front() -> Option<bool> {
+    #[cfg(test)]
+    return FRONT.get();
+    #[cfg(not(test))]
+    dc_webhost::surface_in_front()
+}
+
+/// Whether a page counts as in front after a look at the window in front: `was` is the last answer, and one look that
+/// finds no window at all, as between two, leaves it.
+fn page_front(front: Option<bool>, was: bool, unsettled: &mut bool) -> bool {
+    let before = std::mem::replace(unsettled, front.is_none());
+    front.unwrap_or(was && !before)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`surface_in_front`] finds in a test.
+    static FRONT: Cell<Option<bool>> = const { Cell::new(Some(false)) };
 }
 
 fn schedule_hidden_purge(weak: WeakEntity<Root>, hide: u64, delay: Duration, cx: &mut App) {
@@ -753,6 +789,7 @@ pub(crate) fn watch_window(root: &Entity<Root>, window: &mut Window) {
             root.update(cx, |root, cx| {
                 root.update_power_mode(cx);
                 root.sync_gravecord_memory_timer(super::motion::window_visible(), cx);
+                root.checkpoint_window_shown(visible);
                 if should_notify_on_visibility(was_shown, visibility) || became_unoccluded {
                     cx.notify();
                 }
@@ -812,7 +849,51 @@ pub(crate) fn watch_pressure(
     .detach();
 }
 
+/// How long after a memory-pressure release, with no other release since, Checkpoint's loops and backdrop are
+/// asked for again while the window shows.
+pub(super) const CHECKPOINT_PRESSURE_RESTORE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Whether the restore a release armed runs once its cooldown is over: after a `Critical` release only when the
+/// latest reading is back to normal.
+pub(super) fn checkpoint_pressure_restore_due(
+    critical: bool,
+    level: crate::memory_pressure::Level,
+) -> bool {
+    !critical || level == crate::memory_pressure::Level::Normal
+}
+
 impl Root {
+    /// Asks for Checkpoint's loops and backdrop again [`CHECKPOINT_PRESSURE_RESTORE_COOLDOWN`] after the latest
+    /// pressure release, unless another release came since. After a `Critical` release it waits a cooldown more for
+    /// as long as the pressure lasts.
+    fn arm_checkpoint_pressure_restore(&mut self, cx: &mut Context<Self>) {
+        self.checkpoint_pressure_restore_gen = self.checkpoint_pressure_restore_gen.wrapping_add(1);
+        let generation = self.checkpoint_pressure_restore_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CHECKPOINT_PRESSURE_RESTORE_COOLDOWN)
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if root.checkpoint_pressure_restore_gen != generation {
+                    return;
+                }
+                if root.checkpoint_2026.is_none() || !super::motion::window_visible() {
+                    root.checkpoint_pressure_critical = false;
+                    return;
+                }
+                let level = crate::memory_pressure::current();
+                if !checkpoint_pressure_restore_due(root.checkpoint_pressure_critical, level) {
+                    root.arm_checkpoint_pressure_restore(cx);
+                    return;
+                }
+                root.checkpoint_pressure_critical = false;
+                root.request_checkpoint_assets(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Releases what `reason` releases, then gives the heaps' free pages back.
     pub(crate) fn release_memory(&mut self, reason: Reason, cx: &mut Context<Self>) {
         if !enabled() {
@@ -854,7 +935,10 @@ impl Root {
                     }
                 }
                 (Stage::KeptAnimationLoops, NotDrawn) => self.release_not_drawn_kept_loops(cx),
-                (Stage::KeptAnimationLoops, All) => self.release_kept_loops(cx),
+                (Stage::KeptAnimationLoops, All) => {
+                    self.release_kept_loops(cx);
+                    self.release_checkpoint_apng(cx);
+                }
                 (Stage::AnimationFiles, _) => {
                     super::lottie_icon::release_unused(cx);
                     if releases_prepared_lottie(reason) {
@@ -927,6 +1011,13 @@ impl Root {
             self.release_idle_paused_videos(true, cx);
             dc_media::trim_scratch();
         }
+        if self.checkpoint_2026.is_some()
+            && matches!(reason, Moderate | Critical)
+            && super::motion::window_visible()
+        {
+            self.checkpoint_pressure_critical |= reason == Critical;
+            self.arm_checkpoint_pressure_restore(cx);
+        }
         let redraw = redraws(reason);
         let trim_now = trims_gpui_immediately(reason);
         let detach_now = reason == HiddenAgain;
@@ -969,6 +1060,84 @@ impl Root {
         schedule_hidden_purge(self.weak.clone(), hide, remaining, cx);
     }
 
+    /// The client is in use again: clears occlusion and restores the priority class and EcoQoS before the held updates
+    /// are applied, so the first frame back never runs throttled. Whether the main window was occluded.
+    pub(crate) fn client_in_use(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let was_occluded = on_window_focused(window);
+        self.update_power_mode(cx);
+        self.sync_gravecord_memory_timer(super::motion::window_visible(), cx);
+        self.flush_held_updates(cx);
+        was_occluded
+    }
+
+    /// The main window has lost the focus: to another window or page of the app, or to another app.
+    pub(crate) fn main_window_blurred(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.watch_page_in_front(window, cx);
+        if client_unfocused(cx) {
+            self.client_left(window, cx);
+        } else {
+            self.update_power_mode(cx);
+        }
+    }
+
+    /// Another app is in front.
+    fn client_left(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let became_unoccluded = on_window_unfocused(self.weak.clone(), window, cx);
+        self.update_power_mode(cx);
+        self.sync_gravecord_memory_timer(super::motion::window_visible(), cx);
+        if became_unoccluded {
+            cx.notify();
+        }
+        self.release_memory(Unfocused, cx);
+    }
+
+    /// While the user can click in a page of the app, looks at which window is in front until the main one is
+    /// again: neither a click in the page from another app nor another app coming in front of the page is told to a
+    /// window of the app.
+    fn watch_page_in_front(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let watch = PAGE_WATCH.get().wrapping_add(1);
+        PAGE_WATCH.set(watch);
+        let mut unsettled = false;
+        PAGE_IN_FRONT.set(
+            self.web_page_up()
+                && cx.active_window().is_none()
+                && page_front(surface_in_front(), true, &mut unsettled),
+        );
+        if !self.web_page_up() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(OCCLUSION_POLL_INTERVAL)
+                    .await;
+                let goes_on = this.update_in(cx, |this, window, cx| {
+                    if PAGE_WATCH.get() != watch {
+                        return false;
+                    }
+                    if cx.active_window().is_some() {
+                        PAGE_IN_FRONT.set(false);
+                        return !window.is_window_active() && this.web_page_up();
+                    }
+                    let was = PAGE_IN_FRONT.get();
+                    let now = page_front(surface_in_front(), was, &mut unsettled);
+                    PAGE_IN_FRONT.set(now);
+                    if now && !was {
+                        this.client_in_use(window, cx);
+                        cx.notify();
+                    } else if was && !now {
+                        this.client_left(window, cx);
+                    }
+                    now || this.web_page_up()
+                });
+                if !goes_on.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// EcoQoS, priority class, and per-thread media policy while the client is in the background (`crate::power`).
     pub(crate) fn update_power_mode(&self, cx: &App) {
         let shown = effective_shown();
@@ -980,7 +1149,7 @@ impl Root {
             always_animate_shown,
             self.call.is_some(),
             self.video_hub.borrow().media_playing(shown),
-            dc_voice::voice_player::engine().status().playing,
+            crate::sounds::voice_player().status().playing,
             super::plugin_hooks::picture_in_picture::is_playing(),
             dc_clips::recorder().has_source(),
         );
@@ -1275,6 +1444,19 @@ mod tests {
     }
 
     #[test]
+    fn one_look_between_two_windows_changes_nothing() {
+        let mut unsettled = false;
+        assert!(page_front(Some(true), false, &mut unsettled));
+        assert!(page_front(None, true, &mut unsettled));
+        assert!(!page_front(None, true, &mut unsettled));
+        assert!(!page_front(Some(false), true, &mut unsettled));
+        assert!(!page_front(None, false, &mut unsettled));
+        // A window in front ends the wait: the next gap is a new one.
+        assert!(page_front(Some(true), true, &mut unsettled));
+        assert!(page_front(None, true, &mut unsettled));
+    }
+
+    #[test]
     fn the_overlay_taking_focus_keeps_the_main_window_in_the_background() {
         // No window of the client focused, or only the overlay over the game: the main window stays watched.
         assert!(main_in_background_for(true, None, 7));
@@ -1287,7 +1469,7 @@ mod tests {
 
 #[cfg(all(test, feature = "capture"))]
 mod focus_tests {
-    use gpui::{IntoElement, Render, TestAppContext, Window, div};
+    use gpui::{AppContext, IntoElement, Render, TestAppContext, Window, div};
 
     struct Blank;
 
@@ -1295,6 +1477,72 @@ mod focus_tests {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    /// A click in an activity takes the focus from every window of the app. The app stays in use until another one
+    /// comes in front, and is again once the page is clicked from there; no window of the app is told of either.
+    #[gpui::test]
+    fn the_app_is_in_use_while_its_activity_is(cx: &mut TestAppContext) {
+        use super::super::activity_launch::{Instance, Running};
+        use crate::power::{ASKED, Mode::Full, Mode::IdleBackground};
+        let (requests, _queue) = crate::net::request_channel();
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let cx = cx.add_empty_window();
+        let root = cx.update(|_, cx| cx.new(|cx| super::Root::new(requests, updates, cx)));
+        root.update(cx, |root, _| {
+            root.activities.running = Some(Running {
+                application_id: "880".into(),
+                name: "x".into(),
+                launch_id: "L1".into(),
+                location_id: "LOC".into(),
+                channel: 55,
+                guild: 44,
+                instance: Instance {
+                    application_id: "880".into(),
+                    launch_id: "L1".into(),
+                    composite_instance_id: "C1".into(),
+                    location_id: "LOC".into(),
+                    channel_id: None,
+                    guild_id: None,
+                    participants: Vec::new(),
+                },
+                ticket: None,
+                url: None,
+                frame_id: "f".into(),
+                started: std::time::Instant::now(),
+            });
+        });
+        let look = |front, cx: &mut gpui::VisualTestContext| {
+            super::FRONT.set(front);
+            cx.executor().advance_clock(super::OCCLUSION_POLL_INTERVAL);
+            cx.run_until_parked();
+            (ASKED.get(), cx.update(|_, cx| super::client_unfocused(cx)))
+        };
+        super::FRONT.set(Some(true));
+        cx.deactivate_window();
+        root.update_in(cx, |root, window, cx| root.main_window_blurred(window, cx));
+        assert_eq!(ASKED.get(), Some(Full), "the click in the page");
+        assert_eq!(look(Some(true), cx), (Some(Full), false), "playing");
+        assert_eq!(look(None, cx), (Some(Full), false), "between two windows");
+        assert_eq!(
+            look(Some(false), cx),
+            (Some(IdleBackground), true),
+            "another app"
+        );
+        assert_eq!(
+            look(Some(true), cx),
+            (Some(Full), false),
+            "back by a click in the page"
+        );
+        assert_eq!(
+            look(Some(false), cx),
+            (Some(IdleBackground), true),
+            "another app again"
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(!look(Some(false), cx).1, "the app's own window");
+        assert!(!super::page_in_front());
     }
 
     /// Unlocking the overlay hands it the keyboard while the game still covers the main window: the occlusion poll

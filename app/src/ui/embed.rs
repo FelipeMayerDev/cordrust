@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// `gridContainer_XyW1ZT` max-width.
 const GRID_MAX: f32 = 516.;
+/// Where the cards of a message's bare Spotify links are counted from: past its embeds.
+const SPOTIFY_FALLBACK_INDEX: usize = 1000;
 /// The 4px coloured edge and the 1px border opposite it.
 const BORDERS: f32 = 5.;
 /// `grid_XyW1ZT` padding: 12px start, 16px end.
@@ -387,6 +389,24 @@ fn wanted_url_for(message: &Message, key: &str, animate: bool) -> Option<String>
         .find_map(|(candidate, url)| (candidate == key).then_some(url))
 }
 
+/// The ThumbHash of the embed picture under `key`.
+fn placeholder_for<'a>(message: &'a Message, key: &str) -> Option<&'a str> {
+    message.embeds.iter().enumerate().find_map(|(index, embed)| {
+        let media = |part: &str, media: Option<&'a EmbedMedia>| {
+            media.filter(|_| image_key(message.id, index, part) == key)
+        };
+        media("image", embed.images.first().or(embed.image.as_ref()))
+            .or_else(|| media("thumbnail", embed.thumbnail.as_ref().or(embed.video.as_ref())))
+            .or_else(|| {
+                embed.images.iter().enumerate().skip(1).find_map(|(number, image)| {
+                    media(&format!("gallery:{number}"), Some(image))
+                })
+            })?
+            .placeholder
+            .as_deref()
+    })
+}
+
 /// The pictures of an embed the media viewer pages through, with their keys: the gallery, else the image, else a
 /// GIFV's poster.
 pub(super) fn viewer_pictures(
@@ -444,6 +464,18 @@ pub(super) fn embed_heading_metrics(base_size: f32, level: u8) -> (f32, f32) {
     }
 }
 
+thread_local! {
+    /// Set while an event description is built: a click on its links, mentions, emojis and hidden spoilers stays
+    /// there (`shouldStopPropagation` of `guildEventRules`, module 46054) and its links ask before leaving Discord
+    /// (`mustConfirmExternalLink`, module 435328).
+    static EVENT_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the text being built is an event description's.
+pub(super) fn in_event_text() -> bool {
+    EVENT_TEXT.get()
+}
+
 impl Root {
     /// Description and field text: markdown at 14/18 in the default text color, line breaks kept (`pre-line`).
     pub(super) fn embed_text(&self, text: &str, key: (u64, u32)) -> AnyElement {
@@ -455,7 +487,7 @@ impl Root {
         self.embed_text_sized(text, key, 14., line)
     }
 
-    fn embed_inline_block(
+    pub(super) fn embed_inline_block(
         &self,
         spans: &[Span],
         text_color: gpui::Hsla,
@@ -464,6 +496,17 @@ impl Root {
         line: f32,
         block_key: (u64, u32),
     ) -> AnyElement {
+        self.embed_inline(spans, text_color, (size, weight, line), block_key)
+            .into_any_element()
+    }
+
+    fn embed_inline(
+        &self,
+        spans: &[Span],
+        text_color: gpui::Hsla,
+        (size, weight, line): (f32, f32, f32),
+        block_key: (u64, u32),
+    ) -> crate::inline::Inline {
         let spoilers = Self::spoiler_run_starts(spans);
         let pieces = super::plugin_hooks::url_highlighter::with_embed(|| {
             spans
@@ -492,7 +535,147 @@ impl Root {
             )
             .direction(crate::inline::Direction::AutoStart);
         self.wire_inline_spans(element, spans, &spoilers, block_key, &[], &[])
+    }
+
+    /// A scheduled event's description (module 773955 through module 435328): `.descriptionText_414Hsw` markup at
+    /// 14/18 with the `.markup_ku1OHH` headings, under the event rules (`parse_guild_event`). On cards (`truncate`)
+    /// the blocks share `.truncate_414Hsw`'s four lines and its 72px.
+    pub(super) fn event_description(
+        &self,
+        text: &str,
+        key: (u64, u32),
+        truncate: bool,
+    ) -> AnyElement {
+        let previous = EVENT_TEXT.replace(true);
+        let blocks = self.event_description_blocks(text, key, truncate);
+        EVENT_TEXT.set(previous);
+        div()
+            .flex()
+            .flex_col()
+            .children(blocks)
+            .when(truncate, |this| this.max_h(px(72.)).overflow_hidden())
             .into_any_element()
+    }
+
+    fn event_description_blocks(
+        &self,
+        text: &str,
+        key: (u64, u32),
+        truncate: bool,
+    ) -> Vec<AnyElement> {
+        let base = hsla("--text-default");
+        let strong = self
+            .official_text
+            .get()
+            .map_or_else(|| hsla("--text-strong"), gpui::Hsla::from);
+        let group = truncate.then(|| crate::inline::ClampGroup::new(4));
+        let blank = Span {
+            text: String::new(),
+            style: dc_markdown::Style::default(),
+            kind: Kind::Text,
+        };
+        let clamped = |element: crate::inline::Inline,
+                       inset: f32,
+                       color: gpui::Hsla,
+                       metrics: (f32, f32, f32)| match &group {
+            Some(group) => {
+                let blank = self.piece_with_spoiler(&blank, None, key, color, metrics);
+                element.clamp_group(group, px(inset), blank)
+            }
+            None => element,
+        };
+        let body = (14., 400., 18.);
+        let mut after_heading = false;
+        let mut out = Vec::new();
+        for (index, block) in dc_markdown::parse_guild_event(text).into_iter().enumerate() {
+            let block_key = (key.0, key.1 + index as u32);
+            let heading = matches!(block, Block::Heading { .. });
+            let element = match block {
+                Block::Heading { level, spans } => {
+                    // `.markup h1/h2/h3`: 24, 20 and 16px bold at 1.375em; 16px above (8px for a first h1 or h2, 4px
+                    // for a first h3, and 8px after a heading, whose own 8px below it collapses with) and 8px below.
+                    let (size, line) = embed_heading_metrics(16., level);
+                    let top = match (index, level) {
+                        (0, 1 | 2) => 8.,
+                        (0, _) => 4.,
+                        _ if after_heading => 8.,
+                        _ => 16.,
+                    };
+                    let metrics = (size, 700., line);
+                    let inline = self.embed_inline(&spans, strong, metrics, block_key);
+                    div()
+                        .mt(px(top))
+                        .mb(px(8.))
+                        .child(clamped(inline, 0., strong, metrics))
+                }
+                Block::Subtext(spans) => {
+                    let muted = hsla("--interactive-text-default");
+                    let metrics = (12., 400., 16.);
+                    let inline = self.embed_inline(&spans, muted, metrics, block_key);
+                    div()
+                        .when(index > 0, |this| this.mt(px(2.)))
+                        .child(clamped(inline, 0., muted, metrics))
+                }
+                Block::ListItem {
+                    depth,
+                    number,
+                    spans,
+                } => {
+                    let indent = 16. * (f32::from(depth) + 1.);
+                    let marker_color = color("--channels-default");
+                    let marker = match number {
+                        Some(number) => div()
+                            .absolute()
+                            .left(px(-18.))
+                            .top(px(0.))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
+                            .text_color(marker_color)
+                            .child(format!("{number}."))
+                            .into_any_element(),
+                        None => {
+                            let disc = div()
+                                .absolute()
+                                .left(px(-15.))
+                                .top(px(6.5))
+                                .size(px(5.))
+                                .rounded_full();
+                            if depth == 0 {
+                                disc.bg(marker_color).into_any_element()
+                            } else {
+                                disc.border_1()
+                                    .border_color(marker_color)
+                                    .into_any_element()
+                            }
+                        }
+                    };
+                    let inline = self.embed_inline(&spans, base, body, block_key);
+                    div()
+                        .relative()
+                        .when(index > 0, |this| this.mt(px(4.)))
+                        .ml(px(indent))
+                        .child(marker)
+                        .child(clamped(inline, indent, base, body))
+                }
+                // The event rules have no quote or code block: `parse_guild_event` makes neither.
+                Block::Paragraph(spans) | Block::Quote(spans) => {
+                    let inline = self.embed_inline(&spans, base, body, block_key);
+                    div().child(clamped(inline, 0., base, body))
+                }
+                Block::Code { text, .. } => {
+                    let spans = [Span {
+                        text,
+                        style: dc_markdown::Style::default(),
+                        kind: Kind::Text,
+                    }];
+                    let inline = self.embed_inline(&spans, base, body, block_key);
+                    div().child(clamped(inline, 0., base, body))
+                }
+            };
+            after_heading = heading;
+            out.push(element.into_any_element());
+        }
+        out
     }
 
     /// `embed_text_lined` with another font size (a component's plain text outside a container is 16/22).
@@ -599,7 +782,7 @@ impl Root {
                                 div()
                                     .flex_none()
                                     .w(px(4.))
-                                    .rounded(px(4.))
+                                    .rounded(px(crate::ui::theme_radius(4.)))
                                     .bg(color("--spine-default")),
                             )
                             .child(
@@ -713,16 +896,13 @@ impl Root {
             .filter_map(|(index, embed)| self.embed(message, index, embed, suppress, cx))
             .collect();
         if message.flags & SUPPRESS_EMBEDS == 0 {
-            for (index, (url, height)) in
-                super::web_frames::spotify_fallback_frames(&message.content, &message.embeds)
-                    .into_iter()
+            for (index, link) in
+                super::spotify_card::fallback_links(&message.content, &message.embeds)
+                    .iter()
                     .enumerate()
             {
-                cards.push(self.web_frame_box(
-                    format!("{}:spotify:{index}", message.id),
-                    url,
-                    height,
-                ));
+                let index = SPOTIFY_FALLBACK_INDEX + index;
+                cards.push(self.spotify_embed(message, index, link, None, cx));
             }
         }
         (!cards.is_empty()).then(|| {
@@ -734,6 +914,39 @@ impl Root {
                 .children(cards)
                 .into_any_element()
         })
+    }
+
+    /// The Spotify card of `link`, under its spoiler or sensitive content cover when it has one. `embed` is `None` for
+    /// a link Discord sent no embed for.
+    fn spotify_embed(
+        &self,
+        message: &Message,
+        index: usize,
+        link: &super::spotify_card::Link,
+        embed: Option<&Embed>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reason = self.embed_obscure_reason(message, embed.unwrap_or(&Embed::default()));
+        let visible = reason.is_none_or(|_| is_embed_revealed(message.id, index));
+        let card = self.spotify_card(message.id, index, link, embed, !visible, cx);
+        let Some(reason) = reason else {
+            return card.into_any_element();
+        };
+        let radius = super::theme_radii().sm_or(8.);
+        let group = SharedString::from(format!("spotify-cover-{}-{index}", message.id));
+        let card = card.group(group.clone());
+        if !reason.is_sensitive() {
+            return card
+                .when(!visible, |card| {
+                    card.child(self.spoiler_overlay(&group, message.id, index, radius, false, cx))
+                })
+                .into_any_element();
+        }
+        card.when(!visible, |card| {
+            card.child(Self::sensitive_cover(reason, &group, radius))
+        })
+        .child(self.embed_sensitive_toggle_button(&group, message.id, index, visible, false, cx))
+        .into_any_element()
     }
 
     /// "When posted as links to chat" off: `hideMedia`, no media and no thumbnail in any embed.
@@ -794,7 +1007,7 @@ impl Root {
                     .when(card_embed, |this| this.ml(px(4.)))
                     .py(px(8.))
                     .px(px(12.))
-                    .rounded(px(20.))
+                    .rounded(px(crate::ui::theme_radius(20.)))
                     .bg(rgba(0x00000099))
                     .group_hover(group.clone(), |style| {
                         style.bg(rgba(0x000000e0)).text_color(color("--white"))
@@ -862,7 +1075,7 @@ impl Root {
             .id(SharedString::from(format!("{group}-obscure-toggle")))
             .parity("embed-sensitive-toggle")
             .size(px(32.))
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .bg(color("--control-overlay-secondary-background-default"))
             .hover(|style| style.bg(color("--control-overlay-secondary-background-hover")))
             .flex()
@@ -1000,15 +1213,34 @@ impl Root {
             }
         });
         let (width, height) = (px(size.0), px(size.1));
+        let rendered = picture.as_ref().map(|picture| {
+            if playable {
+                self.media_image(picture.clone(), &key, (width, height), 4., cover, cx)
+            } else {
+                img(picture.clone())
+                    .w(width)
+                    .h(height)
+                    .object_fit(if cover {
+                        ObjectFit::Cover
+                    } else {
+                        ObjectFit::Contain
+                    })
+                    .rounded(px(crate::ui::theme_radius(4.)))
+                    .into_any_element()
+            }
+        });
+        // Module 251843 / 774702: `.imageWrapperBackground_W6wEGA` (`b.LF`) only applies when
+        // `readyState !== READY`; drop the opaque placeholder fill once the picture is ready.
+        let ready = self.media_tile_ready(picture.as_deref(), &key, playable);
         let picture_box = div()
             .id(SharedString::from(format!("picture-{key}")))
             .flex_none()
             .relative()
             .w(width)
             .h(height)
-            .rounded(px(4.))
+            .rounded(px(crate::ui::theme_radius(4.)))
             .overflow_hidden()
-            .bg(color("--background-base-low"))
+            .when(!ready, |this| this.bg(color("--background-base-low")))
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
@@ -1039,22 +1271,14 @@ impl Root {
                         this.open_lightbox(&clicked, &open, cx);
                     }))
             })
-            .children(picture.map(|picture| {
-                if playable {
-                    self.media_image(picture, &key, (width, height), 4., cover, cx)
-                } else {
-                    img(picture)
-                        .w(width)
-                        .h(height)
-                        .object_fit(if cover {
-                            ObjectFit::Cover
-                        } else {
-                            ObjectFit::Contain
-                        })
-                        .rounded(px(4.))
-                        .into_any_element()
-                }
-            }))
+            .children(self.picture_loading(
+                &key,
+                !ready && !self.image_has_failed(&key),
+                placeholder_for(message, &key),
+                [crate::ui::theme_radius(4.); 4],
+                cx,
+            ))
+            .children(rendered)
             // The same Image component draws an embed's picture: one that did not load shows its error state
             // instead of an empty box.
             .when(
@@ -1156,7 +1380,7 @@ impl Root {
                     .relative()
                     .w(width)
                     .h(height)
-                    .rounded(px(4.))
+                    .rounded(px(crate::ui::theme_radius(4.)))
                     .overflow_hidden()
                     .bg(color("--black"))
                     .children(self.web_frame_still(super::provider_player::ANCHOR))
@@ -1206,7 +1430,7 @@ impl Root {
                 .child(
                     div()
                         .p(px(12.))
-                        .rounded(px(24.))
+                        .rounded(px(crate::ui::theme_radius(24.)))
                         .bg(color("--black"))
                         .opacity(0.6)
                         .when(playable, |this| {
@@ -1228,7 +1452,7 @@ impl Root {
                     div()
                         .h(px(48.))
                         .p(px(12.))
-                        .rounded(px(24.))
+                        .rounded(px(crate::ui::theme_radius(24.)))
                         .bg(color("--opacity-black-60"))
                         .flex()
                         .items_center()
@@ -1300,7 +1524,7 @@ impl Root {
                         .w(width)
                         .h(height)
                         .object_fit(ObjectFit::Cover)
-                        .rounded(px(4.))
+                        .rounded(px(crate::ui::theme_radius(4.)))
                 }))
                 .child(overlay)
                 .into_any_element(),
@@ -1356,7 +1580,7 @@ impl Root {
                         playable,
                         cx,
                     )
-                    .rounded(px(0.))
+                    .rounded(px(crate::ui::theme_radius(0.)))
                 }))
         };
         let left = column(left, cx);
@@ -1365,7 +1589,7 @@ impl Root {
             .flex()
             .gap(px(4.))
             .h(px(height))
-            .rounded(px(4.))
+            .rounded(px(crate::ui::theme_radius(4.)))
             .overflow_hidden()
             .child(left)
             .child(right)
@@ -1524,7 +1748,7 @@ impl Root {
             .group(group.clone())
             .relative()
             .flex()
-            .rounded(px(8.))
+            .rounded(px(crate::ui::theme_radius(8.)))
             .overflow_hidden()
             .when(hidden_spoiler, |this| {
                 this.bg(color("--spoiler-hidden-background"))
@@ -1624,10 +1848,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let message_id = message.id;
-        // 265705: a Spotify link is Spotify's own player, not a card.
-        if let Some((url, height)) = super::web_frames::spotify_frame(embed)
-            .or_else(|| super::plugin_hooks::tidal_embeds::tidal_frame(embed))
-        {
+        if let Some(link) = super::spotify_card::Link::of_embed(embed) {
+            return Some(self.spotify_embed(message, index, &link, Some(embed), cx));
+        }
+        if let Some((url, height)) = super::plugin_hooks::tidal_embeds::tidal_frame(embed) {
             return Some(self.web_frame_box(format!("{message_id}:{index}"), url, height));
         }
         let hide_media = self.embed_media_hidden();
@@ -1977,7 +2201,7 @@ impl Root {
         let hide_accent = hidden_spoiler || hidden_sensitive;
         let radius = super::theme_layout()
             .and_then(|layout| layout.shell.embed_radius)
-            .unwrap_or(4.);
+            .unwrap_or_else(|| super::theme_radii().xs_or(4.));
         let allow_min_size = hidden_sensitive && outer >= 146.;
 
         let mut body = if hide_accent {
@@ -2314,6 +2538,7 @@ mod tests {
                 height: 300,
                 description: None,
                 flags: 0,
+                placeholder: None,
             }),
             content_scan_version: Some(4),
             ..Embed::default()

@@ -135,6 +135,7 @@ pub async fn run(
     cx: &mut AsyncApp,
 ) {
     let mut output = String::new();
+    let mut opening: Option<String> = None;
     for step in script
         .split(';')
         .map(str::trim)
@@ -142,6 +143,9 @@ pub async fn run(
     {
         let words: Vec<&str> = step.split_whitespace().collect();
         let step_started = std::time::Instant::now();
+        if let Some(name) = opening.take() {
+            crate::latency::opening_begin(&name);
+        }
         match words.as_slice() {
             ["crawl", rest @ ..] => {
                 let report = crawl::run(rest, window, &root, cx).await;
@@ -326,6 +330,11 @@ pub async fn run(
             ["shop", "checkout", rest @ ..] => {
                 let note =
                     cx.update(|cx| root.update(cx, |root, cx| root.script_shop_checkout(rest, cx)));
+                let _ = writeln!(output, "{note}");
+            }
+            ["passcode", rest @ ..] => {
+                let note =
+                    cx.update(|cx| root.update(cx, |root, cx| root.script_passcode(rest, cx)));
                 let _ = writeln!(output, "{note}");
             }
             ["tray", "preview"] => {
@@ -723,6 +732,13 @@ pub async fn run(
                 };
                 let _ = writeln!(output, "{note}");
             }
+            // Capture only: `messages-failed` fails the open channel's message request (`LOAD_MESSAGES_FAILURE`).
+            ["messages-failed"] => {
+                cx.update(|cx| {
+                    root.update(cx, |root, cx| root.script_messages_failed(cx))
+                });
+                let _ = writeln!(output, "messages-failed: delivered");
+            }
             ["gw", name, json @ ..] => {
                 // `{dm_user}` stands for the open DM's recipient (local fixtures for someone else's presence).
                 let recipient = root.read_with(cx, |root, _| root.script_dm_user());
@@ -1107,7 +1123,7 @@ pub async fn run(
                     };
                     let item =
                         gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes));
-                    root.update(cx, |root, cx| root.paste_clipboard_item(&item, cx));
+                    root.update(cx, |root, cx| root.script_paste(&item, cx));
                 }
             }
             // Pastes files, as copying them in the file manager does.
@@ -1116,7 +1132,7 @@ pub async fn run(
                 let item = gpui::ClipboardItem {
                     entries: vec![gpui::ClipboardEntry::ExternalPaths(paths)],
                 };
-                root.update(cx, |root, cx| root.paste_clipboard_item(&item, cx));
+                root.update(cx, |root, cx| root.script_paste(&item, cx));
             }
             ["compose", ..] => {
                 let text = step.trim_start_matches("compose").trim_start();
@@ -1224,6 +1240,11 @@ pub async fn run(
             ["callsim", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_callsim(rest, cx));
                 let _ = writeln!(output, "callsim: {line}");
+            }
+            // `crowd ...`: a crowded voice server made of gateway dispatches (`ui::crowd_fixture`).
+            ["crowd", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_crowd(rest, cx));
+                let _ = writeln!(output, "crowd: {line}");
             }
             ["games", "demo"] => {
                 root.update(cx, |root, cx| root.script_games_demo(cx));
@@ -1598,6 +1619,117 @@ pub async fn run(
                     line
                 });
                 let _ = writeln!(output, "client-theme: {line}");
+            }
+            // Capture only: an in-memory QuickCSS file for this run only (never reads or writes storage).
+            ["quick-css", path] => {
+                let line = if *path == "off" {
+                    crate::themes::script_quick_css(None);
+                    "off".to_owned()
+                } else {
+                    match std::fs::read_to_string(path) {
+                        Ok(body) => {
+                            crate::themes::script_quick_css(Some(body));
+                            "applied".to_owned()
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                };
+                root.update(cx, |_, cx| {
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+                let _ = writeln!(output, "quick-css: {line}");
+            }
+            // Capture only: the base theme of `cargo xtask parity --custom-theme` by its Appearance name (Ash, Dark,
+            // Onyx, Light; `darker` and `midnight` are the palette names of Dark and Onyx).
+            ["base-theme", name] => {
+                let parsed = match name.to_ascii_lowercase().as_str() {
+                    "ash" => Some(dc_tokens::Theme::Dark),
+                    "dark" | "darker" => Some(dc_tokens::Theme::Darker),
+                    "onyx" | "midnight" => Some(dc_tokens::Theme::Midnight),
+                    "light" => Some(dc_tokens::Theme::Light),
+                    _ => None,
+                };
+                if let Some(base) = parsed {
+                    crate::ui::set_theme(base);
+                    root.update(cx, |_, cx| {
+                        cx.refresh_windows();
+                        cx.notify();
+                    });
+                    let _ = writeln!(output, "base-theme: {base:?}");
+                } else {
+                    let _ = writeln!(output, "base-theme: unknown {name}");
+                }
+            }
+            // Capture only: `custom-theme <path>` applies a `.theme.css` file for this run without storing it (the
+            // path may hold spaces); `custom-theme off` removes it.
+            ["custom-theme", rest @ ..] if !rest.is_empty() => {
+                let arg = rest.join(" ");
+                let line = if arg == "off" {
+                    crate::themes::script_quick_css(None);
+                    "off".to_owned()
+                } else {
+                    match std::fs::read_to_string(&arg) {
+                        Ok(body) => {
+                            crate::themes::script_quick_css(Some(body));
+                            "applied".to_owned()
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                };
+                root.update(cx, |_, cx| {
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+                let _ = writeln!(output, "custom-theme: {line}");
+            }
+            // Capture only: `dump-surfaces <view> <path>` draws a frame and merges the painted style of the view's
+            // surfaces into `surfaces.json` (`parity::write_surfaces`).
+            ["dump-surfaces", view, rest @ ..] if !rest.is_empty() => {
+                let path = PathBuf::from(rest.join(" "));
+                let view = (*view).to_owned();
+                let _ = cx.update(|cx| {
+                    window.update(cx, |_, window, cx| {
+                        crate::parity::clear();
+                        crate::ui::regions::prepare_hand_draw(window, cx);
+                        window.draw(cx).clear(cx);
+                        crate::parity::write_surfaces(&path, &view, window, crate::ui::theme());
+                    })
+                });
+                let _ = writeln!(output, "dump-surfaces: {view} -> {}", path.display());
+            }
+            // Capture only: `dump-tokens <path>` writes the base palette with the active theme's tokens over it.
+            ["dump-tokens", rest @ ..] if !rest.is_empty() => {
+                let path = PathBuf::from(rest.join(" "));
+                let tokens = crate::themes::dump_tokens(crate::ui::theme());
+                if let Ok(text) = serde_json::to_string_pretty(&tokens) {
+                    let _ = std::fs::write(&path, text);
+                }
+                let _ = writeln!(output, "dump-tokens: {} -> {}", tokens.len(), path.display());
+            }
+            // Capture only: `hover-probe <id>` moves the pointer to the centre of the element that drew the probe
+            // `id` in the last frame.
+            ["hover-probe", id] => {
+                let found = cx
+                    .update(|cx| {
+                        window.update(cx, |_, window, cx| {
+                            crate::parity::clear();
+                            crate::ui::regions::prepare_hand_draw(window, cx);
+                            window.draw(cx).clear(cx);
+                            crate::parity::locate(id)
+                        })
+                    })
+                    .ok()
+                    .flatten();
+                let line = match found {
+                    Some([x, y, width, height]) => {
+                        let position = point(px(x + width / 2.), px(y + height / 2.));
+                        cx.update(|cx| dispatch(cx, window, moved(position, None)));
+                        format!("hover-probe: {id} at {}, {}", x + width / 2., y + height / 2.)
+                    }
+                    None => format!("hover-probe: {id} not drawn"),
+                };
+                let _ = writeln!(output, "{line}");
             }
             // Capture only: a markdown file as the running version's release notes (Settings > Gravecord).
             ["release-notes", path] => {
@@ -2611,6 +2743,15 @@ pub async fn run(
             ["notification", action] => {
                 root.update(cx, |root, cx| root.script_notification(action, cx));
             }
+            // The picture is kept as the file dialog's choice would be.
+            ["icons", "custom", path] => {
+                if crate::branding::keep_custom(std::path::Path::new(path)) {
+                    crate::branding::custom_kept();
+                } else {
+                    let _ = writeln!(output, "icons: {path} is not a picture");
+                }
+                root.update(cx, |_, cx| cx.notify());
+            }
             ["icons", choice] => {
                 crate::branding::select(crate::branding::IconSet::from_name(Some(choice)));
                 root.update(cx, |_, cx| cx.notify());
@@ -2869,6 +3010,11 @@ pub async fn run(
                 let line = root.update(cx, |root, cx| root.script_au(rest, cx));
                 let _ = writeln!(output, "{line}");
             }
+            // Capture only: `spotify-card <verb> <kind>/<id>` drives a Spotify card (see `ui/spotify_card/demo.rs`).
+            ["spotify-card", rest @ ..] => {
+                let line = root.update(cx, |root, cx| root.script_spotify_card(rest, cx));
+                let _ = writeln!(output, "{line}");
+            }
             ["vm", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_vm(rest, cx));
                 let _ = writeln!(output, "{line}");
@@ -2880,6 +3026,17 @@ pub async fn run(
             }
             ["content", rest @ ..] => {
                 let line = root.update(cx, |root, cx| root.script_content(rest, cx));
+                let _ = writeln!(output, "{line}");
+            }
+            // Capture only: `modview open|seed|panel <name>` (see `ui/mod_view.rs`).
+            ["modview", rest @ ..] => {
+                let line = cx
+                    .update(|cx| {
+                        window.update(cx, |_, window, cx| {
+                            root.update(cx, |root, cx| root.script_mod_view(rest, window, cx))
+                        })
+                    })
+                    .unwrap_or_default();
                 let _ = writeln!(output, "{line}");
             }
             // Capture only: `members sim <guild id> <member count>` (see `ui/member_subscriptions.rs`).
@@ -3004,6 +3161,13 @@ pub async fn run(
                 }
             }
             ["latency", "reset"] => crate::latency::reset(),
+            // `latency open <name>`: the next step opens something, timed under `name` to its first frame and to its
+            // last late content (`latency shut` ends it). The next step follows without the gap between steps.
+            ["latency", "open", name] => {
+                opening = Some((*name).to_owned());
+                continue;
+            }
+            ["latency", "shut"] => crate::latency::opening_end(),
             ["perf", "watch", "begin"] => crate::perf::watch_begin(),
             ["perf", "watch", "end", label @ ..] => {
                 let _ = writeln!(
@@ -3028,12 +3192,13 @@ pub async fn run(
                 let private_ws = crate::perf::private_working_set();
                 let _ = writeln!(
                     output,
-                    "perf sample {}: wall_ms={} cpu_ms={} ui_thread_cpu_ms={} working_set={working} private={private} private_peak={private_peak} private_ws={private_ws} heap={heap} heap_peak={heap_peak} commit_image={image} commit_mapped={mapped} commit_private={committed_private} threads={} renders={renders}",
+                    "perf sample {}: wall_ms={} cpu_ms={} ui_thread_cpu_ms={} working_set={working} private={private} private_peak={private_peak} private_ws={private_ws} heap={heap} heap_peak={heap_peak} commit_image={image} commit_mapped={mapped} commit_private={committed_private} threads={} segments={} renders={renders}",
                     label.join(" "),
                     crate::perf::since_process_start_ms(),
                     crate::perf::cpu_ms(),
                     crate::perf::thread_cpu_ms(),
                     crate::perf::threads(),
+                    dc_proto::scratch::segments_in_use(),
                 );
             }
             // `perf release <reason>`: what the window leaving sight or memory pressure releases

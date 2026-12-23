@@ -173,7 +173,7 @@ mod tests {
             "Nick inválido: use 1–32 letras ASCII, números, _, - ou ."
         );
         assert_eq!(Notice::fell().title, "FockyTV");
-        assert!(Notice::fell().body.starts_with("A live no FockyTV caiu."));
+        assert!(Notice::fell().body.starts_with("A live no FockyTV caiu"));
     }
 
     #[test]

@@ -1373,20 +1373,22 @@ impl Root {
                             .text_size(px(12.))
                             .line_height(px(16.))
                             .text_color(color("--text-muted"))
-                            .child(if def.origin == plugins::Origin::Gravecord {
-                                format!("Source: {}", def.source)
-                            } else {
-                                format!("Based on {}'s {}", def.origin.name(), def.source)
+                            .child(match def.origin {
+                                Origin::Gravecord => "Made for gravecord".to_owned(),
+                                Origin::Cordrust => "Made for Cordrust".to_owned(),
+                                _ => format!("Based on {}'s {}", def.origin.name(), def.source),
                             }),
                     )
                     // Vencord's plugin modal names the original's authors; here they follow its source.
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(color("--text-muted"))
-                            .child(format!("By {}", def.authors.join(", "))),
-                    ),
+                    .when(!matches!(def.origin, Origin::Gravecord | Origin::Cordrust), |column| {
+                        column.child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(color("--text-muted"))
+                                .child(format!("By {}", def.authors.join(", "))),
+                        )
+                    }),
             )
             .child(favorite)
             .children(fold)

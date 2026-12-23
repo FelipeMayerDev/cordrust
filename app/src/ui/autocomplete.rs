@@ -382,7 +382,7 @@ impl Root {
             let slash_query = trigger
                 .as_ref()
                 .filter(|trigger| trigger.kind == Kind::Command)
-                .map(|trigger| trigger.query.clone());
+                .map(|_| text[1..].to_lowercase());
             self.refresh_slash(slash_query.as_deref(), cx);
             trigger.filter(|trigger| trigger.kind != Kind::Command)
         } else {
@@ -1181,8 +1181,7 @@ impl Root {
                 .count()
                 .max(1);
             let content = format!("{}:{name}:", "+".repeat(pluses));
-            self.composer
-                .update(cx, |composer, _| composer.set_text(""));
+            self.composer.update(cx, |composer, _| composer.clear_sent());
             self.last_typing_sent = None;
             self.send_typed(content, cx);
             let focus = self.composer.read(cx).focus_handle(cx);
@@ -1450,13 +1449,7 @@ impl Root {
                 |panel, surface| surface.paint(panel),
             )
             .shadow(vec![
-                gpui::BoxShadow {
-                    color: gpui::hsla(0., 0., 1., 0.08),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.),
-                    inset: false,
-                },
+                super::shadow_border(),
                 gpui::BoxShadow {
                     color: gpui::hsla(0., 0., 0., 0.24),
                     offset: gpui::point(px(0.), px(12.)),
@@ -1703,7 +1696,7 @@ impl Root {
                                         .justify_center()
                                         .text_size(px(14.))
                                         .font_weight(FontWeight(600.))
-                                        .text_color(color("--white"))
+                                        .text_color(color("--control-primary-text-default"))
                                         .child(dc_intl::t("VdzwlA"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.setting_choices.insert(

@@ -537,7 +537,7 @@ fn custom_slider(
                         .size(px(16.))
                         .rounded_full()
                         .border_1()
-                        .border_color(color("--border-normal"))
+                        .border_color(color(super::client_theme::slider_grabber_border_token()))
                         .shadow(vec![shadow(0.14, 1., 4., false)])
                         .bg(rgba(0xffffffff)),
                 ),
@@ -1066,6 +1066,7 @@ impl Root {
         });
         let saturation_box = div()
             .id("custom-theme-square")
+            .touch_drag()
             .relative()
             .flex_none()
             .w(px(264.))
@@ -1700,7 +1701,7 @@ impl Root {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.custom_theme_apply(cx)))
-                    .child(label("--white", dc_intl::tr("Apply"))),
+                    .child(label("--control-primary-text-default", dc_intl::tr("Apply"))),
             )
             .into_any_element()
     }

@@ -738,6 +738,7 @@ impl Root {
             .id(id)
             .cursor_pointer()
             .hover(|style| style.underline())
+            .letter_spacing(px(0.))
             .text_size(px(if brand { 14. } else { 16. }))
             .line_height(px(if brand { 18. } else { 20. }))
             .font_weight(FontWeight(500.))
@@ -775,7 +776,7 @@ impl Root {
             .text_size(px(16.))
             .line_height(px(20.))
             .font_weight(FontWeight(500.))
-            .text_color(color("--white"))
+            .text_color(color("--control-primary-text-default"))
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
             .into_any_element()
@@ -1332,7 +1333,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child("Create")
                         .into_any_element()
                 })
@@ -1372,7 +1373,7 @@ impl Root {
                         .text_size(px(16.))
                         .line_height(px(20.))
                         .font_weight(FontWeight(500.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("Ts/9Ac"))
                         .into_any_element()
                 } else {
@@ -1421,7 +1422,7 @@ impl Root {
                         .items_center()
                         .text_size(px(14.))
                         .font_weight(FontWeight(600.))
-                        .text_color(color("--white"))
+                        .text_color(color("--control-primary-text-default"))
                         .child(dc_intl::t("i4jeWR"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if topic_nonempty {
