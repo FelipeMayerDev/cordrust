@@ -108,10 +108,11 @@ banned.
 |---|---|
 | Server: loopback TCP, port in `<data dir>/mcp-port`, token, MCP JSON-RPC, rate limits, audit log (`mcp-audit.log`) | `app/src/mcp.rs` |
 | Bridge an agent starts: `cordrust --mcp` with `CORDRUST_MCP_TOKEN` | `mcp::bridge`, first lines of `run()` in `main.rs` |
-| Tool answers from the stores (phase 1: whoami, list_servers, list_channels, list_dms, read_messages; nothing fetched or sent) | `app/src/ui/mcp.rs`, `Update::Mcp` / `Update::McpConnection` in `net.rs` and `ui.rs` |
+| Tool answers from the stores: whoami, list_servers, list_channels, list_dms, read_messages, find_member (loaded members only; nothing fetched) | `app/src/ui/mcp.rs`, `Update::Mcp` / `Update::McpConnection` in `net.rs` and `ui.rs` |
+| Sending (phase 2): send_message and send_dm. Typing shown first (`__typing`, about 5 characters a second, 2 to 12 s), then the composer's path (`start_local_text`, `send_person_dm`). Global limits: 2 at once, 4/min, 100/day, 5 s apart per channel, no repeat in 10 min; new DMs 3/hour, 10/day, only to people sharing a loaded server or with a DM already, never to bots; no @everyone, @here or role mentions, at most 3 mentions | `check_content`, `Sending`, `send_as_person` in `mcp.rs`; `mcp_check`, `mcp_send` in `ui/mcp.rs` |
 | Settings page | `app/src/ui/settings/mcp.rs`, `Page::Mcp` in `ui/settings.rs` |
 
-Planned (phase 2): sending messages directly with simulated typing, per-server allow lists, a title bar indicator.
+Planned: per-server allow lists, a title bar indicator while an agent is connected.
 
 ## Small fixes
 

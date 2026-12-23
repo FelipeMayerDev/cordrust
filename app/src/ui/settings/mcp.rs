@@ -62,9 +62,10 @@ impl Root {
         let mut sections = vec![
             heading("MCP"),
             subtle(
-                "Lets an AI agent such as Claude Code or Claude Desktop use your account through Cordrust. For now it \
-                 can only read what Cordrust has loaded: servers, channels and the messages you have open. It cannot \
-                 send anything yet.",
+                "Lets an AI agent such as Claude Code or Claude Desktop use your account through Cordrust. It reads \
+                 what Cordrust has loaded (servers, channels, members and the messages you have open) and sends \
+                 messages as you: it shows typing first and keeps to a person's pace (4 a minute, 100 a day, 5 \
+                 seconds apart in a channel, no @everyone).",
             )
             .into_any_element(),
             div().h(px(16.)).into_any_element(),
@@ -74,7 +75,7 @@ impl Root {
             div().h(px(24.)).into_any_element(),
             row(
                 "Allow direct messages",
-                "Lets agents list and read your DMs and group DMs. Off: only servers.",
+                "Lets agents read your DMs and send DMs, also to people who share a server with you (3 new ones an hour, 10 a day). Off: only servers.",
                 vec![dms.into_any_element()],
             ),
         ];

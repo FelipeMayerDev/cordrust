@@ -29,6 +29,13 @@ const MAX_LINE: usize = 64 * 1024;
 const AUDIT_KEPT: usize = 200;
 /// The most messages one `read_messages` returns.
 pub const MAX_READ: u64 = 50;
+/// The longest message sent (Discord's limit without Nitro).
+pub const MAX_CONTENT: usize = 2000;
+const MAX_MENTIONS: usize = 3;
+const SAME_CHANNEL_GAP: Duration = Duration::from_secs(5);
+const REPEAT_WINDOW: Duration = Duration::from_secs(10 * 60);
+const SENDS_PER_DAY: u32 = 100;
+const NEW_DMS_PER_DAY: u32 = 10;
 
 fn stored_bool(key: &str) -> bool {
     crate::storage::get(key)
@@ -145,14 +152,65 @@ fn tools() -> Value {
                 "required": ["channel_id"],
             },
         },
+        {
+            "name": "find_member",
+            "description": "Members of a server whose name, nickname or username contains the text. Only members \
+                            Cordrust has loaded (opening the server's member list in Cordrust loads more).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server_id": id_arg("The server's id, from list_servers."),
+                    "query": { "type": "string", "minLength": 1 },
+                },
+                "required": ["server_id", "query"],
+            },
+        },
+        {
+            "name": "send_message",
+            "description": "Sends a message to a server channel or DM as the signed-in account, after showing it typing \
+                            for a while, as a person would. Rate limited; no @everyone, @here or role mentions, at most \
+                            3 user mentions, 2000 characters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_id": id_arg("The channel's id, from list_channels or list_dms."),
+                    "content": { "type": "string", "minLength": 1, "maxLength": MAX_CONTENT },
+                },
+                "required": ["channel_id", "content"],
+            },
+        },
+        {
+            "name": "send_dm",
+            "description": "Sends a direct message to a user who shares a server with the account (or already has a DM \
+                            with it), opening the DM if needed. Same rules as send_message; new DMs are limited further.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "user_id": id_arg("The user's id, from find_member or read_messages."),
+                    "content": { "type": "string", "minLength": 1, "maxLength": MAX_CONTENT },
+                },
+                "required": ["user_id", "content"],
+            },
+        },
     ])
 }
 
 fn known_tool(name: &str) -> bool {
     matches!(
         name,
-        "whoami" | "list_servers" | "list_channels" | "list_dms" | "read_messages"
+        "whoami"
+            | "list_servers"
+            | "list_channels"
+            | "list_dms"
+            | "read_messages"
+            | "find_member"
+            | "send_message"
+            | "send_dm"
     )
+}
+
+fn sends(tool: &str) -> bool {
+    matches!(tool, "send_message" | "send_dm")
 }
 
 // ---- rate limits ----
@@ -168,10 +226,14 @@ pub(crate) struct Bucket {
 
 impl Bucket {
     pub(crate) fn new(capacity: u32, per_minute: u32, now: Instant) -> Self {
+        Self::at_rate(capacity, f64::from(per_minute) / 60., now)
+    }
+
+    pub(crate) fn at_rate(capacity: u32, per_second: f64, now: Instant) -> Self {
         Self {
             capacity: f64::from(capacity),
             tokens: f64::from(capacity),
-            per_second: f64::from(per_minute) / 60.,
+            per_second,
             last: now,
         }
     }
@@ -211,6 +273,130 @@ impl Limits {
         }
         Ok(())
     }
+}
+
+// ---- sending ----
+
+/// Why a message is refused before anything is asked of the window.
+pub(crate) fn check_content(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("the message is empty".to_owned());
+    }
+    if content.chars().count() > MAX_CONTENT {
+        return Err(format!("the message is longer than {MAX_CONTENT} characters"));
+    }
+    let lower = content.to_lowercase();
+    if lower.contains("@everyone") || lower.contains("@here") {
+        return Err("@everyone and @here are not sent by agents".to_owned());
+    }
+    if content.contains("<@&") {
+        return Err("role mentions are not sent by agents".to_owned());
+    }
+    let mentions = content
+        .match_indices("<@")
+        .filter(|(at, _)| {
+            content[at + 2..]
+                .chars()
+                .next()
+                .is_some_and(|next| next == '!' || next.is_ascii_digit())
+        })
+        .count();
+    if mentions > MAX_MENTIONS {
+        return Err(format!("at most {MAX_MENTIONS} user mentions per message"));
+    }
+    Ok(())
+}
+
+/// What every connection shares, so reconnecting starts nothing over: the pace of sends, new DMs, the day's counts and
+/// the last message per destination.
+pub(crate) struct Sending {
+    sends: Bucket,
+    new_dms: Bucket,
+    day: chrono::NaiveDate,
+    sent_today: u32,
+    new_dms_today: u32,
+    last: std::collections::HashMap<String, (Instant, String)>,
+}
+
+impl Sending {
+    pub(crate) fn new(now: Instant, today: chrono::NaiveDate) -> Self {
+        Self {
+            sends: Bucket::new(2, 4, now),
+            new_dms: Bucket::at_rate(3, 3. / 3600., now),
+            day: today,
+            sent_today: 0,
+            new_dms_today: 0,
+            last: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Takes one send to `target` (`channel:<id>` or `user:<id>`), or says why not and, when waiting helps, for how long.
+    pub(crate) fn admit(
+        &mut self,
+        target: &str,
+        content: &str,
+        new_dm: bool,
+        now: Instant,
+        today: chrono::NaiveDate,
+    ) -> Result<(), (String, Option<f64>)> {
+        if today != self.day {
+            self.day = today;
+            self.sent_today = 0;
+            self.new_dms_today = 0;
+        }
+        if let Some((at, previous)) = self.last.get(target) {
+            let since = now.saturating_duration_since(*at);
+            if previous == content && since < REPEAT_WINDOW {
+                return Err(("the same message was just sent there".to_owned(), None));
+            }
+            if since < SAME_CHANNEL_GAP {
+                return Err((
+                    "rate_limited".to_owned(),
+                    Some((SAME_CHANNEL_GAP - since).as_secs_f64().ceil()),
+                ));
+            }
+        }
+        if self.sent_today >= SENDS_PER_DAY {
+            return Err((format!("the daily limit of {SENDS_PER_DAY} messages is reached"), None));
+        }
+        if new_dm && self.new_dms_today >= NEW_DMS_PER_DAY {
+            return Err((format!("the daily limit of {NEW_DMS_PER_DAY} new DMs is reached"), None));
+        }
+        // Both buckets are looked at before either is taken from.
+        let mut sends = self.sends.clone();
+        let mut new_dms = self.new_dms.clone();
+        sends
+            .take(now)
+            .map_err(|wait| ("rate_limited".to_owned(), Some(wait.as_secs_f64().ceil())))?;
+        if new_dm {
+            new_dms
+                .take(now)
+                .map_err(|wait| ("rate_limited".to_owned(), Some(wait.as_secs_f64().ceil())))?;
+        }
+        self.sends = sends;
+        self.new_dms = new_dms;
+        self.sent_today += 1;
+        self.new_dms_today += u32::from(new_dm);
+        self.last.insert(target.to_owned(), (now, content.to_owned()));
+        Ok(())
+    }
+}
+
+static SENDING: Mutex<Option<Sending>> = Mutex::new(None);
+
+fn admit_send(target: &str, content: &str, new_dm: bool) -> Result<(), (String, Option<f64>)> {
+    let now = Instant::now();
+    let today = chrono::Local::now().date_naive();
+    let mut sending = SENDING.lock().map_err(|_| ("busy".to_owned(), None))?;
+    sending
+        .get_or_insert_with(|| Sending::new(now, today))
+        .admit(target, content, new_dm, now, today)
+}
+
+/// How long the account shows typing before a message of `chars` characters goes: about 5 a second, 2 to 12 seconds,
+/// varied by `jitter` (0.8 to 1.2).
+pub(crate) fn typing_delay(chars: usize, jitter: f64) -> Duration {
+    Duration::from_secs_f64((chars as f64 / 5.).clamp(2., 12.) * jitter)
 }
 
 // ---- audit ----
@@ -496,7 +682,8 @@ async fn answer(
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "cordrust", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Cordrust is a Discord client. These tools read what it has loaded for the signed-in \
-                                 account. They are rate limited: wait for the retry_after a limited call gives.",
+                                 account and send messages as it, at a person's pace. They are rate limited: wait for \
+                                 the retry_after a limited call gives, and do not send unless the user asked for it.",
             }),
         ),
         "ping" => rpc_result(id, json!({})),
@@ -528,30 +715,66 @@ async fn call_tool(
             true,
         );
     }
-    let (reply, answer) = oneshot::channel();
-    let sent = window_or(updates).send(Update::Mcp(Call {
-        tool: tool.clone(),
-        args,
-        reply,
-    }));
-    let outcome = match sent {
-        Ok(()) => tokio::time::timeout(Duration::from_secs(10), answer)
-            .await
-            .map_err(|_| "Cordrust did not answer in time".to_owned())
-            .and_then(|answer| answer.map_err(|_| "Cordrust is closing".to_owned()))
-            .and_then(|result| result),
-        Err(_) => Err("Cordrust is closing".to_owned()),
+    let outcome = if sends(&tool) {
+        send_as_person(&tool, args, updates).await
+    } else {
+        ask(updates, &tool, args).await.map_err(|error| (error, None))
     };
     match outcome {
         Ok(value) => {
             record(&tool, "ok");
             tool_text(&value, false)
         }
-        Err(error) => {
+        Err((error, retry_after)) => {
             record(&tool, &format!("error: {error}"));
-            tool_text(&json!({ "error": error }), true)
+            let mut body = json!({ "error": error });
+            if let Some(seconds) = retry_after {
+                body["retry_after"] = json!(seconds);
+            }
+            tool_text(&body, true)
         }
     }
+}
+
+/// One step for the window (`Root::mcp_call`), waited for at most 10 seconds.
+async fn ask(updates: &UnboundedSender<Update>, tool: &str, args: Value) -> Result<Value, String> {
+    let (reply, answer) = oneshot::channel();
+    window_or(updates)
+        .send(Update::Mcp(Call {
+            tool: tool.to_owned(),
+            args,
+            reply,
+        }))
+        .map_err(|_| "Cordrust is closing".to_owned())?;
+    tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .map_err(|_| "Cordrust did not answer in time".to_owned())?
+        .map_err(|_| "Cordrust is closing".to_owned())?
+}
+
+/// A send as a person makes it: the window checks the destination (`__check`), the pace and the day's counts take it
+/// ([`admit_send`]), the account shows typing for about as long as typing the text takes (`__typing`, again every 8
+/// seconds), and the window sends it the way its composer does (`__send`).
+async fn send_as_person(tool: &str, args: Value, updates: &UnboundedSender<Update>) -> Result<Value, (String, Option<f64>)> {
+    let content = args["content"].as_str().unwrap_or_default().to_owned();
+    check_content(&content).map_err(|error| (error, None))?;
+    let mut step = args.clone();
+    step["tool"] = json!(tool);
+    let checked = ask(updates, "__check", step.clone()).await.map_err(|error| (error, None))?;
+    let target = checked["target"].as_str().unwrap_or_default().to_owned();
+    admit_send(&target, &content, checked["new_dm"].as_bool().unwrap_or(false))?;
+    let jitter = 0.8 + rand::random::<f64>() * 0.4;
+    let mut left = typing_delay(content.chars().count(), jitter);
+    let typing = checked["typing_channel"].clone();
+    while !left.is_zero() {
+        if !typing.is_null() {
+            let _ = ask(updates, "__typing", json!({ "channel_id": typing })).await;
+        }
+        let pause = left.min(Duration::from_secs(8));
+        tokio::time::sleep(pause).await;
+        left -= pause;
+    }
+    ask(updates, "__send", step).await.map_err(|error| (error, None))
 }
 
 // ---- bridge ----
@@ -635,7 +858,7 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect();
         assert!(names.iter().all(|name| known_tool(name)));
-        assert!(!known_tool("send_message"));
+        assert!(!known_tool("delete_message") && !known_tool("ban_member") && !known_tool("__send"));
         assert!(constant_eq("abc", "abc"));
         assert!(!constant_eq("abc", "abd"));
         assert!(!constant_eq("abc", "abcd"));
@@ -657,7 +880,7 @@ mod tests {
             assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
             let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
             let reply = answer(&list, &mut limits, &updates).await.unwrap();
-            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 5);
+            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 8);
         });
     }
 
@@ -709,5 +932,58 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert_eq!(serde_json::from_str::<Value>(text).unwrap()["tool"], "whoami");
         });
+    }
+
+    #[test]
+    fn messages_that_reach_everyone_or_many_people_are_refused() {
+        assert!(check_content("oi, tudo bem?").is_ok());
+        assert!(check_content("   ").is_err());
+        assert!(check_content(&"a".repeat(MAX_CONTENT + 1)).is_err());
+        assert!(check_content("bom dia @everyone").is_err());
+        assert!(check_content("@HERE olha").is_err());
+        assert!(check_content("<@&123> chamando o cargo").is_err());
+        assert!(check_content("<@1> <@!2> <@3>").is_ok());
+        assert!(check_content("<@1> <@!2> <@3> <@4>").is_err());
+        assert!(check_content("<@ não é menção").is_ok());
+    }
+
+    #[test]
+    fn sends_keep_a_person_s_pace_and_daily_limits() {
+        let start = Instant::now();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let mut sending = Sending::new(start, today);
+        assert!(sending.admit("channel:1", "oi", false, start, today).is_ok());
+        // The same channel: 5 seconds apart, and never the same text twice in 10 minutes.
+        let (error, wait) = sending.admit("channel:1", "outra", false, start, today).unwrap_err();
+        assert_eq!((error.as_str(), wait), ("rate_limited", Some(5.)));
+        let later = start + Duration::from_secs(30);
+        assert!(sending.admit("channel:1", "oi", false, later, today).unwrap_err().1.is_none());
+        // A burst of 2, then 4 a minute.
+        assert!(sending.admit("channel:2", "a", false, start, today).is_ok());
+        assert!(sending.admit("channel:3", "b", false, start, today).is_err());
+        // New DMs: 3 at once, then about one every 20 minutes.
+        let mut dms = Sending::new(start, today);
+        let mut at = start;
+        for user in 0..3 {
+            at += Duration::from_secs(20);
+            assert!(dms.admit(&format!("user:{user}"), "oi", true, at, today).is_ok());
+        }
+        at += Duration::from_secs(20);
+        let (_, wait) = dms.admit("user:9", "oi", true, at, today).unwrap_err();
+        assert!(wait.unwrap() > 60.);
+        // A new day starts the counts over.
+        let mut day = Sending::new(start, today);
+        day.sent_today = SENDS_PER_DAY;
+        assert!(day.admit("channel:5", "x", false, start, today).is_err());
+        let tomorrow = today.succ_opt().unwrap();
+        assert!(day.admit("channel:5", "x", false, start + Duration::from_secs(60), tomorrow).is_ok());
+    }
+
+    #[test]
+    fn typing_lasts_about_as_long_as_typing_the_text() {
+        assert_eq!(typing_delay(1, 1.), Duration::from_secs(2));
+        assert_eq!(typing_delay(30, 1.), Duration::from_secs(6));
+        assert_eq!(typing_delay(5000, 1.), Duration::from_secs(12));
+        assert!(typing_delay(30, 0.8) < typing_delay(30, 1.2));
     }
 }

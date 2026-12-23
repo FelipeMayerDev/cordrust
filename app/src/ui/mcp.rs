@@ -46,7 +46,11 @@ impl Root {
         } else if crate::plugins::passcode_lock::locked() {
             Err("Cordrust is locked".to_owned())
         } else {
-            self.mcp_answer(&call.tool, &call.args)
+            match call.tool.as_str() {
+                "__typing" => self.mcp_typing(&call.args),
+                "__send" => self.mcp_send(&call.args),
+                tool => self.mcp_answer(tool, &call.args),
+            }
         };
         let _ = call.reply.send(result);
         // The settings page lists the calls.
@@ -150,7 +154,152 @@ impl Root {
                     },
                 }))
             }
+            "find_member" => {
+                let server = id_arg(args, "server_id")?;
+                let query = args["query"].as_str().unwrap_or_default().trim().to_lowercase();
+                if query.is_empty() {
+                    return Err("query is empty".to_owned());
+                }
+                if !stores.guilds.iter().any(|guild| guild.id == server) {
+                    return Err("unknown server".to_owned());
+                }
+                let found: Vec<Value> = stores
+                    .members
+                    .of(server)
+                    .iter()
+                    .filter(|member| {
+                        [
+                            Some(member.user.username.as_str()),
+                            member.user.global_name.as_deref(),
+                            member.nick.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|name| name.to_lowercase().contains(&query))
+                    })
+                    .take(10)
+                    .map(|member| {
+                        json!({
+                            "id": id_text(member.user.id),
+                            "username": member.user.username,
+                            "name": member.user.global_name.as_deref().unwrap_or(&member.user.username),
+                            "nick": member.nick,
+                            "bot": member.user.bot,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "members": found,
+                    "note": if found.is_empty() {
+                        "No loaded member matches. Opening the server's member list in Cordrust loads more."
+                    } else {
+                        ""
+                    },
+                }))
+            }
+            "__check" => self.mcp_check(args),
             _ => Err("unknown tool".to_owned()),
+        }
+    }
+
+    /// Where a send goes and whether it may: `{target, typing_channel, new_dm}`. Nothing is sent.
+    fn mcp_check(&self, args: &Value) -> Result<Value, String> {
+        let stores = &self.stores;
+        let me = stores.current_user.as_ref().ok_or("not signed in")?.id;
+        match args["tool"].as_str() {
+            Some("send_message") => {
+                let channel = id_arg(args, "channel_id")?;
+                if stores.private_channels.iter().any(|dm| dm.id == channel) {
+                    if !crate::mcp::dms_allowed() {
+                        return Err("direct messages are not allowed in Settings > Cordrust > MCP".to_owned());
+                    }
+                } else {
+                    let permissions = stores.me().ok_or("not signed in")?;
+                    let allowed = stores.guilds.iter().any(|guild| {
+                        guild.channels.iter().any(|known| {
+                            known.id == channel
+                                && permissions::can_in_channel(
+                                    guild,
+                                    known,
+                                    permissions,
+                                    permissions::VIEW_CHANNEL | permissions::SEND_MESSAGES,
+                                )
+                        })
+                    });
+                    if !allowed {
+                        return Err("unknown channel, or one the account cannot send to".to_owned());
+                    }
+                }
+                if let Some((rate, bypass)) = self.slowmode_channel(channel)
+                    && self.slowmode.is_channel_on_cooldown(
+                        channel,
+                        dc_state::slowmode::Kind::SendMessage,
+                        rate,
+                        bypass,
+                    )
+                {
+                    return Err("the channel's slowmode is still running".to_owned());
+                }
+                Ok(json!({ "target": format!("channel:{channel}"), "typing_channel": id_text(channel), "new_dm": false }))
+            }
+            Some("send_dm") => {
+                if !crate::mcp::dms_allowed() {
+                    return Err("direct messages are not allowed in Settings > Cordrust > MCP".to_owned());
+                }
+                let user = id_arg(args, "user_id")?;
+                if user == me {
+                    return Err("that is the signed-in account".to_owned());
+                }
+                let existing = self.dm_channel_for_user(user);
+                let shares_server = stores
+                    .guilds
+                    .iter()
+                    .any(|guild| stores.members.get(guild.id, user).is_some());
+                if existing.is_none() && !shares_server {
+                    return Err(
+                        "no DM with this user, and no loaded server member: DMs go only to people who share a server"
+                            .to_owned(),
+                    );
+                }
+                if stores
+                    .guilds
+                    .iter()
+                    .find_map(|guild| stores.members.get(guild.id, user))
+                    .is_some_and(|member| member.user.bot)
+                {
+                    return Err("agents do not DM bots".to_owned());
+                }
+                Ok(json!({
+                    "target": format!("user:{user}"),
+                    "typing_channel": existing.map(id_text),
+                    "new_dm": existing.is_none(),
+                }))
+            }
+            _ => Err("not a send".to_owned()),
+        }
+    }
+
+    fn mcp_typing(&mut self, args: &Value) -> Result<Value, String> {
+        let channel = id_arg(args, "channel_id")?;
+        let _ = self.requests.send(crate::net::Request::Typing { channel });
+        Ok(json!({}))
+    }
+
+    /// The send itself, checked again (the destination may have changed while typing), the way the composer sends.
+    fn mcp_send(&mut self, args: &Value) -> Result<Value, String> {
+        let checked = self.mcp_check(args)?;
+        let content = args["content"].as_str().unwrap_or_default().to_owned();
+        match args["tool"].as_str() {
+            Some("send_dm") => {
+                let user = id_arg(args, "user_id")?;
+                self.send_person_dm(user, content, false);
+                Ok(json!({ "status": if checked["new_dm"] == true { "opening the DM and sending" } else { "sent" } }))
+            }
+            _ => {
+                let channel = id_arg(args, "channel_id")?;
+                self.start_local_text(channel, content);
+                Ok(json!({ "status": "sent" }))
+            }
         }
     }
 
