@@ -288,7 +288,7 @@ pub(crate) fn updater_view_for(
     }
 }
 
-fn heading(text: &'static str) -> AnyElement {
+pub(super) fn heading(text: &'static str) -> AnyElement {
     div()
         .pb(px(20.))
         .text_size(px(24.))
@@ -308,7 +308,7 @@ fn label(text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
-fn subtle(text: impl Into<SharedString>) -> gpui::Div {
+pub(super) fn subtle(text: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_size(px(14.))
         .line_height(px(18.))
@@ -317,7 +317,7 @@ fn subtle(text: impl Into<SharedString>) -> gpui::Div {
 }
 
 /// A row: label and description on the left, the controls at the end, wrapping cleanly on narrow widths.
-fn row(
+pub(super) fn row(
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     controls: Vec<AnyElement>,

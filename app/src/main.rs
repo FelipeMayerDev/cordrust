@@ -30,6 +30,7 @@ mod lottie;
 mod markup_preview;
 mod mem_report;
 mod mem_size;
+mod mcp;
 mod memory_pressure;
 mod mp4_info;
 mod net;
@@ -647,6 +648,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
+    // An agent's `cordrust --mcp`: only the bridge to the running app, and nothing else on stdout.
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        return mcp::bridge();
+    }
     start_trace::init();
     latency::init();
     heap_trim::start();

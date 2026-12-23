@@ -28,6 +28,7 @@ pub(in crate::ui) mod gift_redeem;
 mod keybinds;
 mod languages;
 mod model;
+mod mcp;
 mod mods;
 pub(in crate::ui) mod nitro_mgmt;
 pub(super) mod nitro_page;
@@ -118,6 +119,8 @@ pub(super) enum Page {
     Gravecord,
     Plugins,
     Themes,
+    /// Not in gravecord: Cordrust's MCP server (`mcp.rs`).
+    Mcp,
 }
 
 /// Every page that is drawn from the generated rows.
@@ -155,6 +158,7 @@ impl Entry {
     const fn nav_id(&self) -> &'static str {
         match self.page {
             Page::Themes => "themes",
+            Page::Mcp => "mcp",
             _ => self.icon,
         }
     }
@@ -263,6 +267,7 @@ const GRAVECORD_SECTION: (Option<&str>, &[Entry]) = (
         entry(Page::Gravecord, "Cordrust", "gravecord"),
         entry(Page::Plugins, "Plugins", "plugins"),
         entry(Page::Themes, "Themes", "appearance"),
+        entry(Page::Mcp, "MCP", "connected_apps"),
     ],
 );
 
@@ -3011,6 +3016,7 @@ impl Root {
                     _ => unreachable!(),
                 },
                 Page::Themes => self.themes_page(panel_width, cx),
+                Page::Mcp => self.mcp_page(cx),
                 page => {
                     let mut els: Vec<AnyElement> = pages::nodes(page)
                         .iter()
@@ -3924,8 +3930,8 @@ mod scroll_tests {
         assert_eq!(GRAVECORD_SECTION.0, Some("Cordrust"));
         let labels: Vec<&str> = GRAVECORD_SECTION.1.iter().map(|e| e.label).collect();
         let pages: Vec<Page> = GRAVECORD_SECTION.1.iter().map(|e| e.page).collect();
-        assert_eq!(labels, vec!["Cordrust", "Plugins", "Themes"]);
-        assert_eq!(pages, vec![Page::Gravecord, Page::Plugins, Page::Themes]);
+        assert_eq!(labels, vec!["Cordrust", "Plugins", "Themes", "MCP"]);
+        assert_eq!(pages, vec![Page::Gravecord, Page::Plugins, Page::Themes, Page::Mcp]);
     }
 }
 

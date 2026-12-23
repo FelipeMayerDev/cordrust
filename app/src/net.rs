@@ -54,6 +54,10 @@ pub enum Update {
     OverlayFocus(dc_overlay::decision::Watch),
     NotificationClicked(u64),
     Tray(crate::tray::Action),
+    /// Not in gravecord: a tool call of Cordrust's MCP server (`mcp.rs`), answered from the stores.
+    Mcp(crate::mcp::Call),
+    /// An MCP agent connected (true) or left.
+    McpConnection(bool),
     /// The updater's state changed (`updater::state`): the title bar button follows it.
     Updater,
     SpotifySocket {

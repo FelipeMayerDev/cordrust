@@ -201,6 +201,7 @@ pub mod login;
 mod logout;
 mod lottie_icon;
 mod mark_read;
+mod mcp;
 mod member_actions;
 mod message_header;
 mod message_kinds;
@@ -3056,6 +3057,8 @@ impl Root {
         last_channel::stop_recording();
         // The background updater reaches this session's window through the same channel as the tray.
         crate::updater::attach(updates.clone());
+        // Not in gravecord: Cordrust's MCP server, which listens only while Settings > Cordrust > MCP is on.
+        crate::mcp::start(updates.clone());
         let voice = settings::VoiceState::restore();
         let mut setting_choices = voice.choices();
         setting_choices.extend(settings::prefs::restore());
@@ -4136,6 +4139,8 @@ impl Root {
                 if self.plugin_notification_clicked(channel, cx) => {}
             Update::NotificationClicked(channel) => self.open_notification_channel(channel, cx),
             Update::Tray(action) => self.tray_action(action, cx),
+            Update::Mcp(call) => self.mcp_call(call, cx),
+            Update::McpConnection(connected) => self.mcp_connection(connected, cx),
             Update::Updater => cx.notify(),
             // Not in the pinned client: what became of FockyTV's live of a Go Live of ours.
             Update::PluginFockyTv(notice) => self.plugin_fockytv_notify(*notice, cx),
