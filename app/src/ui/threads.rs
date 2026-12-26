@@ -1681,7 +1681,7 @@ impl Root {
             deferred(
                 div()
                     .absolute()
-                    .top(px(81.))
+                    .top(px(super::top_bar_height() + super::channel_header_height()))
                     .left(px(left))
                     .child(super::keyboard::outside(
                         popout,

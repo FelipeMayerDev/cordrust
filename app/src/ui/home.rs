@@ -371,7 +371,7 @@ impl Root {
         let custom = crate::branding::home_picture();
         let glyph: AnyElement = match custom.clone().or_else(|| self.rail_app_icon()) {
             Some(picture) if custom.is_some() => img(picture)
-                .size(px(40.))
+                .size(px(crate::ui::rail_folders::avatar()))
                 .rounded(px(rail_icon_radius))
                 .flex_none()
                 .into_any_element(),
@@ -380,7 +380,7 @@ impl Root {
                 img(move |window: &mut gpui::Window, cx: &mut gpui::App| {
                     window.use_asset::<RailIcon>(&source, cx).flatten().map(Ok)
                 })
-                .size(px(40.))
+                .size(px(crate::ui::rail_folders::avatar()))
                 .rounded(px(rail_icon_radius))
                 .flex_none()
                 .into_any_element()
@@ -431,7 +431,7 @@ impl Root {
                         self.guild.is_none(),
                         cx,
                     )
-                    .size(px(40.))
+                    .size(px(crate::ui::rail_folders::avatar()))
                     .rounded(px(rail_icon_radius))
                     .relative()
                     .bg(background)
@@ -440,7 +440,7 @@ impl Root {
                             .absolute()
                             .top_0()
                             .left_0()
-                            .size(px(40.))
+                            .size(px(crate::ui::rail_folders::avatar()))
                             .rounded(px(rail_icon_radius))
                     }))
                     .flex()
@@ -1658,20 +1658,16 @@ impl Root {
                     .child(self.dm_scroll.bar_with_bottom(20.)),
             )
             .when(super::theme_layout().is_none(), |list| {
-                list.child(
-                    div()
-                        .flex_none()
-                        .h((self.user_panel_height.unwrap_or(px(58.)) - px(8.)).max(px(0.))),
-                )
-                .children(super::settings::client_theme::active().is_none().then(|| {
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right(px(1.))
-                        .bottom_0()
-                        .h(px(8.))
-                        .bg(color("--background-base-lowest"))
-                }))
+                list.child(div().flex_none().h(self.user_panel_cover()))
+                    .children(super::settings::client_theme::active().is_none().then(|| {
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right(px(1.))
+                            .bottom_0()
+                            .h(px(8.))
+                            .bg(color("--background-base-lowest"))
+                    }))
             })
     }
 

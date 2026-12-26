@@ -612,7 +612,7 @@ impl Root {
             let titlebar_h = if super::collapsible_ui::title_bar_collapsed() {
                 0.
             } else {
-                32.
+                crate::ui::top_bar_height()
             };
             let panel_h = if super::collapsible_ui::user_area_detached() {
                 0.

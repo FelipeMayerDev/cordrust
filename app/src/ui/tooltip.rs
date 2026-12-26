@@ -235,6 +235,7 @@ impl Tip {
             side: match super::horizontal_rail() {
                 Some(list) if list.bottom => Side::Top,
                 Some(_) => Side::Bottom,
+                None if super::rail_place::place() == super::rail_place::Place::Right => Side::Left,
                 None => Side::Right,
             },
             spacing: 12.,

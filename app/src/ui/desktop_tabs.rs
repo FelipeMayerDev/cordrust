@@ -1028,7 +1028,8 @@ impl Root {
         div()
             .flex_1()
             .min_w(px(0.))
-            .pl(px(66.))
+            // In a row of their own nothing is before the tabs.
+            .pl(px(if self.tabs_row_height() > 0. { 8. } else { 66. }))
             .pr(px(28.))
             .flex()
             .items_center()

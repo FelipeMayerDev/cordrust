@@ -325,11 +325,11 @@ impl super::Root {
             }
             return None;
         };
-        let pixels = (40. * scale).round() as u32;
+        let pixels = (super::rail_folders::avatar() * scale).round() as u32;
         Some(
             div()
                 .relative()
-                .size(px(40.))
+                .size(px(super::rail_folders::avatar()))
                 .child(self.gif_art_pixels(
                     &key,
                     image,

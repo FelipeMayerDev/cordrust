@@ -26,7 +26,7 @@ impl Root {
         let tile = div()
             .id("server-search-tile")
             .flex_none()
-            .size(px(40.))
+            .size(px(crate::ui::rail_folders::avatar()))
             .rounded(px(12.))
             .bg(color("--background-mod-subtle"))
             .hover(|style| style.bg(color("--background-brand")))

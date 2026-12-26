@@ -41,7 +41,7 @@ pub(in crate::ui) mod phone_countries;
 pub(super) mod prefs;
 mod preview;
 mod privacy;
-mod render;
+pub(in crate::ui) mod render;
 mod scroll_spring;
 pub(super) mod search;
 mod search_terms;
@@ -3122,7 +3122,8 @@ impl Root {
             };
             if page == Page::Appearance {
                 body.insert(0, self.icon_set_picker(cx));
-                body.insert(1, self.desktop_tabs_switch(cx));
+                body.insert(1, self.rail_place_picker(cx));
+                body.insert(2, self.desktop_tabs_switch(cx));
             }
             let drag_spring = content_spring.clone();
             let abort_content: Rc<dyn Fn()> = Rc::new(move || drag_spring.borrow_mut().abort());

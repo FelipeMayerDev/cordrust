@@ -826,7 +826,11 @@ impl Root {
             .top_0()
             .left_0()
             .w_full()
-            .h(px(32.))
+            .h(px(if super::rail_place::in_title_bar() {
+                super::top_bar_height()
+            } else {
+                32.
+            }))
             .flex()
             .justify_end()
             .when(mode == SystemBar::Drag, |bar| {

@@ -620,7 +620,9 @@ pub(crate) fn style_of(kind: Kind) -> StyleRefinement {
 /// Width-aware layout style for the server rail region (varies with UI density: 64 / 72 / 80).
 pub(crate) fn style_of_rail(rail_width: f32) -> StyleRefinement {
     let style = StyleRefinement::default();
-    if super::horizontal_rail().is_some() {
+    if super::rail_place::in_title_bar() {
+        style.flex_1().min_w(px(0.)).h(px(rail_width))
+    } else if super::horizontal_rail().is_some() {
         style.flex_none().w_full().h(px(rail_width))
     } else {
         style.flex_none().w(px(rail_width)).h_full()

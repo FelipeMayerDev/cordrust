@@ -1329,9 +1329,9 @@ impl Root {
         let title_h = if crate::ui::plugin_hooks::collapsible_ui::title_bar_collapsed() {
             0.
         } else {
-            32.
+            crate::ui::top_bar_height()
         };
-        let rail_w = Self::side_rail_width();
+        let rail_w = Self::left_rail_width();
         let side_w = if crate::ui::plugin_hooks::collapsible_ui::channel_list_collapsed() {
             0.
         } else {

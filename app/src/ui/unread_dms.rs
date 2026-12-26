@@ -1124,7 +1124,7 @@ impl Root {
                 );
             return div()
                 .flex_none()
-                .size(px(40.))
+                .size(px(crate::ui::rail_folders::avatar()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1145,19 +1145,21 @@ impl Root {
             {
                 return Some(
                     img(render_img)
-                        .size(px(40.))
+                        .size(px(crate::ui::rail_folders::avatar()))
                         .rounded_full()
                         .into_any_element(),
                 );
             }
-            self.images
-                .get(&key)
-                .cloned()
-                .map(|image| img(image).size(px(40.)).rounded_full().into_any_element())
+            self.images.get(&key).cloned().map(|image| {
+                img(image)
+                    .size(px(crate::ui::rail_folders::avatar()))
+                    .rounded_full()
+                    .into_any_element()
+            })
         });
         div()
             .flex_none()
-            .size(px(40.))
+            .size(px(crate::ui::rail_folders::avatar()))
             .flex()
             .items_center()
             .justify_center()
@@ -1232,7 +1234,7 @@ impl Root {
                 let tile = div()
                     .when(probe, |tile| tile.parity("dm-rail-tile"))
                     .id(SharedString::from(format!("rail-dm-{id}")))
-                    .size(px(40.))
+                    .size(px(crate::ui::rail_folders::avatar()))
                     .rounded_full()
                     .when_some(tile_bg, |tile, bg| tile.bg(color(bg)))
                     .overflow_hidden()
@@ -1270,7 +1272,8 @@ impl Root {
                     .flex_none()
                     .map(|row| {
                         if super::horizontal_rail().is_some() {
-                            row.w(px(40. * pose.height)).h(px(40.))
+                            row.w(px(super::rail_folders::avatar() * pose.height))
+                                .h(px(super::rail_folders::avatar()))
                         } else {
                             row.w(px(self.rail_width())).h(px(40. * pose.height))
                         }
@@ -1297,7 +1300,7 @@ impl Root {
                         div()
                             .absolute()
                             .left(px(if super::horizontal_rail().is_some() {
-                                22.
+                                super::rail_folders::avatar() - 18.
                             } else {
                                 self.ui_density().rail_padding() + 22.
                             }))

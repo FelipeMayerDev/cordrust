@@ -433,7 +433,7 @@ impl Root {
         } else if self.message_requests_active() && self.channel.is_some() {
             self.viewport.0 - self.mr_panel_width(self.viewport.0)
         } else {
-            self.combined_sidebar_width()
+            self.page_left()
         }
     }
 

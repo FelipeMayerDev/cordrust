@@ -347,7 +347,7 @@ impl Root {
                     super::tooltip::Tip::rail(super::tooltip::Body::Heading("Discover".into())),
                     div()
                         .flex_none()
-                        .size(px(40.))
+                        .size(px(crate::ui::rail_folders::avatar()))
                         .rounded(px(super::theme_radii().rail_icon_or(12.)))
                         .bg(color(if selected {
                             "--background-brand"

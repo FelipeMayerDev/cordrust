@@ -193,17 +193,37 @@ impl Root {
         })
     }
 
+    /// How far the rail can scroll and has, along the way its servers go.
+    pub(super) fn rail_scrolled(&self) -> (f32, f32) {
+        let (max, offset) = (self.rail_scroll.max_offset(), self.rail_scroll.offset());
+        let (max, offset) = if super::horizontal_rail().is_some() {
+            (max.x, offset.x)
+        } else {
+            (max.y, offset.y)
+        };
+        let max = f32::from(max).max(0.);
+        (max, (-f32::from(offset)).clamp(0., max))
+    }
+
+    fn scroll_rail_to(&self, to: f32) {
+        let offset = self.rail_scroll.offset();
+        self.rail_scroll
+            .set_offset(if super::horizontal_rail().is_some() {
+                gpui::point(px(-to), offset.y)
+            } else {
+                gpui::point(offset.x, px(-to))
+            });
+    }
+
     /// Advances the rail click-jump spring (`ScrollSpring`, module `354730`) when active.
     pub(super) fn step_rail_scroll_spring(&self) {
         let mut spring = self.rail_scroll_spring.borrow_mut();
         if !spring.is_animating() {
             return;
         }
-        let max = f32::from(self.rail_scroll.max_offset().y).max(0.);
+        let (max, _) = self.rail_scrolled();
         if let Some(position) = spring.frame(motion::now()) {
-            let clamped = (position as f32).clamp(0., max);
-            self.rail_scroll
-                .set_offset(gpui::point(self.rail_scroll.offset().x, px(-clamped)));
+            self.scroll_rail_to((position as f32).clamp(0., max));
         }
         if spring.is_animating() {
             motion::keep_animating();
@@ -213,13 +233,11 @@ impl Root {
     /// Scrolls the server rail to `target` (module `396655` `handleJumpToGuild` -> `scrollToGuild`,
     /// animated with module `354730`'s spring, or snapped under reduced motion / unfocused window).
     fn jump_rail_to(&mut self, target: f32, cx: &mut Context<Self>) {
-        let max = f32::from(self.rail_scroll.max_offset().y).max(0.);
+        let (max, current) = self.rail_scrolled();
         let to = target.clamp(0., max);
-        let current = (-f32::from(self.rail_scroll.offset().y)).clamp(0., max);
         if (to - current).abs() <= 0.5 || motion::reduced() || !motion::window_active() {
             self.rail_scroll_spring.borrow_mut().abort();
-            self.rail_scroll
-                .set_offset(gpui::point(self.rail_scroll.offset().x, px(-to)));
+            self.scroll_rail_to(to);
         } else {
             self.rail_scroll_spring
                 .borrow_mut()
@@ -253,18 +271,35 @@ impl Root {
         )?;
         let jump_to = frame.data.target;
         let offset_y = frame.offset_y;
+        let row = super::horizontal_rail().is_some();
         Some(
             div()
                 .absolute()
-                .left_0()
-                .right_0()
-                .w(px(density.rail_width()))
                 .overflow_hidden()
-                .px(px(8.))
-                .pt(px(8.))
-                .when(top, |indicator| indicator.top_0().pb(px(8.)))
-                .when(!top, |indicator| {
-                    indicator.bottom_0().pb(px(density.space_xs() + BOTTOM_INSET))
+                .map(|indicator| {
+                    if row {
+                        // At the ends of a row: before the first server in view and after the last.
+                        return indicator
+                            .top_0()
+                            .h_full()
+                            .w(px(56.))
+                            .flex()
+                            .items_center()
+                            .when(top, |indicator| indicator.left_0())
+                            .when(!top, |indicator| indicator.right_0());
+                    }
+                    indicator
+                        .left_0()
+                        .right_0()
+                        .w(px(density.rail_width()))
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .when(top, |indicator| indicator.top_0().pb(px(8.)))
+                        .when(!top, |indicator| {
+                            indicator
+                                .bottom_0()
+                                .pb(px(density.space_xs() + BOTTOM_INSET))
+                        })
                 })
                 .child(
                     div()
@@ -272,7 +307,8 @@ impl Root {
                         .debug_selector(move || id.to_owned())
                         .block_mouse_except_scroll()
                         .relative()
-                        .top(px(offset_y))
+                        .when(!row, |pill| pill.top(px(offset_y)))
+                        .when(row, |pill| pill.left(px(offset_y)))
                         .w_full()
                         .h(px(24.))
                         .rounded(px(12.))
@@ -289,7 +325,12 @@ impl Root {
                         .font_weight(FontWeight(600.))
                         .text_color(color("--text-overlay-light"))
                         .active(move |style| {
-                            style.top(px(offset_y + 1.)).bg(color("--red-430"))
+                            let style = style.bg(color("--red-430"));
+                            if row {
+                                style.top(px(1.))
+                            } else {
+                                style.top(px(offset_y + 1.))
+                            }
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();

@@ -1077,7 +1077,7 @@ impl Root {
                             selected,
                             cx,
                         )
-                        .size(px(40.))
+                        .size(px(crate::ui::rail_folders::avatar()))
                         .rounded(px(12.))
                         .bg(motion::rail::tile_background(
                             row_key,
@@ -1369,11 +1369,7 @@ impl Root {
                     .children(rows)
                     .child(div().flex_none().h(px(16.))),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .h(self.user_panel_height.unwrap_or(px(58.)) - px(8.)),
-            )
+            .child(div().flex_none().h(self.user_panel_cover()))
             .child(
                 div()
                     .absolute()

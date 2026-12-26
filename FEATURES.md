@@ -103,6 +103,20 @@ Viewers of your Go Live can ask to play with a virtual gamepad, and the host gra
 | Logins saved by the fork's old Secret Service backend still read | `legacy_attributes` in `crates/dc-auth/src/credentials/linux.rs` |
 | Wayland: the window's own controls (close, minimize, maximize) handled on press | our hunk in `patches/gpui.patch` (`hit_test_window_control` in `gpui_linux/src/linux/wayland/window.rs`) |
 
+## Server list position
+
+Settings > Appearance > Server list position: left (Discord's), top, right or bottom, kept in `server-list-position`.
+On top the servers are part of the title bar (48px, 32px icons; desktop tabs get a row of their own); at the bottom
+they share their row with the user panel. A theme that lays out the window itself keeps its title bar and user panel,
+and gets the servers as a row of their own.
+
+| Ours | Where |
+|---|---|
+| The setting, its picker and the two questions the layout asks (`in_title_bar`, `beside_user_panel`) | `app/src/ui/rail_place.rs`, `Page::Appearance` in `ui/settings.rs` |
+| Geometry, on top of upstream's horizontal list for themes: Home, Add a Server and Discover stay put and only the servers scroll | `horizontal_rail`, `top_bar_height`, `themed_rail_width`, `rail_inset`, `page_left`, `user_panel_cover`, `tabs_row_height`, `titlebar` and `rail` in `ui.rs`; `main_row` in `ui/settings/voice/extra.rs`; `style_of_rail` in `ui/regions.rs` |
+| Tile size (`avatar()`, `folder_side()` instead of 40 and 48), the pill, tooltips and "NEW" mentions on every side. New rail tiles from upstream must use `rail_folders::avatar()` | `ui/rail_folders.rs`, `ui/motion/rail.rs`, `ui/tooltip.rs`, `ui/rail_mentions.rs`, `ui/unread_dms.rs` |
+| Popouts placed from the page's left edge use `page_left()`, not `combined_sidebar_width()` | `composer_plus.rs`, `soundboard.rs`, `voice_view.rs`, `guild_guide.rs` |
+
 ## MCP (AI agents)
 
 Off by default. Settings > Cordrust > MCP (below Themes) turns it on and warns that automating the account can get it

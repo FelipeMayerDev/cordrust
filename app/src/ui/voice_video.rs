@@ -3826,6 +3826,7 @@ mod tests {
         let tracker = Tracker::new(key, role, me, "session".into(), Instant::now());
         Live {
             generation,
+            local: false,
             last: tracker.current(),
             tracker,
             controls: StreamControls::new(),

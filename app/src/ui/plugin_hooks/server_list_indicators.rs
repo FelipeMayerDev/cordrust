@@ -71,7 +71,7 @@ impl Root {
         let tile = div()
             .id("server-list-indicators")
             .flex_none()
-            .size(px(40.))
+            .size(px(crate::ui::rail_folders::avatar()))
             .rounded(px(12.))
             .bg(color("--background-mod-subtle"))
             .rule(super::super::motion::Rule::CircleIconButton)

@@ -5576,7 +5576,7 @@ impl Root {
         let btn = div()
             .id("checkpoint-intro-rail-tile")
             .relative()
-            .size(px(40.))
+            .size(px(crate::ui::rail_folders::avatar()))
             .rounded_full()
             .overflow_hidden()
             .bg(rgba(CYAN_PRIMARY))

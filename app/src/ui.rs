@@ -223,6 +223,7 @@ mod elsewhere;
 mod presence;
 mod provider_player;
 mod rail_mentions;
+mod rail_place;
 mod role_dot;
 pub(crate) mod role_gradient;
 mod role_popout;
@@ -1452,6 +1453,9 @@ pub(crate) fn theme_layout() -> Option<dc_themes::ThemeLayout> {
 /// The title bar's height and its window buttons' size: `--custom-app-top-bar-height`, 32px in module 419070 unless a
 /// theme sets it.
 pub(crate) fn top_bar_height() -> f32 {
+    if rail_place::in_title_bar() {
+        return rail_place::TITLE_BAR;
+    }
     if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
         || settings::client_theme::active().is_some()
     {
@@ -1487,16 +1491,38 @@ pub(crate) fn theme_radius(stock: f32) -> f32 {
     theme_radii().corner(stock)
 }
 
+fn theme_overrides_suspended() -> bool {
+    THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Theme geometry is independent of whether the optional floating panel styles are active.
 fn horizontal_rail() -> Option<dc_themes::layout::HorizontalServerList> {
-    if THEME_OVERRIDES_SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) {
+    if theme_overrides_suspended() {
         return None;
+    }
+    // Not in the official client: the user's own choice comes before a theme's.
+    let bottom = match rail_place::place() {
+        rail_place::Place::Top => Some(false),
+        rail_place::Place::Bottom => Some(true),
+        rail_place::Place::Right => return None,
+        rail_place::Place::Left => None,
+    };
+    if let Some(bottom) = bottom {
+        return Some(dc_themes::layout::HorizontalServerList {
+            bottom,
+            reversed: false,
+            alignment: dc_themes::layout::RailAlignment::Start,
+            padding: 0.,
+        });
     }
     crate::themes::horizontal_server_list(theme())
 }
 
 /// Effective server rail column width: the theme's `--custom-guild-list-width` when set, else the UI density's.
 pub(in crate::ui) fn themed_rail_width() -> f32 {
+    if rail_place::in_title_bar() {
+        return rail_place::TITLE_BAR;
+    }
     theme_layout()
         .and_then(|layout| layout.shell.rail_width)
         .unwrap_or_else(|| current_density().rail_width())
@@ -1505,6 +1531,7 @@ pub(in crate::ui) fn themed_rail_width() -> f32 {
 /// Space occupied by a horizontal rail in the row above or below the sidebar.
 fn rail_inset(bottom: bool) -> f32 {
     if plugin_hooks::collapsible_ui::guild_bar_collapsed()
+        || rail_place::in_title_bar()
         || horizontal_rail().is_none_or(|rail| rail.bottom != bottom)
     {
         return 0.;
@@ -3776,7 +3803,10 @@ impl Root {
             header_popout: None,
             voice_hover: Default::default(),
             hover_popout: Default::default(),
-            desktop_tabs_enabled: desktop_tabs::preference(),
+            desktop_tabs_enabled: {
+                rail_place::load();
+                desktop_tabs::preference()
+            },
             channel_tabs: desktop_tabs::ChannelTabsState::default(),
             lurker_popout: None,
             copied_code: HashSet::new(),
@@ -3838,6 +3868,47 @@ impl Root {
         }
     }
 
+    /// The part of [`Self::side_rail_width`] left of the channels: none of it with the servers on the right.
+    pub(in crate::ui) fn left_rail_width() -> f32 {
+        if rail_place::place() == rail_place::Place::Right {
+            0.
+        } else {
+            Self::side_rail_width()
+        }
+    }
+
+    pub(in crate::ui) fn right_rail_width() -> f32 {
+        Self::side_rail_width() - Self::left_rail_width()
+    }
+
+    /// Where the page starts: past the navigation on its left.
+    pub(in crate::ui) fn page_left(&self) -> f32 {
+        self.combined_sidebar_width() - Self::right_rail_width()
+    }
+
+    /// What the user panel covers of a sidebar's list, less the 8px the list ends with. Beside the servers it stands
+    /// below the sidebar, and only a panel taller than their row (a call) reaches over the list.
+    pub(in crate::ui) fn user_panel_cover(&self) -> Pixels {
+        let below = if rail_place::beside_user_panel() {
+            themed_rail_width()
+        } else {
+            0.
+        };
+        (self.user_panel_height.unwrap_or(px(58.)) - px(8. + below)).max(px(0.))
+    }
+
+    /// The desktop tabs' own row, under a title bar the servers are in.
+    pub(in crate::ui) fn tabs_row_height(&self) -> f32 {
+        if rail_place::in_title_bar()
+            && self.desktop_tabs_enabled
+            && self.channel_tabs.tabs.len() > 1
+        {
+            32.
+        } else {
+            0.
+        }
+    }
+
     /// Navigation actually drawn alongside the page. The persisted resize
     /// value covers the normal rail and channels, never a folder flyout.
     pub(crate) fn combined_sidebar_width(&self) -> f32 {
@@ -3855,7 +3926,7 @@ impl Root {
     }
 
     pub(in crate::ui) fn user_panel_width(&self) -> f32 {
-        (self.combined_sidebar_width() - self.ui_density().panels_spacing() * 2.).max(180.)
+        (self.page_left() - self.ui_density().panels_spacing() * 2.).max(180.)
     }
 
     /// Width the gaps of a floating-panel theme take from the page: before the server list, after it and after the
@@ -3953,7 +4024,7 @@ impl Root {
         let title_h = if plugin_hooks::collapsible_ui::title_bar_collapsed() {
             0.
         } else {
-            self.chat_title_gap().unwrap_or_else(top_bar_height)
+            self.chat_title_gap().unwrap_or_else(top_bar_height) + self.tabs_row_height()
         };
         let dev_h = plugin_hooks::discord_dev_banner::banner_lines().map_or(0., |lines| {
             8. + lines.len() as f32 * 16. + lines.len().saturating_sub(1) as f32 * 2.
@@ -4002,11 +4073,11 @@ impl Root {
 
     fn sidebar_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dragging = self.sidebar_resizing.is_some();
-        let rail_w = Self::side_rail_width();
+        let rail_w = Self::left_rail_width();
         let top_h = if plugin_hooks::collapsible_ui::title_bar_collapsed() {
             0.
         } else {
-            self.chat_title_gap().unwrap_or_else(top_bar_height)
+            self.chat_title_gap().unwrap_or_else(top_bar_height) + self.tabs_row_height()
         };
         div()
             .id("sidebar-resize-handle")
@@ -11372,7 +11443,9 @@ impl Root {
             && (self.channel_tabs.tabs.len() > 1
                 || (!hidden && !self.channel_tabs.tabs.is_empty()));
         let left = layout.shell.title_position == TitlePosition::Left && !tabs;
-        div()
+        let servers = rail_place::in_title_bar();
+        let tabs_row = self.tabs_row_height();
+        let bar = div()
             .parity("titlebar")
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .relative()
@@ -11388,11 +11461,34 @@ impl Root {
                 bar.child(self.history_button(true, cx))
                     .child(self.history_button(false, cx))
             })
-            .when(!tabs && !hidden, |bar| {
+            .when(servers, |bar| {
+                bar.child(div().flex_none().w(px(self.rail_width())))
+                    .child(self.regions.place(
+                        regions::Kind::Rail,
+                        regions::style_of_rail(themed_rail_width()),
+                    ))
+            })
+            .when(!tabs && !hidden && !servers, |bar| {
                 bar.child(self.titlebar_label(left, layout.shell.subtle_title, layout.gap))
             })
-            .when(tabs, |bar| bar.child(self.desktop_tab_strip(cx)))
-            .child(self.titlebar_actions(false, cx))
+            .when(tabs && !servers, |bar| {
+                bar.child(self.desktop_tab_strip(cx))
+            })
+            .child(self.titlebar_actions(false, cx));
+        if tabs_row <= 0. {
+            return bar;
+        }
+        div().flex().flex_col().w_full().child(bar).child(
+            div()
+                .flex_none()
+                .h(px(tabs_row))
+                .w_full()
+                .when_some(theme_title_bar_bg(), |row, fill| row.bg(fill))
+                .flex()
+                .items_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(self.desktop_tab_strip(cx)),
+        )
     }
 
     pub(super) fn titlebar_actions(&self, embedded: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11607,7 +11703,7 @@ impl Root {
                     cx.stop_propagation();
                 }),
             )
-            .size(px(40.))
+            .size(px(rail_folders::avatar()))
             .rounded(px(rail_icon_radius))
             .overflow_hidden()
             .flex()
@@ -11630,7 +11726,11 @@ impl Root {
         let tile = self.group_stop(tile, "rail", keyboard::Nav::List, &row_key, selected, cx);
         let tile = match (live, image) {
             (Some(live), _) => tile.child(live),
-            (None, Some(image)) => tile.child(img(image).size(px(40.)).rounded(px(rail_icon_radius))),
+            (None, Some(image)) => tile.child(
+                img(image)
+                    .size(px(rail_folders::avatar()))
+                    .rounded(px(rail_icon_radius)),
+            ),
             (None, None) => {
                 let acronym = guild.acronym();
                 // `A` of module 67811 (the guild bar's acronym tile): font size by length, `A[length - 1]`,
@@ -11640,7 +11740,8 @@ impl Root {
                     .chars()
                     .count()
                     .saturating_sub(1)
-                    .min(SIZES.len() - 1)];
+                    .min(SIZES.len() - 1)]
+                    * (rail_folders::avatar() / 40.);
                 tile
                     // `childWrapper_JJ-hgR`: brand coloured while hovered or selected, over .15s.
                     .bg(motion::rail::tile_background(
@@ -11690,15 +11791,13 @@ impl Root {
         self.step_rail_scroll_spring();
         let density = self.ui_density();
         let layout = theme_layout();
-        let rail_w = layout
-            .and_then(|l| l.shell.rail_width)
-            .unwrap_or_else(|| density.rail_width());
+        let rail_w = themed_rail_width();
         let rail_icon_radius = theme_radii().rail_icon_or(12.);
         let tool = |name: &str, size: f32| {
             div()
                 .id(SharedString::from(format!("rail-tool-{name}")))
                 .flex_none()
-                .size(px(40.))
+                .size(px(rail_folders::avatar()))
                 .rounded(px(rail_icon_radius))
                 .bg(color("--background-mod-subtle"))
                 // `circleIconButton_g8YUxD`: brand coloured on hover, over .15s ease-out.
@@ -11767,11 +11866,19 @@ impl Root {
                     .flex_col(),
             )
         };
+        // The user's own row keeps Home, Add a Server and Discover in place and scrolls the servers between them.
+        let pinned = rail_place::is_row();
+        let home = self.home_tile(cx).into_any_element();
+        let (pinned_home, home) = if pinned {
+            (Some(home), None)
+        } else {
+            (None, Some(home))
+        };
         let list =
             list.flex()
                 .items_center()
                 .gap(px(8.))
-                .child(self.home_tile(cx))
+                .children(home)
                 // Not in the pinned client: Questify rail button (`plugin_hooks/questify.rs`),
                 // placed ahead of Read All Messages as upstream does.
                 .children(self.questify_rail_button(cx))
@@ -11811,37 +11918,105 @@ impl Root {
         let list = list
             .children(entries)
             // Module 396655 `iX`: the geo-restricted servers after the tree (module 543897).
-            .children(self.geo_restricted_tiles(cx))
-                .child(
-                    self.with_tip(
-                        "add-server",
-                        Tip::rail(Body::Heading(dc_intl::tr("Add a Server").into())),
-                        tool("add_server", 20.),
-                        cx,
-                    )
-                    .relative()
-                    .cursor_pointer()
-                    // `tX` of module 396655: at the server limit the upsell of module 716480 opens instead.
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.at_guild_cap() {
-                            this.open_guild_cap_upsell(cx);
-                        } else {
-                            this.open_add_server(window, cx);
-                        }
-                    }))
-                    // The Create Your Own Server tip (`tutorial_tips`).
-                    .children(self.tutorial_rail_tip(cx)),
+            .children(self.geo_restricted_tiles(cx));
+        let tools = [
+            Some(
+                self.with_tip(
+                    "add-server",
+                    Tip::rail(Body::Heading(dc_intl::tr("Add a Server").into())),
+                    tool("add_server", 20.),
+                    cx,
                 )
-                .child(self.discover_tile(cx))
-                .children(self.hidden_servers_rail_button(cx))
-                // `scroller_5dqHTG` carries `padding-bottom: 24px` (8px flex gap + 16px spacer) so the
-                // Discover button clears the floating `user_panel` by 8px when scrolled to the bottom.
+                .relative()
+                .cursor_pointer()
+                // `tX` of module 396655: at the server limit the upsell of module 716480 opens instead.
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.at_guild_cap() {
+                        this.open_guild_cap_upsell(cx);
+                    } else {
+                        this.open_add_server(window, cx);
+                    }
+                }))
+                // The Create Your Own Server tip (`tutorial_tips`).
+                .children(self.tutorial_rail_tip(cx))
+                .into_any_element(),
+            ),
+            Some(self.discover_tile(cx)),
+            self.hidden_servers_rail_button(cx),
+        ];
+        if pinned && let Some(view) = horizontal {
+            let panel = if rail_place::beside_user_panel() {
+                self.user_panel_width() + density.panels_spacing() * 2.
+            } else if rail_place::in_title_bar() {
+                0.
+            } else {
+                8.
+            };
+            let below = rail_place::place() == rail_place::Place::Bottom;
+            return div()
+                .relative()
+                .size_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(panel))
+                .pr(px(16.))
+                .when(below && layout.is_none(), |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w_full()
+                            .h(px(1.))
+                            .bg(color("--app-frame-border")),
+                    )
+                })
+                .children(pinned_home.map(|home| div().flex_none().occlude().child(home)))
                 .child(
+                    // As wide as its servers, so that the rest of the title bar still drags the window.
                     div()
-                        .flex_none()
-                        .when(bar.is_some(), |space| space.w(px(16.)))
-                        .when(bar.is_none(), |space| space.h(px(16.))),
-                );
+                        .relative()
+                        .flex_initial()
+                        .min_w(px(0.))
+                        .h(px(rail_w))
+                        .occlude()
+                        .overflow_hidden()
+                        .flex()
+                        .child(view.flex_initial().min_w(px(0.)).child(list))
+                        .children(self.rail_mentions_pill(
+                            "rail-mentions-top",
+                            true,
+                            top_mention,
+                            density,
+                            cx,
+                        ))
+                        .children(self.rail_mentions_pill(
+                            "rail-mentions-bottom",
+                            false,
+                            bottom_mention,
+                            density,
+                            cx,
+                        )),
+                )
+                .children(
+                    tools
+                        .into_iter()
+                        .flatten()
+                        .map(|tool| div().flex_none().occlude().child(tool)),
+                )
+                .into_any_element();
+        }
+        let list = list
+            .children(tools.into_iter().flatten())
+            // `scroller_5dqHTG` carries `padding-bottom: 24px` (8px flex gap + 16px spacer) so the
+            // Discover button clears the floating `user_panel` by 8px when scrolled to the bottom.
+            .child(
+                div()
+                    .flex_none()
+                    .when(bar.is_some(), |space| space.w(px(16.)))
+                    .when(bar.is_none(), |space| space.h(px(16.))),
+            );
         if let Some(view) = horizontal {
             if let Some(dock) = account_pill_in_rail() {
                 return div()
@@ -11861,7 +12036,8 @@ impl Root {
         // wrapper_5dqHTG reserves the observed panel border-box height + var(--space-xs) - 16px.
         // A floating-panel theme's margin on the list (`.guilds_pog62O`, the same element) replaces it: the panel around
         // the list already ends where the theme wants it.
-        let reserved = if layout.is_some() {
+        let on_right = rail_place::place() == rail_place::Place::Right;
+        let reserved = if layout.is_some() || on_right {
             px(0.)
         } else {
             (self.user_panel_height.unwrap_or(px(58.)) + px(density.space_xs() - 16.)).max(px(0.))
@@ -11910,6 +12086,17 @@ impl Root {
                     )),
             )
             .child(div().flex_none().h(reserved))
+            .when(on_right && layout.is_none(), |rail| {
+                rail.relative().child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(color("--app-frame-border")),
+                )
+            })
             .into_any_element()
     }
 
@@ -13923,7 +14110,7 @@ impl Root {
                 list.child(
                     div()
                         .flex_none()
-                        .h(self.user_panel_height.unwrap_or(px(58.)) - px(8.)),
+                        .h(self.user_panel_cover()),
                 )
                 // `sidebar_pog62O::after`: 8px of `--background-base-lowest` along the bottom, from the left edge to 1px
                 // short of the right, above the list's border; `.custom-theme-background .sidebar_pog62O:after{display:none}`.
@@ -14877,9 +15064,12 @@ impl Root {
             // The channel list runs behind this box: presses here must not reach its rows.
             .occlude()
             .left(px(panels_spacing))
-            .bottom(px(
-                dock.map_or(panels_spacing, |d| d.bottom) + rail_inset(true),
-            ))
+            .bottom(px(dock.map_or(panels_spacing, |d| d.bottom)
+                + if rail_place::beside_user_panel() {
+                    0.
+                } else {
+                    rail_inset(true)
+                }))
             // Not in the pinned client: BetterFolders' column widens it (`plugin_hooks/better_folders.rs`).
             .w(px(self.user_panel_width()))
             .rounded(px(if dock.is_some() {
@@ -14901,7 +15091,7 @@ impl Root {
             // A floating-panel theme: a gap from the window's edges, under the server list and the channel list (the
             // channel list only when the server list runs the full height), the theme's corners and border.
             .when_some(layout, |panel, layout| {
-                let rail_w = Self::side_rail_width();
+                let rail_w = Self::left_rail_width();
                 let side_w = if plugin_hooks::collapsible_ui::channel_list_collapsed() {
                     0.
                 } else {
@@ -22120,7 +22310,12 @@ fn window_controls_sized(size: f32) -> AnyElement {
         div()
             .id(id)
             .group(id)
-            .w(px(size))
+            // A title bar with the servers in it is taller; its buttons keep about their width.
+            .w(px(if rail_place::in_title_bar() {
+                size.min(36.)
+            } else {
+                size
+            }))
             .h(px(size))
             .cursor_pointer()
             .flex()
@@ -22574,6 +22769,7 @@ impl Render for Root {
                     self.pref_index(settings::prefs::TIME_FORMAT, 0),
                     dc_intl::generation(),
                     self.combined_sidebar_width().to_bits(),
+                    rail_place::place() as u8,
                 ),
                 (
                     crate::plugins::revision(),
@@ -24068,17 +24264,23 @@ impl Render for Root {
                             this.child(motion::layers::faded(
                                 self.regions.place(
                                     regions::Kind::Titlebar,
-                                    regions::style_of(regions::Kind::Titlebar),
+                                    regions::style_of(regions::Kind::Titlebar)
+                                        .h(px(top_bar_height() + self.tabs_row_height())),
                                 ),
                                 base_opacity,
                             ))
                         }),
                 )
                 .child({
-                    let rail = self.regions.place(
-                        regions::Kind::Rail,
-                        regions::style_of_rail(self.rail_width()),
-                    );
+                    let rail = if rail_place::in_title_bar() {
+                        // `titlebar` places it.
+                        div().into_any_element()
+                    } else {
+                        self.regions.place(
+                            regions::Kind::Rail,
+                            regions::style_of_rail(themed_rail_width()),
+                        )
+                    };
                     // Not in the pinned client: BetterFolders' column (`plugin_hooks/better_folders.rs`).
                     let rail = self.better_folders_beside(rail, cx);
                     let sidebar_width = self.sidebar_width();
@@ -24126,6 +24328,14 @@ impl Render for Root {
                                         .when(!has_labels, |p| p.overflow_hidden())
                                         .when(bar.bottom, |p| p.mt(px(layout.gap)))
                                         .when(!bar.bottom, |p| p.mb(px(layout.gap)))
+                                        .into_any_element()
+                                } else if rail_place::place() == rail_place::Place::Right {
+                                    theme_panel("panel-frame-rail", layout, rail)
+                                        .flex_none()
+                                        .flex()
+                                        .flex_col()
+                                        .when(!has_labels, |p| p.overflow_hidden())
+                                        .ml(px(layout.gap))
                                         .into_any_element()
                                 } else {
                                     column("panel-frame-rail", rail, if layout.rail_full_height { 0. } else { above_panel })

@@ -225,7 +225,7 @@ impl Root {
                 Tip::rail(Body::Heading(tip.into())),
                 div()
                     .id("ghosted-rail-btn")
-                    .w(px(40.))
+                    .w(px(crate::ui::rail_folders::avatar()))
                     .h(px(24.))
                     .rounded(px(8.))
                     .cursor_pointer()

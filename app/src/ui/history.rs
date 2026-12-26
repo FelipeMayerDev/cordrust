@@ -290,14 +290,14 @@ impl Root {
             .occlude()
             .absolute()
             .left(left)
-            .top(px(4.))
+            .top(px((super::top_bar_height() - 24.) / 2.))
             .into_any_element()
         } else {
             button
                 .occlude()
                 .absolute()
                 .left(left)
-                .top(px(4.))
+                .top(px((super::top_bar_height() - 24.) / 2.))
                 .into_any_element()
         }
     }

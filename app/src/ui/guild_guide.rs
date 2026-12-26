@@ -148,11 +148,14 @@ impl Root {
             .ok_or(None)?;
         let panel_top = viewport.height
             - self.user_panel_height.unwrap_or(px(58.))
-            - px(8. + super::rail_inset(true));
-        let channels_top = px(82. + super::rail_inset(false));
-        if bounds.left() < px(Self::side_rail_width())
-            || bounds.right() > px(self.combined_sidebar_width())
-        {
+            - px(8.
+                + if super::rail_place::beside_user_panel() {
+                    0.
+                } else {
+                    super::rail_inset(true)
+                });
+        let channels_top = px(50. + super::top_bar_height() + super::rail_inset(false));
+        if bounds.left() < px(Self::left_rail_width()) || bounds.right() > px(self.page_left()) {
             return Err(None);
         }
         if bounds.top() < channels_top {

@@ -1774,8 +1774,12 @@ impl Root {
         let total_height = BASE_HEIGHT + if has_locked { UPSELL_HEIGHT } else { 0. };
         let left = f32::from(anchor.left()) + f32::from(anchor.size.width) / 2.
             - WIDTH / 2.
-            - self.combined_sidebar_width();
-        let top = f32::from(anchor.top()) - 17. - total_height - 32.;
+            - self.page_left();
+        let top = f32::from(anchor.top())
+            - 17.
+            - total_height
+            - super::top_bar_height()
+            - self.tabs_row_height();
         let rows: Vec<AnyElement> = if loading {
             // Module 662080 `H`: 6-item 148x40 loading shimmer skeleton in 2 rows of 3.
             (0..2)

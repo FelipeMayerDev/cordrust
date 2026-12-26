@@ -13,7 +13,7 @@
 //! - Home closes every folder first (Close All Home Button); `LOGOUT` closes every folder.
 
 use super::super::motion::{self, Ease, css};
-use super::super::rail_folders::{self, AVATAR, ColumnPart, FOLDER, GAP, Lane, Over};
+use super::super::rail_folders::{self, ColumnPart, GAP, Lane, Over, avatar, folder_side};
 use super::super::tooltip::{Body, Tip};
 use super::super::{Root, color, icon};
 use dc_state::Id;
@@ -53,7 +53,9 @@ fn flag(key: &str) -> bool {
 
 /// Whether the column is used at all (the Sidebar switch).
 fn sidebar() -> bool {
-    on() && flag("sidebar") && crate::ui::horizontal_rail().is_none()
+    on() && flag("sidebar")
+        && crate::ui::horizontal_rail().is_none()
+        && crate::ui::rail_place::place() == crate::ui::rail_place::Place::Left
 }
 
 /// `shouldShowFolderIconAndBackground` in the column.
@@ -321,10 +323,10 @@ impl Root {
             group = group.child(
                 div()
                     .absolute()
-                    .left(px((width - FOLDER) / 2.))
+                    .left(px((width - folder_side()) / 2.))
                     .top(px(0.))
-                    .w(px(FOLDER))
-                    .h(px(FOLDER + guilds.len() as f32 * FOLDER))
+                    .w(px(folder_side()))
+                    .h(px(folder_side() + guilds.len() as f32 * folder_side()))
                     .rounded(px(16.))
                     .border_1()
                     .border_color(if joins {
@@ -343,7 +345,7 @@ impl Root {
             let label = self.folder_label(folder);
             let button = div()
                 .id(SharedString::from(format!("better-folders-icon-{id}")))
-                .size(px(FOLDER))
+                .size(px(folder_side()))
                 .rounded(px(12.))
                 .cursor_pointer()
                 .flex()
@@ -351,7 +353,7 @@ impl Root {
                 .justify_center()
                 .child(
                     div()
-                        .size(px(AVATAR))
+                        .size(px(avatar()))
                         .rounded(px(12.))
                         .flex()
                         .items_center()
@@ -374,7 +376,7 @@ impl Root {
                 div()
                     .relative()
                     .w(px(width))
-                    .h(px(FOLDER))
+                    .h(px(folder_side()))
                     .child(rail_folders::column_probe(ColumnPart::Header(id)))
                     .flex()
                     .justify_center()
@@ -392,7 +394,7 @@ impl Root {
                 guild.id,
                 false,
                 Some(id),
-                AVATAR,
+                avatar(),
                 cx,
                 |this, cx| this.rail_item(guild, cx).into_any_element(),
             );

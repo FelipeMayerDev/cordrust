@@ -414,7 +414,7 @@ impl Root {
             return Some(forum);
         }
         let split = self.forum_post_layout(self.viewport.0)?;
-        (x < self.viewport.0 - split.panel).then_some(forum)
+        (x < self.viewport.0 - Self::right_rail_width() - split.panel).then_some(forum)
     }
 
     /// The forum whose new post takes files dropped at `x`.

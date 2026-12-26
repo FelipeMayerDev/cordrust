@@ -742,7 +742,7 @@ impl Root {
             .id("questify-rail-button")
             .relative()
             .flex_none()
-            .size(px(40.))
+            .size(px(crate::ui::rail_folders::avatar()))
             .rounded(px(12.))
             .bg(if selected {
                 color("--background-brand")

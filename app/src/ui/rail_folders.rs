@@ -19,13 +19,32 @@ use std::sync::Arc;
 
 /// `--guildbar-avatar-size` and `--guildbar-folder-size` (40/48 in all densities while
 /// `.refresh-fast-follow-avatars` is disabled in module 534409).
+#[cfg(test)]
 pub(super) const AVATAR: f32 = 40.;
+#[cfg(test)]
 pub(super) const FOLDER: f32 = 48.;
 
+/// The side of a server's tile: 40, 32 in the title bar (`rail_place`).
+pub(in crate::ui) fn avatar() -> f32 {
+    if super::rail_place::in_title_bar() {
+        32.
+    } else {
+        40.
+    }
+}
+
+pub(in crate::ui) fn folder_side() -> f32 {
+    avatar() + 8.
+}
+
 /// `--custom-guild-list-padding` (`var(--space-md)`): 12 / 16 / 20, or derived from the theme's rail width.
-fn rail_padding() -> f32 {
-    if super::theme_layout().and_then(|l| l.shell.rail_width).is_some() {
-        ((rail_width() - AVATAR) / 2.).max(0.)
+pub(in crate::ui) fn rail_padding() -> f32 {
+    if super::rail_place::in_title_bar()
+        || super::theme_layout()
+            .and_then(|l| l.shell.rail_width)
+            .is_some()
+    {
+        ((rail_width() - avatar()) / 2.).max(0.)
     } else {
         super::current_density().rail_padding()
     }
@@ -132,18 +151,19 @@ pub(in crate::ui) fn tile() -> gpui::Div {
     div()
         .relative()
         .w(px(if flow().horizontal() {
-            AVATAR
+            avatar()
         } else {
             rail_width()
         }))
-        .h(px(AVATAR))
+        .h(px(avatar()))
         .flex_none()
         .flex()
         .justify_center()
 }
 
 pub(super) fn marker(length: f32) -> gpui::Div {
-    let center = px((AVATAR - length) / 2.);
+    let length = length.min(avatar());
+    let center = px((avatar() - length) / 2.);
     let pad = rail_padding();
     let marker = div().absolute();
     match super::horizontal_rail() {
@@ -155,10 +175,16 @@ pub(super) fn marker(length: f32) -> gpui::Div {
             .rounded_b(px(4.)),
         Some(_) => marker
             .left(center)
-            .top(px(AVATAR + pad - 4.))
+            .top(px(avatar() + pad - 4.))
             .w(px(length))
             .h(px(4.))
             .rounded_t(px(4.)),
+        None if super::rail_place::place() == super::rail_place::Place::Right => marker
+            .right_0()
+            .top(center)
+            .w(px(4.))
+            .h(px(length))
+            .rounded_l(px(4.)),
         None => marker
             .left_0()
             .top(center)
@@ -193,7 +219,7 @@ thread_local! {
 /// that is scrolled.
 fn near_span(entries_top: f32, scrolled: f32, view: f32) -> (f32, f32) {
     let top = scrolled - entries_top;
-    let margin = (view / 4.).max(3. * (AVATAR + GAP));
+    let margin = (view / 4.).max(3. * (avatar() + GAP));
     (top - margin, top + view + margin)
 }
 
@@ -229,7 +255,7 @@ impl FarRun {
         let run = std::mem::take(self);
         (run.tiles > 0).then(|| {
             let tiles = run.tiles as f32;
-            (tiles * AVATAR + (tiles - 1.) * GAP, run.lead)
+            (tiles * avatar() + (tiles - 1.) * GAP, run.lead)
         })
     }
 
@@ -265,7 +291,11 @@ struct Ghost {
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let size = if self.drag.folder { FOLDER } else { AVATAR };
+        let size = if self.drag.folder {
+            folder_side()
+        } else {
+            avatar()
+        };
         let radius = folder_radius_or(12.);
         let tile = div()
             .size(px(size))
@@ -475,7 +505,7 @@ fn zones(frame: &Frame) -> Vec<Zone> {
     if let (Some(top), Some(last)) = (frame.add_top, frame.last_root) {
         out.push(Zone {
             y0: top - 16.,
-            y1: top + AVATAR + 4.,
+            y1: top + avatar() + 4.,
             x1: width - 8.,
             over: Over::BelowLast(last),
         });
@@ -734,19 +764,20 @@ impl Root {
             frame.borrow_mut().last_root = roots.last().map(Item::id);
         });
         let axis = flow();
-        let (entries_top, mut scan) = if axis == Flow::Down
-            && let Some((_, start)) = ENTRIES_TOP.get().filter(|(old, _)| *old == Flow::Down)
+        let scanned = axis == Flow::Down || super::rail_place::is_row();
+        let (entries_top, mut scan) = if scanned
+            && let Some((_, start)) = ENTRIES_TOP.get().filter(|(old, _)| *old == axis)
         {
-            let view = f32::from(self.rail_scroll.bounds().size.height);
-            let max_scroll = f32::from(self.rail_scroll.max_offset().y).max(0.);
-            let scroll_top = (-f32::from(self.rail_scroll.offset().y)).clamp(0., max_scroll);
+            let view = axis.length(self.rail_scroll.bounds());
+            let (max_scroll, scroll_top) = self.rail_scrolled();
             let mut scan = super::rail_mentions::RailMentionsScan::new(
                 scroll_top,
                 view,
                 max_scroll,
                 super::rail_mentions::RailMetrics::for_density(self.ui_density()),
             );
-            scan.visit_home_dms(self.has_rail_dm_mentions());
+            // In a row Home does not scroll away.
+            scan.visit_home_dms(axis == Flow::Down && self.has_rail_dm_mentions());
             (start, scan)
         } else {
             (0., super::rail_mentions::RailMentionsScan::inactive())
@@ -764,20 +795,20 @@ impl Root {
                         continue;
                     }
                     if let Some(guild) = self.stores.guild(*id) {
-                        if is_far(near, top, AVATAR) {
+                        if is_far(near, top, avatar()) {
                             let mentioned = self.rail_item_far(guild);
-                            scan.visit_row(entries_top + top, AVATAR, mentioned);
+                            scan.visit_row(entries_top + top, avatar(), mentioned);
                             far.add(0.);
                         } else {
                             let counts = self.guild_rail_counts(guild);
-                            scan.visit_row(entries_top + top, AVATAR, counts.high_mentions > 0);
+                            scan.visit_row(entries_top + top, avatar(), counts.high_mentions > 0);
                             far.flush(&mut out);
                             out.push(self.rail_draggable(
                                 Lane::Rail,
                                 *id,
                                 false,
                                 None,
-                                AVATAR,
+                                avatar(),
                                 cx,
                                 |this, cx| {
                                     this.rail_item_with_counts(guild, counts, cx)
@@ -785,7 +816,7 @@ impl Root {
                                 },
                             ));
                         }
-                        top += AVATAR + GAP;
+                        top += avatar() + GAP;
                     }
                 }
                 Item::Folder(folder) => {
@@ -939,16 +970,16 @@ impl Root {
     fn combine_preview(&self, id: Id) -> AnyElement {
         div()
             .w(px(if flow().horizontal() {
-                AVATAR
+                avatar()
             } else {
                 rail_width()
             }))
-            .h(px(AVATAR))
+            .h(px(avatar()))
             .flex()
             .justify_center()
             .child(
                 div()
-                    .size(px(AVATAR))
+                    .size(px(avatar()))
                     .rounded(px(folder_radius_or(12.)))
                     .bg(color("--background-mod-subtle"))
                     .p(px(3.))
@@ -1073,23 +1104,24 @@ impl Root {
         let n = folder.guilds.len() as f32;
         let label = self.folder_label(folder);
         let over = self.rail_folders.over;
-        let header = self.rail_draggable(Lane::Rail, id, true, None, FOLDER, cx, |this, cx| {
-            this.folder_header(
-                folder,
-                expanded,
-                slide,
-                tint,
-                selected,
-                (unread, mentions, high),
-                &row_key,
-                &label,
-                cx,
-            )
-        });
+        let header =
+            self.rail_draggable(Lane::Rail, id, true, None, folder_side(), cx, |this, cx| {
+                this.folder_header(
+                    folder,
+                    expanded,
+                    slide,
+                    tint,
+                    selected,
+                    (unread, mentions, high),
+                    &row_key,
+                    &label,
+                    cx,
+                )
+            });
         let hovered_over = over == Some(Over::Center(id)) || over == Some(Over::FolderEnd(id));
         let axis = flow();
         let width = rail_width();
-        let folder_size = super::current_density().rail_folder_size();
+        let folder_size = folder_side();
         let folder_inset = (width - folder_size) / 2.;
         let mut group = div()
             .relative()
@@ -1103,14 +1135,24 @@ impl Root {
             .child(header);
         // The strip behind an open folder (`folderGroupBackground_RTMSuZ`): not drawn while the folder is dragged.
         if !dragging && (expanded || grow > 0.) {
-            let height = FOLDER + n * FOLDER * grow;
+            let height = folder_side() + n * folder_side() * grow;
             let positive = hovered_over && expanded;
             let strip = div()
                 .absolute()
                 .when_else(
                     axis.horizontal(),
-                    |v| v.top(px(folder_inset)).left_0().h(px(FOLDER)).w(px(height)),
-                    |v| v.left(px(folder_inset)).top_0().w(px(FOLDER)).h(px(height)),
+                    |v| {
+                        v.top(px(folder_inset))
+                            .left_0()
+                            .h(px(folder_side()))
+                            .w(px(height))
+                    },
+                    |v| {
+                        v.left(px(folder_inset))
+                            .top_0()
+                            .w(px(folder_side()))
+                            .h(px(height))
+                    },
                 )
                 .rounded(px(16.))
                 .border_1()
@@ -1134,18 +1176,18 @@ impl Root {
                 ));
             group = group.child(strip);
         }
-        let mut height = FOLDER;
+        let mut height = folder_side();
         let scan_children = listed && !dragging && grow > 0.;
         if scan_children {
-            scan.visit_row(entries_top + top, FOLDER, false);
+            scan.visit_row(entries_top + top, folder_side(), false);
         } else {
-            scan.visit_row(entries_top + top, FOLDER, visible_high > 0);
+            scan.visit_row(entries_top + top, folder_side(), visible_high > 0);
         }
         if !dragging && grow > 0. {
-            height += n * FOLDER * grow;
+            height += n * folder_side() * grow;
             // While the folder opens or closes its servers move: they are all built.
             let near = near.filter(|_| grow == 1.);
-            let mut child_top = top + FOLDER;
+            let mut child_top = top + folder_side();
             let mut far = FarRun::default();
             let mut children: Vec<AnyElement> = Vec::new();
             for (index, guild_id) in folder
@@ -1160,20 +1202,26 @@ impl Root {
                 // `.folderGuildsList>:first-child { margin-top: calc(var(--space-xs) - var(--custom-folder-padding)) }`.
                 let lead = if index == 0 { 4. } else { 0. };
                 child_top += lead;
-                if is_far(near, child_top, AVATAR) {
+                if is_far(near, child_top, avatar()) {
                     let mentioned = self.rail_item_far(guild);
                     if scan_children {
-                        scan.visit_row(entries_top + child_top, AVATAR, mentioned);
+                        scan.visit_row(entries_top + child_top, avatar(), mentioned);
                     }
                     far.add(lead);
                 } else {
                     let counts = self.guild_rail_counts(guild);
                     if scan_children {
-                        scan.visit_row(entries_top + child_top, AVATAR, counts.high_mentions > 0);
+                        scan.visit_row(entries_top + child_top, avatar(), counts.high_mentions > 0);
                     }
                     far.flush(&mut children);
-                    let child =
-                        self.rail_draggable(Lane::Rail, *guild_id, false, Some(id), AVATAR, cx, |this, cx| {
+                    let child = self.rail_draggable(
+                        Lane::Rail,
+                        *guild_id,
+                        false,
+                        Some(id),
+                        avatar(),
+                        cx,
+                        |this, cx| {
                             this.rail_item_with_counts(guild, counts, cx)
                                 .into_any_element()
                         });
@@ -1186,11 +1234,11 @@ impl Root {
                         child
                     });
                 }
-                child_top += AVATAR + GAP;
+                child_top += avatar() + GAP;
             }
             far.flush(&mut children);
             group = group.child(
-                axis.space(n * FOLDER * grow)
+                axis.space(n * folder_side() * grow)
                     .flex_none()
                     .overflow_hidden()
                     .flex()
@@ -1248,10 +1296,10 @@ impl Root {
         // ease-out: the preview shows while closed, the icon while open.
         let folder_radius = folder_radius_or(12.);
         let folder_outer_radius = folder_radius_or(16.);
-        let icon_half = div().flex_none().size(px(FOLDER)).p(px(4.)).child(
+        let icon_half = div().flex_none().size(px(folder_side())).p(px(4.)).child(
             div()
                 .id(SharedString::from(format!("folder-icon-{id}")))
-                .size(px(AVATAR))
+                .size(px(avatar()))
                 .rounded(px(folder_radius))
                 .flex()
                 .items_center()
@@ -1263,15 +1311,15 @@ impl Root {
                         .text_color(tint.unwrap_or_else(|| color("--background-brand"))),
                 ),
         );
-        let mut preview = div().size(px(AVATAR)).flex().flex_wrap().gap(px(2.));
+        let mut preview = div().size(px(avatar())).flex().flex_wrap().gap(px(2.));
         for (index, guild_id) in folder.guilds.iter().take(4).enumerate() {
-            preview = preview.child(self.mini(*guild_id, 19., index, 13.));
+            preview = preview.child(self.mini(*guild_id, (avatar() - 2.) / 2., index, 13.));
         }
         let preview_half = if let Some((image, size_pct, solid)) = self.custom_folder_icon(id, cx) {
-            let icon_px = AVATAR * (size_pct as f32 / 100.0);
+            let icon_px = avatar() * (size_pct as f32 / 100.0);
             div()
                 .flex_none()
-                .size(px(FOLDER))
+                .size(px(folder_side()))
                 .p(px(4.))
                 .rounded(px(folder_outer_radius))
                 .flex()
@@ -1288,7 +1336,7 @@ impl Root {
         } else {
             div()
                 .flex_none()
-                .size(px(FOLDER))
+                .size(px(folder_side()))
                 .p(px(4.))
                 .rounded(px(folder_outer_radius))
                 // `color-mix(in srgb, var(--custom-folder-color), transparent 60%)`.
@@ -1300,9 +1348,9 @@ impl Root {
         let content = div()
             .absolute()
             .left(px(0.))
-            .top(px(-FOLDER * (1. - slide)))
-            .w(px(FOLDER))
-            .h(px(FOLDER * 2.))
+            .top(px(-folder_side() * (1. - slide)))
+            .w(px(folder_side()))
+            .h(px(folder_side() * 2.))
             .flex()
             .flex_col()
             .child(icon_half)
@@ -1310,7 +1358,7 @@ impl Root {
         let mut button = div()
             .id(SharedString::from(format!("folder-{id}")))
             .relative()
-            .size(px(FOLDER))
+            .size(px(folder_side()))
             .rounded(px(folder_radius))
             .overflow_hidden()
             .cursor_pointer()
@@ -1342,10 +1390,16 @@ impl Root {
         let pill = (!expanded).then(|| {
             div()
                 .absolute()
-                .left(px(if flow().horizontal() { 4. } else { 0. }))
+                .map(|pill| {
+                    if super::rail_place::place() == super::rail_place::Place::Right {
+                        pill.right_0()
+                    } else {
+                        pill.left(px(if flow().horizontal() { 4. } else { 0. }))
+                    }
+                })
                 .top(px(4.))
                 .w(px(4.))
-                .h(px(AVATAR))
+                .h(px(avatar()))
                 .child(motion::rail::pill(row_key, selected, unread))
         });
         let folder_badge_right = rail_padding() - 6.;
@@ -1371,11 +1425,11 @@ impl Root {
         div()
             .relative()
             .w(px(if flow().horizontal() {
-                FOLDER
+                folder_side()
             } else {
                 rail_width()
             }))
-            .h(px(FOLDER))
+            .h(px(folder_side()))
             .flex_none()
             .flex()
             .justify_center()
@@ -1442,7 +1496,7 @@ impl Root {
 }
 
 fn placeholder(folder: bool) -> AnyElement {
-    let size = if folder { FOLDER } else { AVATAR };
+    let size = if folder { folder_side() } else { avatar() };
     div()
         .w(px(if flow().horizontal() {
             size

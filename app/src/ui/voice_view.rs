@@ -2005,9 +2005,10 @@ impl Root {
         } else {
             (
                 // Past a floating-panel theme's gaps, all but the one after the page.
-                self.combined_sidebar_width() + self.theme_layout_inset()
+                self.page_left() + self.theme_layout_inset()
                     - super::theme_layout().map_or(0., |layout| layout.gap),
                 self.chat_title_gap().unwrap_or_else(super::top_bar_height)
+                    + self.tabs_row_height()
                     + super::rail_inset(false),
             )
         }
