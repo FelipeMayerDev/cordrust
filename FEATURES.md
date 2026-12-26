@@ -7,7 +7,7 @@ not listed came from gravecord, so in a conflict upstream's version wins unless 
 Update this file in the same commit as any new Cordrust feature.
 
 - Branch: `fockytv`. Remotes: `origin` = gravecord, `fockytv` = github.com/FelipeMayerDev/cordrust.
-- Last upstream merge: gravecord `main` at `8d78f0f0` (2026-12-25, after 0.7.0), not released yet. Before it: `69733b1e`
+- Last upstream merge: gravecord `main` at `8d78f0f0` (2026-12-25, after 0.7.0), released in Cordrust 0.9.0. Before it: `69733b1e`
   (Cordrust 0.7.0 and 0.8.0).
 
 ## How to merge upstream
