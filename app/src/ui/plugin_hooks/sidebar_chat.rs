@@ -107,7 +107,7 @@ impl Render for SidebarPopout {
         if self.title_hidden != locked {
             self.title_hidden = locked;
             if locked {
-                window.set_window_title("gravecord");
+                window.set_window_title("Cordrust");
             } else {
                 window.set_window_title(&entity.read(cx).channel_label(channel_id));
             }

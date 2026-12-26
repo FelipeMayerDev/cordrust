@@ -7,7 +7,8 @@ not listed came from gravecord, so in a conflict upstream's version wins unless 
 Update this file in the same commit as any new Cordrust feature.
 
 - Branch: `fockytv`. Remotes: `origin` = gravecord, `fockytv` = github.com/FelipeMayerDev/cordrust.
-- Last upstream merge: gravecord `main` at `69733b1e` (2026-12-23, 0.7.0 nightly), shipped as Cordrust 0.7.0 (0.8.0 adds MCP).
+- Last upstream merge: gravecord `main` at `8d78f0f0` (2026-12-25, after 0.7.0), not released yet. Before it: `69733b1e`
+  (Cordrust 0.7.0 and 0.8.0).
 
 ## How to merge upstream
 
@@ -29,13 +30,15 @@ credit to gravecord. Internal names stay `gravecord` so merges stay simple and e
 |---|---|
 | Executable `cordrust` / `cordrust.exe` (the package stays `gravecord`) | `[[bin]]` in `app/Cargo.toml`; `logging.rs` also accepts `cordrust` tracing targets |
 | Displayed name "Cordrust": window title, tray (Open/Restart/Quit), start errors, native dialogs, update notes, settings section and page, DiscordDevBanner, PasscodeLock texts, window settings, Quoter watermark, notifications app name, Windows version info (`PRODUCT`) | the string literals in `main.rs`, `instance.rs`, `tray*.rs`, `ui/settings*.rs`, `ui/plugin_hooks/{title,passcode_lock,plugin_commands,discord_dev_banner}.rs`, `ui/update_button.rs`, `plugins/{quoter,registry}.rs`, `notifications/linux.rs`, `crates/dc-release/src/version_info.rs`, `app/build.rs` |
+| Report a Bug offers only our GitHub issues, not gravecord's #help forum; the report file is `cordrust-report-*.zip` | `ui/settings/tester.rs`, `bug_report.rs` |
+| Process name `cordrust` (`PR_SET_NAME`) | `run()` in `main.rs` |
 | Credit line "Based on gravecord by LoreanXavier" on the Cordrust settings page | `ui/settings/tester.rs` |
 | Cordrust icon (artwork in `app/assets/branding/gravecord/`, folder name kept), README icon and the generator | `tools/gen-brand-icons.py`, `docs/media/icon.svg` |
 | Plugin origin `Origin::Cordrust` ("Made for Cordrust") for our own plugins | `plugins/registry.rs`, `ui/settings/mods.rs` |
 | README header (fork notice, download badge), PRIVACY.md | `README.md`, `PRIVACY.md` |
 
 These stay `gravecord` on purpose: data and config folders, storage keys, app_id / `StartupWMClass`, desktop file
-name `gravecord.desktop`, the asset folder `branding/gravecord`, crate and package names, and the "Gravecord" icon
+name `gravecord.desktop`, the spoken clip command "gravecord, clip that" (its model is trained on the word), the asset folder `branding/gravecord`, crate and package names, and the "Gravecord" icon
 set name and "Made for gravecord" label (both credit upstream).
 
 ## Releases and updates
@@ -81,9 +84,10 @@ Viewers of your Go Live can ask to play with a virtual gamepad, and the host gra
 
 | Ours | Where |
 |---|---|
-| RNNoise noise suppression option (nnnoiseless) | `Suppression::RNNoise` and the `rnnoise` stage in `crates/dc-voice/src/process.rs`, the fourth entry of the suppression select in `ui/settings/voice.rs` |
+| RNNoise noise suppression option (nnnoiseless) | `Suppression::RNNoise` and the `rnnoise` stage in `crates/dc-voice/src/process.rs` (after `run_network`, so the voice gate hears the raw sound), the fourth entry of the suppression select in `ui/settings/voice.rs` |
 | Camera on/off sounds only for people already in the call | `ui/voice_sounds.rs`, `ui/voice.rs` (`sync_camera_sounds`) |
 | Camera preview: a picture-only preview with no encoder (`Camera::start_preview`), webcam decoding fallback, letterboxing, Windows camera listing on its own thread, one entry per Windows camera | `crates/dc-media/src/camera/{mod,format,linux,windows}.rs`, `picture.rs`, `ui/settings/voice_camera.rs` (and the V4L2 id migration in `chosen`) |
+| Camera pictures shrunk while still 4:2:0 (`shrink_yuv`, `shrink_plane`; upstream's `shrink` takes 4 channels only) | `crates/dc-media/src/picture.rs` |
 | Old numeric V4L2 camera ids migrated to `/dev/videoN` | `chosen()` in `ui/settings/voice_camera.rs` |
 | Video tiles: fitted rendering (`render_image_fitted`), `ShownSizes::visible` | `ui/video_tiles.rs` |
 | High GPU scheduling priority during screen share (Windows) | `GpuPriority` in `crates/dc-media/src/throttle.rs`, `screen/worker.rs` |
@@ -93,7 +97,7 @@ Viewers of your Go Live can ask to play with a virtual gamepad, and the host gra
 
 | Ours | Where |
 |---|---|
-| OmarchyTheme plugin: follows Omarchy's colours and light/dark mode | `app/src/plugins/omarchy_theme.rs`, `ui/plugin_hooks/omarchy_theme.rs`, `color()` and the `omarchy_generation` key in `ui.rs`, `stop_omarchy_theme` in `shell.rs` |
+| OmarchyTheme plugin: follows Omarchy's colours and light/dark mode | `app/src/plugins/omarchy_theme.rs`, `ui/plugin_hooks/omarchy_theme.rs`, `resolve_color()` and the `omarchy_generation` key in `ui.rs`, `Look::omarchy` in `ui/color_memo.rs` (without it a theme change keeps the old colours), `stop_omarchy_theme` in `shell.rs` |
 | Close to tray on Hyprland (parks the window on a special workspace) | `hide_window` / `show_window` in `app/src/tray/linux.rs` |
 | Old data folder under `$XDG_DATA_HOME` kept when it holds `storage.json` | `data_dir()` in `app/src/storage.rs` |
 | Logins saved by the fork's old Secret Service backend still read | `legacy_attributes` in `crates/dc-auth/src/credentials/linux.rs` |

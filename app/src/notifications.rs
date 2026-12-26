@@ -343,7 +343,7 @@ impl Runtime {
 /// once the PIN was typed.
 fn without_content(notice: Notice) -> Notice {
     Notice {
-        title: "gravecord".to_owned(),
+        title: "Cordrust".to_owned(),
         body: "New notification".to_owned(),
         ..notice
     }
@@ -505,7 +505,7 @@ mod tests {
             body: "see you at eight".to_owned(),
         });
         assert_eq!((shown.channel, shown.message), (7, 9), "a click finds it");
-        assert_eq!(shown.title, "gravecord");
+        assert_eq!(shown.title, "Cordrust");
         assert_eq!(shown.body, "New notification");
     }
     #[test]

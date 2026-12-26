@@ -2260,7 +2260,7 @@ impl Root {
                         .size(px(32.))
                         .rounded(px(8.))
                         .overflow_hidden()
-                        .bg(color("--background-base-low"))
+                        .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2279,7 +2279,7 @@ impl Root {
                     .size(px(32.))
                     .p(px(4.))
                     .rounded(px(4.))
-                    .when(selected, |this| this.bg(color("--background-base-low")))
+                    .when(selected, |this| this.bg(crate::ui::settings::client_theme::solid("--background-base-low")))
                     .hover(|style| style.bg(color("--interactive-background-hover")))
                     .child(icon(
                         match kind {
@@ -2318,7 +2318,7 @@ impl Root {
                                 .rounded_full()
                                 .border_1()
                                 .border_color(color("--background-base-lowest"))
-                                .bg(color("--background-base-low"))
+                                .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2348,7 +2348,7 @@ impl Root {
             .w(px(RAIL_WIDTH))
             .h(px(PICKER_HEIGHT - HEADER_HEIGHT - 1.))
             .rounded_bl(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .overflow_y_scroll()
             .track_scroll(&rail_scroll)
             .child(
@@ -2529,7 +2529,7 @@ impl Root {
                 .size_full()
                 .rounded(px(8.))
                 .overflow_hidden()
-                .bg(color("--background-base-low"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                 .shadow(vec![
                     super::shadow_border(),
                     BoxShadow {
@@ -2730,7 +2730,7 @@ impl Root {
                 .h(px(GIFT_TIP_HEIGHT))
                 .px(px(8.))
                 .rounded(px(8.))
-                .bg(color("--background-base-lower"))
+                .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
                 .flex()
                 .items_center()
                 .child(
@@ -2883,7 +2883,7 @@ impl Root {
                             .relative()
                             .size_full()
                             .rounded(px(6.))
-                            .bg(color("--background-base-low"))
+                            .bg(crate::ui::settings::client_theme::solid("--background-base-low"))
                             .child(
                                 div()
                                     .absolute()
@@ -3157,7 +3157,7 @@ impl Root {
             .w(px(BUTTON_WIDTH))
             .h(px(BUTTON_HEIGHT))
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .border_1()
             .border_dashed()
             .border_color(color("--border-subtle"))
@@ -3576,7 +3576,7 @@ impl Root {
             });
         let wrapper = div()
             .rounded(px(8.))
-            .bg(color("--background-base-lower"))
+            .bg(crate::ui::settings::client_theme::solid("--background-base-lower"))
             .child(body);
         let tip = if state == Access::Unavailable {
             dc_intl::tr("Requires higher Server Boost Level").to_owned()
