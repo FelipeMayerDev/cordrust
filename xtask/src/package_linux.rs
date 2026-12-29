@@ -196,9 +196,10 @@ fn arch_package(repo: &Path, dist: &Path, staged: &Path, version: &str) -> Resul
     }
 }
 
-/// The AppImage's update manifest, as the updater reads it (`updater::verify_appimage_manifest`): the format, version
-/// and channel of the Windows one, and the AppImage's name, size and SHA-256; with its Ed25519 signature, in hex.
-fn signed_manifest(
+/// The update manifest of an AppImage or a portable zip, as the updater reads it (`updater::verify_package_manifest`):
+/// the format, version and channel of the Windows setup's, and the file's name, size and SHA-256; with its Ed25519
+/// signature, in hex.
+pub(crate) fn signed_manifest(
     version: &str,
     channel: &str,
     name: &str,

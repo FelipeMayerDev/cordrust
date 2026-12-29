@@ -5,7 +5,8 @@ em `~/.cache/gravecord-fockytv` (variável `GPUI_SHIM_TOOLS`), nunca no reposit�
 
 ```
 tools/cross/build-gravecord.sh      # exe do Windows: target/x86_64-pc-windows-gnu/release/gravecord.exe
-tools/cross/package-portable.sh     # cópia portátil em gravecord-portable/ (para zipar)
+tools/cross/package-portable.sh     # cópia portátil em gravecord-portable/
+cargo xtask sign-portable gravecord-portable  # Cordrust-<versão>-windows-x86_64.zip + .zip.manifest, em ../gravecord-dist
 cargo build --release -p gravecord --bin gravecord
 # Linux: cargo xtask package-linux --appimage  # cordrust-<versão>-x86_64.AppImage + .zsync + .manifest
 ```
@@ -25,12 +26,13 @@ estável do host.
 
 | Arquivo | O que é |
 | - | - |
-| `fetch-tools.sh` | baixa o zig 0.17.1 (ziglang.org) e o nasm 3.02 (pacote do Arch, desempacotado sem root), cada um conferido por SHA-256 |
+| `fetch-tools.sh` | baixa o zig 0.17.1 (ziglang.org), o nasm 3.02 (pacote do Arch, desempacotado sem root) e a `SDL2.dll` 2.32.10 (release da SDL), cada um conferido por SHA-256 |
 | `build-libvpx.sh` | compila o decoder VP8 do libvpx 1.17.0 como biblioteca estática para o alvo (zig + nasm); o tarball é conferido por SHA-256 |
 | `build-gravecord.sh` | o build do exe |
 | `package-portable.sh` | monta a cópia portátil, com o `LEIA-ME.txt` |
 | `patches/gpui-runtime-shaders.patch` | ver abaixo |
 | `compat-libs/libWebView2Loader.dll.a` | import lib GNU do loader do WebView2, gerada com `llvm-dlltool` a partir de `webview2.def` |
+| `compat-libs/ViGEmClient.dll` | cria o controle virtual no Windows (MIT, licença ao lado); compilada por `packaging/windows-gamepad-runtimes.ps1` |
 | `compat-libs/WebView2Loader.dll` | o loader do WebView2 (redistribuível da Microsoft, do crate `webview2-com-sys`), que vai ao lado do exe |
 
 ## O que o build faz diferente do oficial
@@ -47,17 +49,21 @@ estável do host.
    (pkg-config). O libvpx usa as threads Win32 dele (`HAVE_PTHREAD_H 0`), então o exe não depende de DLL nova.
 4. **`openh264` com o nasm baixado.** Sem nasm, ele compilaria sem assembly (mais lento).
 
+## Publicar
+
+O release leva os arquivos do Linux (`.AppImage`, `.zsync` e `.manifest`) e os do Windows: o `.zip` e o
+`.zip.manifest`. Sem o `.zip.manifest`, as cópias do Windows acusam erro na checagem e não se atualizam. A versão em
+`app/Cargo.toml` precisa ter subido: ninguém recebe um release com o número que já tem.
+
 ## Pass the Controller
 
-Para incluir os runtimes no pacote Windows, execute
-`packaging/windows-gamepad-runtimes.ps1` em um Developer PowerShell do Visual
-Studio. Copie a pasta gerada `app/assets/native/gamepad` para o mesmo caminho
-no checkout de empacotamento, antes de rodar `package-portable.sh`. O Windows
-que hospeda o controle precisa do driver ViGEmBus instalado separadamente.
+O `package-portable.sh` põe a `SDL2.dll` e a `ViGEmClient.dll` no pacote, e o
+`sign-portable` recusa um pacote sem elas. O Windows que hospeda o controle
+precisa do driver ViGEmBus instalado separadamente.
 No Linux, o anfitrião precisa ter acesso a `/dev/uinput` e o convidado precisa
 do runtime SDL2 para capturar o controle físico.
 
-O recurso exige uma live ativa em um servidor FockyTV que aceite o papel
-`controller`, como o Insider. O anfitrião habilita o gamepad na barra da
+O recurso exige uma tela no ar pelo P2PShare, ou uma live ativa em um servidor
+FockyTV que aceite o papel `controller`, como o Insider. O anfitrião habilita o gamepad na barra da
 chamada, o espectador solicita ao lado do botão de convite e ambos comparam
 o código antes de o anfitrião autorizar.

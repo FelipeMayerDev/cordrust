@@ -53,6 +53,8 @@ pub(in crate::ui) enum Action {
     OpenQuests,
     /// Adds the running program to the games by hand ("Add it!").
     AddGame(u32),
+    /// The title bar's "Update Ready!" button.
+    InstallUpdate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +214,7 @@ impl Root {
                 self.open_quests(cx);
             }
             Action::AddGame(pid) => self.add_game(pid, cx),
+            Action::InstallUpdate => self.update_clicked(cx),
             Action::None => {}
         }
     }

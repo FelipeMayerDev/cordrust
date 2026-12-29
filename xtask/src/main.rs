@@ -46,6 +46,7 @@ fn main() -> Result<()> {
         ["package", "--check"] => package::check(&repo_root()),
         ["package", rest @ ..] => package::run_args(&repo_root(), rest),
         ["package-linux", rest @ ..] => package_linux::run_args(&repo_root(), rest),
+        ["sign-portable", folder] => package::sign_portable(&repo_root(), folder.as_ref()),
         ["perf", rest @ ..] => perf::run(&repo_root(), rest),
         ["headless", rest @ ..] => headless::run(&repo_root(), rest),
         ["replay", rest @ ..] => replay::run(rest),

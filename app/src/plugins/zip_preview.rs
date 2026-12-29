@@ -213,10 +213,10 @@ const INVALID: &str = "invalid zip data";
 /// than the 50 MB it is read at (the original inflates everything in the page's memory).
 const MAX_INFLATED_BYTES: usize = 256 * 1024 * 1024;
 
-/// `unzipSync`: every entry by name (a later one of the same name wins) with its size. Only an entry small enough
-/// to preview is inflated (at most that much is read, whatever its header says); the others keep their header's
-/// size and no data, which only their size is shown of.
-fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
+/// `unzipSync`: every entry by name (a later one of the same name wins) with its size. Only an entry of at most `each`
+/// bytes is inflated (at most that much is read, whatever its header says); the others keep their header's size and no
+/// data, which only their size is shown of. All of them together may take `total`.
+pub(crate) fn unzip(bytes: &[u8], each: usize, total: usize) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
     let invalid = || INVALID.to_owned();
     // The end of central directory record, searched from the end (its comment is at most 65535 bytes).
     let floor = bytes.len().saturating_sub(22 + 65_535);
@@ -257,14 +257,14 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
         let local_extra = u16_at(bytes, local + 28).ok_or_else(invalid)?;
         let start = local + 30 + local_name + local_extra;
         let data = bytes.get(start..start + compressed).ok_or_else(invalid)?;
-        let wanted = size <= MAX_PREVIEW_BYTES;
+        let wanted = size <= each;
         let content = match method {
             _ if !wanted => Vec::new(),
-            0 => data[..data.len().min(MAX_PREVIEW_BYTES + 1)].to_vec(),
+            0 => data[..data.len().min(each + 1)].to_vec(),
             8 => {
                 let mut out = Vec::new();
                 flate2::read::DeflateDecoder::new(data)
-                    .take(MAX_PREVIEW_BYTES as u64 + 1)
+                    .take(each as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|_| "invalid block type".to_owned())?;
                 out
@@ -272,7 +272,7 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
             other => return Err(format!("unknown compression type {other}")),
         };
         inflated += content.len();
-        if inflated > MAX_INFLATED_BYTES {
+        if inflated > total {
             return Err(TOO_LARGE.to_owned());
         }
         let size = if wanted { content.len() } else { size };
@@ -289,7 +289,7 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>, usize)>, String> {
 
 /// `parseZipBuffer`.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Archive, String> {
-    let mut files: Vec<(String, Vec<u8>, usize)> = unzip(bytes)?
+    let mut files: Vec<(String, Vec<u8>, usize)> = unzip(bytes, MAX_PREVIEW_BYTES, MAX_INFLATED_BYTES)?
         .into_iter()
         .filter(|(path, _, _)| !path.ends_with('/'))
         .collect();

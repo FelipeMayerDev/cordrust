@@ -8,6 +8,7 @@
 //! is built from the module and the stylesheet.
 
 use super::modal::{self, Tone};
+use super::plugin_hooks::plugin_notifications::{Action, Notification};
 use super::plugin_hooks::voice_rejoin::Settings;
 use super::tooltip::{Side, Tip};
 use super::{Root, color};
@@ -17,9 +18,12 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, IntoElement, SharedString, div, ease_in_out,
     prelude::*, px, svg,
 };
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// The version whose notification was shown: once each, however often a check finds it ready.
+static TOLD: Mutex<Option<String>> = Mutex::new(None);
 /// Whether the "Briefly leave voice?" question is up.
 static CONFIRMING: AtomicBool = AtomicBool::new(false);
 /// Prevents spawning two setup processes if the user clicks "Update Ready!" repeatedly while waiting for handover.
@@ -44,6 +48,23 @@ pub(super) fn presentation(state: &State) -> Option<(&'static str, bool)> {
         State::Downloading { .. } => Some((dc_intl::tr("Downloading Update"), false)),
         State::Ready { .. } => Some((dc_intl::tr("Update Ready!"), true)),
     }
+}
+
+/// The notification for `state`, unless `told` names its version already.
+fn announcement(state: &State, told: &mut Option<String>) -> Option<Notification> {
+    let State::Ready { version } = state else {
+        return None;
+    };
+    if told.as_ref() == Some(version) {
+        return None;
+    }
+    *told = Some(version.clone());
+    Some(Notification {
+        title: dc_intl::tr("Update Ready!").to_owned(),
+        body: format!("Cordrust {version} is ready. Click to restart and update."),
+        icon: None,
+        action: Action::InstallUpdate,
+    })
 }
 
 /// `arrowBounce_qHpu2N`: -2px, then 0 at the half way point, then -2px again, each leg eased.
@@ -103,6 +124,16 @@ impl Root {
         )
     }
 
+    /// Not in the official client: an update that just became ready says so, in a desktop notification when the window
+    /// is not in front. A click on it is a click on the button.
+    pub(super) fn announce_update(&mut self, cx: &mut Context<Self>) {
+        let said = TOLD.lock().ok().and_then(|mut told| announcement(&updater::state(), &mut told));
+        if let Some(notification) = said {
+            let focused = self.notification_focused;
+            self.plugin_notify(notification, focused, cx);
+        }
+    }
+
     /// `handleInstallDownload`.
     pub(in crate::ui) fn update_clicked(&mut self, cx: &mut Context<Self>) {
         if !matches!(updater::state(), State::Ready { .. }) {
@@ -117,8 +148,8 @@ impl Root {
     }
 
     /// `AUTO_UPDATER_QUIT_AND_INSTALL`: starts the verified setup file. The window stays in use while the setup writes the
-    /// new files; the setup closes it (`QuitForSetup`) when they are ready to be swapped in. An AppImage is replaced
-    /// already, so the app quits at once.
+    /// new files; the setup closes it (`QuitForSetup`) when they are ready to be swapped in. An AppImage or a portable
+    /// copy is replaced already, so the app quits at once.
     fn update_install(&mut self, cx: &mut Context<Self>) {
         /// The setup has failed when it has not closed the app by now: the button works again.
         const SETUP_TIME: Duration = Duration::from_secs(30);
@@ -127,9 +158,9 @@ impl Root {
             return;
         }
         match updater::quit_and_install() {
-            Ok(()) => {
+            Ok(replaced) => {
                 self.keep_call_for_update();
-                if cfg!(target_os = "linux") {
+                if replaced {
                     cx.quit();
                     return;
                 }
@@ -223,6 +254,17 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_version_is_announced_once() {
+        let mut told = None;
+        let ready = |version: &str| State::Ready { version: version.to_owned() };
+        assert_eq!(announcement(&State::NotAvailable, &mut told), None);
+        let said = announcement(&ready("0.10.0"), &mut told).unwrap();
+        assert!(said.body.contains("0.10.0") && said.action == Action::InstallUpdate);
+        assert_eq!(announcement(&ready("0.10.0"), &mut told), None);
+        assert!(announcement(&ready("0.10.1"), &mut told).is_some());
+    }
 
     #[test]
     fn the_button_follows_the_updater_state() {

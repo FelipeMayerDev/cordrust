@@ -784,6 +784,63 @@ pub fn run(
     Ok(())
 }
 
+/// What a portable copy cannot do without: the program, the WebView2 loader the cross-built exe loads (and by which the
+/// updater knows a portable copy), and the two libraries of the shared controller.
+const PORTABLE_NEEDS: [&str; 5] = [
+    "cordrust.exe",
+    "WebView2Loader.dll",
+    "app/assets/icons",
+    "app/assets/native/gamepad/SDL2.dll",
+    "app/assets/native/gamepad/ViGEmClient.dll",
+];
+
+/// `cargo xtask sign-portable <folder>`: zips the portable Windows copy `tools/cross/package-portable.sh` made as
+/// `Cordrust-<version>-windows-x86_64.zip`, with its signed update `.manifest` beside it, in the dist folder. Portable
+/// copies update themselves from the two, so a release needs both.
+pub fn sign_portable(repo: &Path, folder: &Path) -> Result<()> {
+    let version = app_version(repo)?;
+    let (key, _) = release_key(repo, Some(&keys_dir()?), false)?;
+    let key = key.context("no release key")?;
+    let name = format!("Cordrust-{version}-windows-x86_64");
+    let zip = folder_zip(folder, &name)?;
+    let dist = dist_dir(repo);
+    std::fs::create_dir_all(&dist)?;
+    let path = dist.join(format!("{name}.zip"));
+    let manifest = dist.join(format!("{name}.zip.manifest"));
+    let signed = crate::package_linux::signed_manifest(&version, "stable", &format!("{name}.zip"), &zip, &key);
+    std::fs::write(&path, &zip)?;
+    std::fs::write(&manifest, signed)?;
+    println!("{}\n{}", path.display(), manifest.display());
+    Ok(())
+}
+
+/// A zip of `folder`, whose files it holds under `root`.
+fn folder_zip(folder: &Path, root: &str) -> Result<Vec<u8>> {
+    for needed in PORTABLE_NEEDS {
+        if !folder.join(needed).exists() {
+            bail!("{} has no {needed}: make it with tools/cross/package-portable.sh", folder.display());
+        }
+    }
+    let mut entries = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(next) = folders.pop() {
+        for file in std::fs::read_dir(&next)? {
+            let path = file?.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let inside: Vec<_> = path.strip_prefix(folder)?.iter().map(|part| part.to_string_lossy()).collect();
+            entries.push(crate::zip::Entry { name: format!("{root}/{}", inside.join("/")), data: std::fs::read(&path)? });
+        }
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    crate::zip::write(&entries, now)
+}
+
 /// What `--unsigned` prints for its packages.
 pub(crate) const UNSIGNED: &str =
     "unsigned: for checking and testing, not a release; no installed copy takes it as an update";

@@ -1699,7 +1699,7 @@ fn an_appimage_release_names_its_appimage_control_file_and_signed_manifest() {
     assert_eq!(manifest.name, APPIMAGE);
     assert_eq!(manifest.size, image.len() as u64);
     let assets = manifest.appimage.unwrap();
-    assert!(assets.zsync.as_str().ends_with(".AppImage.zsync"));
+    assert!(assets.zsync.unwrap().as_str().ends_with(".AppImage.zsync"));
     assert!(assets.manifest.as_str().ends_with(".AppImage.manifest"));
     // The setup is what a Windows copy takes from the same release.
     assert_eq!(Manifest::parse(json.as_bytes(), &feed, Policy::STRICT).unwrap().name, SETUP_ASSET);
@@ -1723,7 +1723,7 @@ fn only_an_appimage_manifest_signed_for_this_release_passes() {
     )
     .unwrap();
     let good = appimage_manifest("0.6.0", APPIMAGE, &image, &key);
-    assert_eq!(verify_appimage_manifest(&good, &release, &public).unwrap(), digest(&image));
+    assert_eq!(verify_package_manifest(&good, &release, &public).unwrap(), digest(&image));
     let other_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
     for (bad, why) in [
         (appimage_manifest("0.6.0", APPIMAGE, &image, &other_key), "another key"),
@@ -1732,7 +1732,7 @@ fn only_an_appimage_manifest_signed_for_this_release_passes() {
         (appimage_manifest("0.6.0", APPIMAGE, &appimage_bytes(3), &key), "other bytes"),
         (b"{}".to_vec(), "no manifest"),
     ] {
-        assert!(verify_appimage_manifest(&bad, &release, &public).is_err(), "{why}");
+        assert!(verify_package_manifest(&bad, &release, &public).is_err(), "{why}");
     }
 }
 
@@ -1779,6 +1779,150 @@ async fn an_appimage_update_is_assembled_from_the_running_file_and_verified() {
             .is_err()
     );
     assert!(!staging.join(APPIMAGE).exists());
+}
+
+const PORTABLE: &str = "Cordrust-0.6.0-windows-x86_64.zip";
+
+/// A stored zip of `files`, as `unzip` reads it (it checks no CRC).
+fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in files {
+        let at = (out.len() as u32).to_le_bytes();
+        let size = (data.len() as u32).to_le_bytes();
+        let length = (name.len() as u16).to_le_bytes();
+        out.extend(*b"PK\x03\x04");
+        out.extend([0; 14]);
+        out.extend([size, size].concat());
+        out.extend(length);
+        out.extend([0; 2]);
+        out.extend(name.as_bytes());
+        out.extend(*data);
+        central.extend(*b"PK\x01\x02");
+        central.extend([0; 16]);
+        central.extend([size, size].concat());
+        central.extend(length);
+        central.extend([0; 12]);
+        central.extend(at);
+        central.extend(name.as_bytes());
+    }
+    let start = (out.len() as u32).to_le_bytes();
+    let count = (files.len() as u16).to_le_bytes();
+    let size = (central.len() as u32).to_le_bytes();
+    out.extend(central);
+    out.extend(*b"PK\x05\x06");
+    out.extend([0; 4]);
+    out.extend([count, count].concat());
+    out.extend([size, start].concat());
+    out.extend([0; 2]);
+    out
+}
+
+/// From the feed to the new files in place: found, checked against the signed manifest, downloaded and swapped in.
+#[tokio::test]
+async fn a_portable_copy_updates_itself_from_the_signed_zip() {
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let dir = Scratch::new("portable");
+    let copy = dir.0.join("Cordrust");
+    let put = |path: &str, data: &[u8]| {
+        let file = copy.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, data).unwrap();
+    };
+    put("cordrust.exe", b"old exe");
+    put("WebView2Loader.dll", b"loader");
+    put("app/assets/a.txt", b"old a");
+    put("notes.txt", b"the user's own");
+    assert_eq!(portable_dir(&copy.join("cordrust.exe")).as_deref(), Some(copy.as_path()));
+    let zip = stored_zip(&[
+        ("Cordrust-0.6.0-windows-x86_64/cordrust.exe", b"new exe"),
+        ("Cordrust-0.6.0-windows-x86_64/WebView2Loader.dll", b"loader"),
+        ("Cordrust-0.6.0-windows-x86_64/app/assets/a.txt", b"new a"),
+        ("Cordrust-0.6.0-windows-x86_64/app/assets/native/b.dll", b"new b"),
+    ]);
+    let staging = dir.0.join("update");
+    let check = async |manifest: Vec<u8>| {
+        let zip = zip.clone();
+        let size = zip.len();
+        let sha256 = hex(&digest(&zip));
+        // The release names its files by address, which is known once the server is up: relative ones will do.
+        let release = format!(
+            r#"{{"tag_name":"v0.6.0","assets":[
+                {{"name":"{PORTABLE}","browser_download_url":"/{PORTABLE}","size":{size},"digest":"sha256:{sha256}"}},
+                {{"name":"{PORTABLE}.manifest","browser_download_url":"/{PORTABLE}.manifest"}}]}}"#
+        );
+        let server = Server::start(HashMap::from([
+            ("/update.json", Route::Body(release.into_bytes())),
+            ("/Cordrust-0.6.0-windows-x86_64.zip", Route::Body(zip)),
+            ("/Cordrust-0.6.0-windows-x86_64.zip.manifest", Route::Body(manifest)),
+        ]));
+        let feed = server.url("/update.json");
+        let client = client_for(&feed);
+        let source = Source {
+            client: &client,
+            feed: &feed,
+            policy: Policy::loopback_for_tests(),
+            public_key: &public,
+            dir: &staging,
+            kind: Asset::Portable,
+            running: None,
+        };
+        refresh(&source, &version("0.5.0"), Channel::Stable, None, &|_| false, &|_| {}, &|_, _| {}).await
+    };
+    let other_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    assert!(check(appimage_manifest("0.6.0", PORTABLE, &zip, &other_key)).await.is_err());
+    assert!(!staging.join(PORTABLE).exists());
+    let ready = check(appimage_manifest("0.6.0", PORTABLE, &zip, &key)).await.unwrap().unwrap();
+    assert_eq!(ready.path, staging.join(PORTABLE));
+
+    assert!(replace_portable(&ready, &copy, true, |_| Ok(())).is_err());
+    let read = |path: &str| std::fs::read(copy.join(path)).unwrap();
+    assert_eq!(read("cordrust.exe"), b"old exe");
+    let mut started = None;
+    replace_portable(&ready, &copy, false, |exe| {
+        started = Some(exe.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(started, Some(copy.join("cordrust.exe")));
+    assert_eq!(read("cordrust.exe"), b"new exe");
+    assert_eq!(read("app/assets/a.txt"), b"new a");
+    assert_eq!(read("app/assets/native/b.dll"), b"new b");
+    assert_eq!(read("notes.txt"), b"the user's own");
+    // The old files wait for the new version to clear them away; what did not change never moved.
+    assert_eq!(read(".cordrust-old/cordrust.exe"), b"old exe");
+    assert!(!copy.join(".cordrust-old/WebView2Loader.dll").exists());
+    clear_portable_leftovers(&copy);
+    assert!(!copy.join(".cordrust-old").exists() && !copy.join(".cordrust-new").exists());
+}
+
+#[test]
+fn a_portable_update_that_cannot_finish_puts_every_file_back() {
+    let dir = Scratch::new("portable-back");
+    let (copy, new, old) = (dir.0.join("copy"), dir.0.join("new"), dir.0.join("old"));
+    for (root, text) in [(&copy, "old"), (&new, "new")] {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("a"), text).unwrap();
+        std::fs::write(root.join("c"), text).unwrap();
+    }
+    std::fs::write(new.join("b"), "new").unwrap();
+    // The last one is missing from the new files, after one that was replaced and one that was added.
+    std::fs::remove_file(new.join("c")).unwrap();
+    let paths = ["a", "b", "c"].map(Path::new);
+    assert!(swap_files(&copy, &new, &old, &paths).is_err());
+    assert_eq!(std::fs::read(copy.join("a")).unwrap(), b"old");
+    assert!(!copy.join("b").exists());
+    assert_eq!(std::fs::read(copy.join("c")).unwrap(), b"old");
+}
+
+#[test]
+fn a_portable_zip_with_a_file_outside_its_folder_is_refused() {
+    let exe: (&str, &[u8]) = ("C/cordrust.exe", b"exe");
+    assert_eq!(portable_files(&stored_zip(&[exe])).unwrap(), [(PathBuf::from("cordrust.exe"), b"exe".to_vec())]);
+    for bad in ["C/../../evil", "C/..\\evil", "C/C:evil", "evil"] {
+        assert!(portable_files(&stored_zip(&[exe, (bad, b"x")])).is_err(), "{bad}");
+    }
+    assert!(portable_files(&stored_zip(&[("C/readme.txt", b"no exe")])).is_err());
 }
 
 #[cfg(target_os = "linux")]

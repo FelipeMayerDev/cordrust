@@ -26,6 +26,10 @@
 //! manifest's SHA-256. The button replaces the AppImage file in place and starts it once this process has quit. Other
 //! Linux copies (the tarball, the Arch package, a source build) are updated by what installed them.
 //!
+//! On Windows the portable zip (`tools/cross/package-portable.sh`, `cargo xtask sign-portable`) does too: the release
+//! carries `Cordrust-<version>-windows-x86_64.zip` and its signed `.manifest`. The button puts the new files in place of
+//! the old ones, which wait in `.cordrust-old` in case one cannot be replaced, and starts the new version.
+//!
 //! Safety rules, each with a test: HTTPS only; the setup URL and every redirect stay on the feed's host (a GitHub feed
 //! may also use GitHub's download host); the hash is mandatory; a version that is not newer is ignored (after a
 //! channel switch, any other version is taken, since a nightly sorts below its stable release); a missing feed
@@ -343,21 +347,24 @@ pub const SETUP_ASSET: &str = "gravecord-setup.exe";
 /// A smaller setup that only updates the version it names: `gravecord-update-<version>.exe` (`dc-setup`'s `payload`).
 const UPDATE_PREFIX: &str = "gravecord-update-";
 
-/// What a release must carry for this copy to update: the Windows setup, or the Linux AppImage with its zsync control
-/// file and signed update manifest.
+/// What a release must carry for this copy to update: the Windows setup, the Linux AppImage with its zsync control
+/// file and signed update manifest, or the portable Windows zip with its signed update manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asset {
     Setup,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AppImage,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Portable,
 }
 
-/// The AppImage's companions in the release.
+/// What comes with an AppImage, or with a portable zip, in the release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppImageAssets {
-    /// The zsync control file: the AppImage's blocks and their checksums.
-    pub zsync: Url,
-    /// The update manifest signed with the release key (`verify_appimage_manifest`).
+    /// The zsync control file: the AppImage's blocks and their checksums. A portable zip has none.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub zsync: Option<Url>,
+    /// The update manifest signed with the release key (`verify_package_manifest`).
     pub manifest: Url,
 }
 
@@ -379,7 +386,7 @@ pub struct Manifest {
     /// The asset's `digest` as GitHub computed it on upload: the whole signed setup file.
     pub sha256: [u8; 32],
     pub prerelease: bool,
-    /// For an AppImage, its control file and signed manifest.
+    /// For an AppImage or a portable zip, what comes with it.
     pub appimage: Option<AppImageAssets>,
     /// The smaller setups the release has for some earlier versions.
     pub updates: Vec<SmallUpdate>,
@@ -449,6 +456,8 @@ impl Manifest {
             Asset::AppImage => assets()
                 .find(|asset| asset["name"].as_str().is_some_and(is_appimage_asset))
                 .context("the release has no AppImage")?,
+            Asset::Portable => named(&format!("Cordrust-{version}-windows-x86_64.zip"))
+                .context("the release has no Windows zip")?,
         };
         let name = asset["name"].as_str().unwrap_or_default().to_owned();
         let measure = |asset: &serde_json::Value| -> Result<(u64, [u8; 32])> {
@@ -499,7 +508,7 @@ impl Manifest {
         let url = address(asset)?;
         let appimage = match kind {
             Asset::Setup => None,
-            Asset::AppImage => {
+            Asset::AppImage | Asset::Portable => {
                 let companion = |suffix: &str| -> Result<Url> {
                     address(
                         named(&format!("{name}{suffix}"))
@@ -507,7 +516,7 @@ impl Manifest {
                     )
                 };
                 Some(AppImageAssets {
-                    zsync: companion(".zsync")?,
+                    zsync: (kind == Asset::AppImage).then(|| companion(".zsync")).transpose()?,
                     manifest: companion(".manifest")?,
                 })
             }
@@ -527,7 +536,7 @@ impl Manifest {
         };
         let updates = match kind {
             Asset::Setup => assets().filter_map(update).collect(),
-            Asset::AppImage => Vec::new(),
+            Asset::AppImage | Asset::Portable => Vec::new(),
         };
         Ok(Self {
             version,
@@ -799,6 +808,15 @@ fn final_name(version: &Version) -> String {
     format!("gravecord-setup-{version}.exe")
 }
 
+/// The name a downloaded update is kept under: a setup's own, or that of the portable zip.
+fn staged_name(manifest: &Manifest) -> String {
+    if manifest.appimage.is_some() {
+        manifest.name.clone()
+    } else {
+        final_name(&manifest.version)
+    }
+}
+
 /// Where the bytes of `done` are kept while it downloads.
 fn partial_name(done: &Path) -> PathBuf {
     done.with_extension("exe.part")
@@ -814,7 +832,7 @@ pub async fn download(
     progress: &dyn Fn(u64, u64),
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let done = dir.join(final_name(&manifest.version));
+    let done = dir.join(staged_name(manifest));
     if done.exists() {
         if verify_file(&done, manifest.size, &manifest.sha256).is_ok() {
             return Ok(done);
@@ -1584,8 +1602,9 @@ pub fn configured_feed() -> Result<Url> {
 }
 
 /// The title bar button was clicked while "Update Ready!" showed: starts the verified setup file, which closes the app
-/// when it is ready to replace it and starts the new one (`--launch`). An AppImage is replaced here; the caller quits.
-pub fn quit_and_install() -> Result<()> {
+/// when it is ready to replace it and starts the new one (`--launch`). An AppImage and a portable copy are replaced
+/// here: then `true`, and the new version starts once the caller has quit.
+pub fn quit_and_install() -> Result<bool> {
     let ready = READY
         .lock()
         .ok()
@@ -1598,9 +1617,15 @@ pub fn quit_and_install() -> Result<()> {
             &target,
             crate::storage::is_capture_run(),
             relaunch_when_closed,
-        );
+        )
+        .map(|()| true);
     }
     let exe = std::env::current_exe()?;
+    #[cfg(windows)]
+    if let Some(dir) = portable_dir(&exe) {
+        let start = |exe: &Path| crate::relaunch::start_successor_at(exe);
+        return replace_portable(&ready, &dir, crate::storage::is_capture_run(), start).map(|()| true);
+    }
     let dir = installed_dir(&exe).context("this copy of Cordrust is not installed")?;
     apply_with(
         &ready,
@@ -1617,6 +1642,7 @@ pub fn quit_and_install() -> Result<()> {
             )
         },
     )
+    .map(|()| false)
 }
 
 /// Starts the background updater, once, and lets it reach the window of the current session. Does nothing in a
@@ -1646,6 +1672,11 @@ pub fn attach(sender: UnboundedSender<Update>) {
                 else {
                     return;
                 };
+                // What the update that started this copy left.
+                #[cfg(windows)]
+                if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(portable_dir) {
+                    clear_portable_leftovers(&dir);
+                }
                 runtime.block_on(async {
                     let mut requested = false;
                     loop {
@@ -1847,7 +1878,7 @@ fn report_progress(done: u64, total: u64) {
 }
 
 /// What this copy updates from, and the running file: a Windows install takes the setup, a Linux
-/// AppImage the release's AppImage. Anything else is not updated here.
+/// AppImage the release's AppImage, a portable Windows copy the release's zip. Anything else is not updated here.
 fn updatable() -> Option<(Asset, Option<PathBuf>)> {
     #[cfg(target_os = "linux")]
     {
@@ -1856,6 +1887,9 @@ fn updatable() -> Option<(Asset, Option<PathBuf>)> {
     #[cfg(not(target_os = "linux"))]
     {
         let exe = std::env::current_exe().ok()?;
+        if portable_dir(&exe).is_some() {
+            return Some((Asset::Portable, None));
+        }
         installed_dir(&exe).map(|_| (Asset::Setup, Some(exe)))
     }
 }
@@ -1976,7 +2010,7 @@ async fn refresh_with_notes(
         .and_then(|exe| Some((manifest.small_update(current)?, exe)));
     let wanted = match source.kind {
         Asset::Setup => source.dir.join(final_name(&manifest.version)),
-        Asset::AppImage => source.dir.join(&manifest.name),
+        Asset::AppImage | Asset::Portable => source.dir.join(&manifest.name),
     };
     keep.extend([
         wanted.clone(),
@@ -2022,6 +2056,12 @@ async fn refresh_with_notes(
         (Asset::AppImage, None) => bail!("no running AppImage to update"),
         #[cfg(not(target_os = "linux"))]
         (Asset::AppImage, _) => bail!("AppImage updates are supported on Linux only"),
+        (Asset::Portable, _) => {
+            let companions = manifest.appimage.as_ref().context("the release has no signed manifest")?;
+            let signed = fetch_small(source.client, &companions.manifest).await?;
+            verify_package_manifest(&signed, &manifest, source.public_key)?;
+            download(source.client, &manifest, source.dir, hooks.progress).await?
+        }
         (Asset::Setup, _) => {
             fetch_verified(
                 source.client,
@@ -2161,10 +2201,8 @@ pub fn appimage_path() -> Option<PathBuf> {
 }
 
 /// A zsync control file or an update manifest larger than this is not read (a 150 MB AppImage's is about 250 KB).
-#[cfg(target_os = "linux")]
 const MAX_SIDECAR_BYTES: usize = 16 << 20;
 
-#[cfg(target_os = "linux")]
 async fn fetch_small(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>> {
     let response = client.get(url.clone()).send().await?;
     if !response.status().is_success() {
@@ -2173,33 +2211,33 @@ async fn fetch_small(client: &reqwest::Client, url: &Url) -> Result<Vec<u8>> {
     read_limited(response, MAX_SIDECAR_BYTES, READ_TIMEOUT).await
 }
 
-/// Checks an AppImage's update manifest (`cargo xtask package-linux --appimage`): the Ed25519 signature over the
-/// manifest against `public_key`, then that it names the release's version, the AppImage's name and size, and the
-/// SHA-256 GitHub reports for it. Returns that SHA-256, which the assembled file must have.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub fn verify_appimage_manifest(
+/// Checks the update manifest of an AppImage (`cargo xtask package-linux --appimage`) or a portable zip (`cargo xtask
+/// sign-portable`): the Ed25519 signature over the manifest against `public_key`, then that it names the release's
+/// version, the file's name and size, and the SHA-256 GitHub reports for it. Returns that SHA-256, which the downloaded
+/// file must have.
+pub fn verify_package_manifest(
     signed: &[u8],
     release: &Manifest,
     public_key: &[u8; 32],
 ) -> Result<[u8; 32]> {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let outer: serde_json::Value =
-        serde_json::from_slice(signed).context("the AppImage's update manifest is not valid")?;
+        serde_json::from_slice(signed).context("the update manifest is not valid")?;
     let manifest = outer["manifest"]
         .as_str()
-        .context("the AppImage's update manifest holds no manifest")?;
+        .context("the update manifest holds no manifest")?;
     let signature = outer["signature"].as_str().unwrap_or_default().trim();
     if signature.len() != 128 || !signature.is_ascii() {
-        bail!("the AppImage's update manifest is not signed");
+        bail!("the update manifest is not signed");
     }
     let mut bytes = [0u8; 64];
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16)
-            .context("the AppImage's signature is not hex")?;
+            .context("the update manifest's signature is not hex")?;
     }
     let key = VerifyingKey::from_bytes(public_key).context("the release key is not valid")?;
     key.verify(manifest.as_bytes(), &Signature::from_bytes(&bytes))
-        .map_err(|_| anyhow::anyhow!("the AppImage's update manifest is not signed with the release key"))?;
+        .map_err(|_| anyhow::anyhow!("the update manifest is not signed with the release key"))?;
     let manifest: serde_json::Value =
         serde_json::from_str(manifest).context("the signed update manifest is not valid")?;
     if manifest["format"].as_u64() != Some(1) {
@@ -2211,23 +2249,23 @@ pub fn verify_appimage_manifest(
         .context("the signed update manifest names no version")?;
     not_uploading(&named, &release.version)?;
     if named != release.version {
-        bail!("the AppImage is version {named}, not the {} the release names", release.version);
+        bail!("the update is version {named}, not the {} the release names", release.version);
     }
     let package = &manifest["package"];
     if package["name"].as_str() != Some(release.name.as_str()) {
-        bail!("the signed update manifest names another AppImage");
+        bail!("the signed update manifest names another file");
     }
     if package["size"].as_u64() != Some(release.size) {
-        bail!("the AppImage is not the size its signed manifest names");
+        bail!("the update is not the size its signed manifest names");
     }
     let sha256 = decode_hash(package["sha256"].as_str().unwrap_or_default())?;
     if sha256 != release.sha256 {
-        bail!("the AppImage does not match its signed manifest");
+        bail!("the update does not match its signed manifest");
     }
     Ok(sha256)
 }
 
-/// Downloads the release's AppImage into `dir`: its signed manifest is checked first ([`verify_appimage_manifest`]),
+/// Downloads the release's AppImage into `dir`: its signed manifest is checked first ([`verify_package_manifest`]),
 /// then the blocks of `running` are reused and only the others fetched by range (zsync), each checked against the
 /// control file, and the whole against the control file's SHA-1 and the manifest's SHA-256. A file that fails is
 /// deleted. A finished one left by an earlier run is reused when it verifies.
@@ -2246,7 +2284,8 @@ pub async fn fetch_appimage(
         .context("the release has no AppImage update files")?;
     std::fs::create_dir_all(dir)?;
     let signed = fetch_small(client, &assets.manifest).await?;
-    let sha256 = verify_appimage_manifest(&signed, manifest, public_key)?;
+    let sha256 = verify_package_manifest(&signed, manifest, public_key)?;
+    let zsync = assets.zsync.as_ref().context("the release has no AppImage control file")?;
     let done = dir.join(&manifest.name);
     if done.exists() {
         if verify_file(&done, manifest.size, &sha256).is_ok() {
@@ -2254,13 +2293,13 @@ pub async fn fetch_appimage(
         }
         let _ = std::fs::remove_file(&done);
     }
-    let control = zsync_rs::ControlFile::parse(&fetch_small(client, &assets.zsync).await?[..])
+    let control = zsync_rs::ControlFile::parse(&fetch_small(client, zsync).await?[..])
         .map_err(|error| anyhow::anyhow!("the AppImage's control file is not valid: {error}"))?;
     if control.length != manifest.size {
         bail!("the AppImage's control file is for another size");
     }
     // Relative block addresses resolve against the control file's folder, the release's downloads.
-    let base = assets.zsync.join(".")?.to_string();
+    let base = zsync.join(".")?.to_string();
     let agent = ureq::Agent::config_builder()
         .https_only(!base.starts_with("http://127.0.0.1"))
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -2360,6 +2399,124 @@ fn relaunch_when_closed(appimage: &Path) -> std::io::Result<()> {
         .process_group(0)
         .spawn()
         .map(drop)
+}
+
+// ---- the portable Windows copy ----
+
+const PORTABLE_EXE: &str = "cordrust.exe";
+/// Beside the exe while an update goes in: the new files, and the ones they take the place of.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const PORTABLE_NEW: &str = ".cordrust-new";
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const PORTABLE_OLD: &str = ".cordrust-old";
+/// The inflated zip is at most this (0.9.0 is 131 MB).
+const MAX_PORTABLE_BYTES: usize = 1 << 30;
+
+/// The folder of a portable Windows copy: `exe` stands beside its assets and the WebView2 loader, which only the
+/// portable package has.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn portable_dir(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    (dir.join("app/assets").is_dir() && dir.join("WebView2Loader.dll").is_file() && installed_dir(exe).is_none())
+        .then(|| dir.to_owned())
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn clear_portable_leftovers(dir: &Path) {
+    for name in [PORTABLE_NEW, PORTABLE_OLD] {
+        let _ = std::fs::remove_dir_all(dir.join(name));
+    }
+}
+
+/// The files of a portable zip, by their place in the copy's folder: the zip holds them in a folder of its own.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn portable_files(zip: &[u8]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let entries = crate::plugins::zip_preview::unzip(zip, MAX_PORTABLE_BYTES, MAX_PORTABLE_BYTES)
+        .map_err(|error| anyhow::anyhow!("the update cannot be unpacked: {error}"))?;
+    let mut files = Vec::with_capacity(entries.len());
+    for (name, data, size) in entries {
+        if name.ends_with('/') {
+            continue;
+        }
+        let path: PathBuf = name.split('/').skip(1).collect();
+        let inside = path.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        if path.as_os_str().is_empty() || !inside || name.contains(['\\', ':']) || data.len() != size {
+            bail!("the update holds a file that does not belong: {name}");
+        }
+        files.push((path, data));
+    }
+    if !files.iter().any(|(path, _)| path == Path::new(PORTABLE_EXE)) {
+        bail!("the update holds no {PORTABLE_EXE}");
+    }
+    Ok(files)
+}
+
+/// Puts the portable zip's files in place of `dir`'s and starts the new version (`relaunch`), which waits for this one
+/// to quit. Windows lets a running exe and a loaded DLL be renamed, not overwritten. When a file cannot be replaced,
+/// the ones before it go back. Files the new version no longer has stay.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn replace_portable(
+    ready: &Ready,
+    dir: &Path,
+    capture: bool,
+    relaunch: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    if capture {
+        bail!("updates are never applied from a capture run");
+    }
+    verify_file(&ready.path, ready.manifest.size, &ready.manifest.sha256)?;
+    let files = portable_files(&std::fs::read(&ready.path)?)?;
+    clear_portable_leftovers(dir);
+    let (new, old) = (dir.join(PORTABLE_NEW), dir.join(PORTABLE_OLD));
+    let placed = (|| -> std::io::Result<()> {
+        let mut changed = Vec::new();
+        for (path, data) in &files {
+            if std::fs::read(dir.join(path)).is_ok_and(|now| now == *data) {
+                continue;
+            }
+            write_under(&new, path, |file| std::fs::write(file, data))?;
+            changed.push(path.as_path());
+        }
+        swap_files(dir, &new, &old, &changed)
+    })();
+    let _ = std::fs::remove_dir_all(&new);
+    placed.context("could not replace the program files")?;
+    let _ = std::fs::remove_file(&ready.path);
+    relaunch(&dir.join(PORTABLE_EXE)).context("could not start the updated version")
+}
+
+/// `write` on `path` under `root`, whose folders are made first.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn write_under(root: &Path, path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let file = root.join(path);
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    write(&file)
+}
+
+/// Moves `paths` from `new` into `dir`, and what they replace into `old`; all of them, or none.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn swap_files(dir: &Path, new: &Path, old: &Path, paths: &[&Path]) -> std::io::Result<()> {
+    let mut done: Vec<(&Path, bool)> = Vec::with_capacity(paths.len());
+    let swapped = paths.iter().try_for_each(|&path| {
+        let there = dir.join(path).exists();
+        if there {
+            write_under(old, path, |kept| std::fs::rename(dir.join(path), kept))?;
+        }
+        done.push((path, there));
+        write_under(dir, path, |target| std::fs::rename(new.join(path), target))
+    });
+    if swapped.is_err() {
+        for (path, there) in done.into_iter().rev() {
+            let _ = if there {
+                std::fs::rename(old.join(path), dir.join(path))
+            } else {
+                std::fs::remove_file(dir.join(path))
+            };
+        }
+    }
+    swapped
 }
 
 pub mod launch;

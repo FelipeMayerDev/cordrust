@@ -4280,7 +4280,10 @@ impl Root {
             Update::Tray(action) => self.tray_action(action, cx),
             Update::Mcp(call) => self.mcp_call(call, cx),
             Update::McpConnection(connected) => self.mcp_connection(connected, cx),
-            Update::Updater => cx.notify(),
+            Update::Updater => {
+                self.announce_update(cx);
+                cx.notify();
+            }
             // Not in the pinned client: what became of FockyTV's live of a Go Live of ours.
             Update::PluginFockyTv(notice) => self.plugin_fockytv_notify(*notice, cx),
             Update::PluginFockyTvFell => self.stream_stop(cx),
