@@ -93,6 +93,7 @@ impl Root {
                     && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)
             })
             || self.fockytv_remote_camera_room(state.user_id).is_some()
+            || self.p2p_camera(state.user_id)
     }
 
     pub(in crate::ui) fn fockytv_camera_start(&mut self, device: String) {

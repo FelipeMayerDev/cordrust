@@ -36,6 +36,7 @@ use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::format::{Codec, FormatParams};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
+use str0m::channel::ChannelId;
 use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -147,6 +148,10 @@ impl Config {
 pub enum Event {
     /// ICE and DTLS are up: media written from now on goes out. `location` is the session's address.
     Connected { location: String },
+    /// The viewer's data channel is open ([`Handle::control`]). Only a viewer that offered one has it.
+    ControlOpen,
+    /// A message from the viewer, over its data channel. Any number of these arrive.
+    Control(Vec<u8>),
     /// The endpoint understood the offer and would not take it: its status and its reason.
     Refused { status: u16, reason: String },
     /// The session did not come up, or fell once it was up.
@@ -176,6 +181,7 @@ pub enum Failure {
 ///
 /// The session ends when the handle is stopped, or when the last reference to it is dropped.
 pub struct Handle {
+    control: mpsc::Sender<Vec<u8>>,
     video: mpsc::Sender<VideoFrame>,
     audio: Option<mpsc::Sender<Box<[u8]>>>,
     signals: Arc<Signals>,
@@ -240,6 +246,11 @@ impl Handle {
         self.audio
             .as_ref()
             .is_none_or(|audio| audio.try_send(packet).is_ok())
+    }
+
+    /// Queues one message for the viewer's data channel. It is lost when there is none, or no room in it.
+    pub fn control(&self, message: Vec<u8>) -> bool {
+        self.control.try_send(message).is_ok()
     }
 
     /// Whether the session took the endpoint's answer and the media is going. Before that, what a feed queues stays
@@ -313,8 +324,12 @@ impl Publisher {
     }
 }
 
+/// Messages waiting for the data channel.
+const CONTROL_QUEUE: usize = 64;
+
 /// The publisher's end of a [`Handle`].
 struct Feed {
+    control: mpsc::Receiver<Vec<u8>>,
     video: mpsc::Receiver<VideoFrame>,
     audio: Option<mpsc::Receiver<Box<[u8]>>>,
     signals: Arc<Signals>,
@@ -324,12 +339,14 @@ struct Feed {
 
 /// A handle, and the publisher's end of it.
 fn feed(audio: bool) -> (Arc<Handle>, Feed) {
+    let (control, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (video, video_rx) = mpsc::channel(VIDEO_QUEUE);
     let (audio, audio_rx) = audio.then(|| mpsc::channel(AUDIO_QUEUE)).unzip();
     let signals = Arc::new(Signals::default());
     let (stop, stopped) = watch::channel(false);
     let (finished, done) = watch::channel(false);
     let handle = Arc::new(Handle {
+        control,
         video,
         audio,
         signals: signals.clone(),
@@ -337,6 +354,7 @@ fn feed(audio: bool) -> (Arc<Handle>, Feed) {
         done,
     });
     let feed = Feed {
+        control: control_rx,
         video: video_rx,
         audio: audio_rx,
         signals,
@@ -359,6 +377,7 @@ async fn answer_on(
     let (handle, feed) = feed(media.engine.audio.is_some());
     tokio::spawn(async move {
         let Feed {
+            control,
             video,
             audio,
             signals,
@@ -366,7 +385,7 @@ async fn answer_on(
             finished,
         } = feed;
         let failure = media
-            .carry(&events, &signals, &label, video, audio, stopped)
+            .carry(&events, &signals, &label, control, video, audio, stopped)
             .await;
         media.close().await;
         info!(location = label, bytes = media.engine.sent, ?failure, "whip: P2P session over");
@@ -386,13 +405,14 @@ struct Outcome {
 
 async fn run(config: Config, events: mpsc::UnboundedSender<Event>, feed: Feed) {
     let Feed {
+        control,
         video,
         audio,
         signals,
         stopped,
         finished,
     } = feed;
-    let outcome = session(&config, &events, video, audio, &signals, stopped).await;
+    let outcome = session(&config, &events, control, video, audio, &signals, stopped).await;
     end(&events, outcome, &finished);
 }
 
@@ -413,6 +433,7 @@ fn end(events: &mpsc::UnboundedSender<Event>, outcome: Outcome, finished: &watch
 async fn session(
     config: &Config,
     events: &mpsc::UnboundedSender<Event>,
+    control: mpsc::Receiver<Vec<u8>>,
     video: mpsc::Receiver<VideoFrame>,
     audio: Option<mpsc::Receiver<Box<[u8]>>>,
     signals: &Signals,
@@ -442,7 +463,7 @@ async fn session(
     let failure = match media.engine.accept(sdp) {
         Ok(()) => {
             media
-                .carry(events, signals, &location, video, audio, stopped)
+                .carry(events, signals, &location, control, video, audio, stopped)
                 .await
         }
         Err(error) => {
@@ -681,11 +702,13 @@ impl Media {
     }
 
     /// The media loop: until the handle stops the session, the endpoint goes silent, or the engine fails.
+    #[allow(clippy::too_many_arguments)]
     async fn carry(
         &mut self,
         events: &mpsc::UnboundedSender<Event>,
         signals: &Signals,
         location: &str,
+        mut control: mpsc::Receiver<Vec<u8>>,
         mut video: mpsc::Receiver<VideoFrame>,
         mut audio: Option<mpsc::Receiver<Box<[u8]>>>,
         mut stopped: watch::Receiver<bool>,
@@ -729,6 +752,9 @@ impl Media {
             tokio::select! {
                 biased;
                 _ = stopped.changed() => return None,
+                Some(message) = control.recv() => if let Step::Over(failure) = engine.say(message, socket, &told).await {
+                    return failure;
+                },
                 frame = video.recv(), if video_open => match frame {
                     Some(frame) => if let Step::Over(failure) = engine.picture(frame, socket, &told).await {
                         return failure;
@@ -768,6 +794,8 @@ impl Media {
 /// str0m's engine for one session, and what the answer settled on it.
 struct Engine {
     rtc: Rtc,
+    /// The viewer's data channel, once open.
+    control: Option<ChannelId>,
     /// The offer as sent, and what its answer is handed to.
     offer: String,
     pending: Option<SdpPendingOffer>,
@@ -802,6 +830,7 @@ impl Engine {
     fn with(rtc: Rtc, offer: String, pending: Option<SdpPendingOffer>, video: Mid, audio: Option<Mid>) -> Self {
         Self {
             rtc,
+            control: None,
             offer,
             pending,
             video,
@@ -994,6 +1023,17 @@ impl Engine {
         self.drain(socket, told).await
     }
 
+    /// One message on the viewer's data channel, lost when that has no room.
+    async fn say(&mut self, message: Vec<u8>, socket: &UdpSocket, told: &Told<'_>) -> Step {
+        let Some(mut channel) = self.control.and_then(|id| self.rtc.channel(id)) else {
+            return Step::Waiting;
+        };
+        if !matches!(channel.write(true, &message), Ok(true)) {
+            debug!("whip: a control message was dropped");
+        }
+        self.drain(socket, told).await
+    }
+
     /// Sends what the engine has to send and takes its events, until it names its next deadline.
     async fn drain(&mut self, socket: &UdpSocket, told: &Told<'_>) -> Step {
         self.wake = None;
@@ -1036,6 +1076,13 @@ impl Engine {
                         let _ = told.events.send(Event::Connected {
                             location: told.location.to_owned(),
                         });
+                    }
+                    RtcEvent::ChannelOpen(id, _) => {
+                        self.control = Some(id);
+                        let _ = told.events.send(Event::ControlOpen);
+                    }
+                    RtcEvent::ChannelData(data) => {
+                        let _ = told.events.send(Event::Control(data.data));
                     }
                     RtcEvent::KeyframeRequest(request) => {
                         debug!(location = told.location, kind = ?request.kind, "whip: keyframe asked");

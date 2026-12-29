@@ -276,6 +276,7 @@ analytics service, so there is nothing of yours that I receive, keep or could se
 | GitHub API and downloads | Update checks and update downloads (installed copies only) | Yes |
 | Cloudflare and Google DNS-over-HTTPS | Looking up Discord's hosts when the system DNS fails to reach them | Yes, only after that failure |
 | FockyTV (`fockytv.felipemayer.com.br`) and its LiveKit | FockyTV plugin: Go Live, camera and the streams of a call | Yes, until you turn the plugin off |
+| People in your call, directly, and a public STUN server (Google or Cloudflare) | P2PShare plugin: screen and camera without a server | No, plugin only |
 | BetterDiscord theme store | The Store tab in Themes settings | Only when you open it |
 | Spotify (images, embedded player; API only if your Discord account has Spotify connected) | Activities, Spotify link players, Listen Along | Yes, as in the official app |
 | Twitch and YouTube image servers, the GIF provider's image host | Activity pictures and GIF previews | Yes, as in the official app |
@@ -822,8 +823,9 @@ Download Cordrust only from its [Releases](https://github.com/FelipeMayerDev/cor
 3. The executable is not code-signed, so Windows SmartScreen warns on first run.
 
 The captcha and Activities need the WebView2 Runtime, which Windows 11 already has. Settings and sign-in live in
-`%LOCALAPPDATA%\gravecord`. Cordrust has no Windows installer yet: Settings > Cordrust says when a new version is out,
-and you download the new zip.
+`%LOCALAPPDATA%\gravecord`. Cordrust has no Windows installer yet, but the portable copy updates itself: a notification
+says when a new version is ready, and the title bar's **Update Ready!** button puts it in place and starts it. Versions
+up to 0.9.0 cannot do that: replace those by hand with the new zip.
 
 ### Linux
 
@@ -850,8 +852,10 @@ KWallet) when one is running.
 Cordrust publishes a self-updating AppImage and a portable Windows zip. The Windows installer steps below apply to a
 setup you build yourself with `cargo xtask package`.
 
-On Windows the updater runs for installs with `install.manifest` in the installation folder. Portable folders and
-development builds never replace themselves. See [Linux](#linux) for updates on each Linux package format.
+On Windows the updater runs for installs with `install.manifest` in the installation folder, and for the portable copy
+from the Releases page. A portable copy takes the release's zip, checked against a manifest signed with the same release
+key, and swaps its files when you click the button, going back to the old ones if a file cannot be replaced. Development
+builds never replace themselves. See [Linux](#linux) for updates on each Linux package format.
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > Cordrust.

@@ -219,6 +219,8 @@ pub(crate) struct Shared {
     pub user_mix: Mutex<std::collections::HashMap<u64, (f32, bool)>>,
     /// Lock-free / device-pulled playout bus shared with the playback callback and watched streams.
     pub playout: Arc<CallPlayout>,
+    /// Messages between the Cordrust clients of the call, inside its voice packets.
+    pub side: Arc<crate::side_channel::SideChannel>,
     /// Periodic WebRTC-shaped telemetry read by [`crate::Controls::rtc_stats`].
     pub rtc_stats: Arc<RtcStatsStore>,
 }
@@ -233,6 +235,7 @@ impl Default for Shared {
             hub,
             user_mix: Mutex::default(),
             playout,
+            side: Arc::default(),
             rtc_stats: Arc::default(),
         }
     }
@@ -1609,6 +1612,9 @@ pub(crate) async fn run(
                     0.0
                 };
                 sent_voice.clear();
+                if enabled && send_steps.is_empty() && !send_pacer.speaking() && shared.side.pending() {
+                    send_steps.push(Step::Side { timestamp: send_pacer.passed() });
+                }
                 for step in send_steps.drain(..) {
                     let (data, timestamp) = match step {
                         Step::Speaking(on) => {
@@ -1628,8 +1634,13 @@ pub(crate) async fn run(
                             }
                             soft_clip.apply(&mut stereo);
                             let length = encoder.encode_float(&stereo, &mut encoded).map_err(|_| "Opus encoding failed")?;
+                            let carried = shared.side.carry(&encoded[..length]);
                             let encrypted = dave
-                                .encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &encoded[..length])
+                                .encrypt(
+                                    davey::MediaType::AUDIO,
+                                    davey::Codec::OPUS,
+                                    carried.as_deref().unwrap_or(&encoded[..length]),
+                                )
                                 .map_err(|_| "DAVE audio encryption failed")?
                                 .into_owned();
                             local_audio_encrypt_ok += 1;
@@ -1640,6 +1651,16 @@ pub(crate) async fn run(
                             let silence_pcm = [0.0f32; rtp::FRAME_SAMPLES as usize * 2];
                             let _ = encoder.encode_float(&silence_pcm, &mut encoded);
                             (davey::OPUS_SILENCE_PACKET.to_vec(), timestamp)
+                        }
+                        Step::Side { timestamp } => {
+                            let Some(carried) = shared.side.carry(&davey::OPUS_SILENCE_PACKET) else {
+                                continue;
+                            };
+                            let encrypted = dave
+                                .encrypt(davey::MediaType::AUDIO, davey::Codec::OPUS, &carried)
+                                .map_err(|_| "DAVE audio encryption failed")?
+                                .into_owned();
+                            (encrypted, timestamp)
                         }
                     };
                     let header = rtp::header(sequence, timestamp, ssrc);
@@ -2436,7 +2457,8 @@ pub(crate) async fn run(
                     continue;
                 };
                 tally[2] += 1;
-                if controls.borrow().self_deaf || !dave.media_ready() {
+                let deaf = controls.borrow().self_deaf;
+                if (deaf && !shared.side.is_open()) || !dave.media_ready() {
                     continue;
                 }
                 if !dave.admits(user) {
@@ -2445,6 +2467,7 @@ pub(crate) async fn run(
                 }
                 let opus = match dave.decrypt(user, davey::MediaType::AUDIO, &rtp.payload) {
                     Ok(opus) => opus,
+                    Err(_) if deaf => continue,
                     Err(reason) => {
                         decryption_failures += 1;
                         receive_drops.record_decrypt_failure(reason);
@@ -2456,7 +2479,16 @@ pub(crate) async fn run(
                 };
                 tally[3] += 1;
                 resumed_audio.decrypted(user);
-                remote_speaking.on_audio_packet(user, &opus, arrived);
+                let carrier = shared.side.take(user, &opus);
+                if deaf {
+                    continue;
+                }
+                // The silence a side channel piece rode in is not speech: a run of them must not light the ring.
+                let only_side = carrier.as_deref() == Some(&davey::OPUS_SILENCE_PACKET[..]);
+                let opus = carrier.unwrap_or(opus);
+                if !only_side {
+                    remote_speaking.on_audio_packet(user, &opus, arrived);
+                }
                 let _ = playout.push_packet_for(session_gen, rtp.ssrc, rtp.sequence, rtp.timestamp, &opus);
             },
             event = async {

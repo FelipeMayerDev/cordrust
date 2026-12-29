@@ -50,7 +50,9 @@ set name and "Made for gravecord" label (both credit upstream).
 | `fockytv` counts as a release branch for `cargo xtask package*` | `RELEASE_BRANCHES` in `xtask/src/package.rs` |
 | Linux: self-updating `cordrust-<ver>-x86_64.AppImage` with `.zsync` and a signed `.manifest`, made by `cargo xtask package-linux --appimage` (podman); `libvpx` in the container | `xtask/src/package_linux.rs` (`NAME`, `--bin`), `packaging/appimage/*`, `packaging/linux/gravecord.desktop` (`Name=Cordrust`, `Exec=cordrust`), `is_appimage_asset` in `updater.rs` |
 | Windows: portable zip only, no installer, cross-built from Linux | `tools/cross/*` (`build-gravecord.sh`, `build-libvpx.sh`, `fetch-tools.sh`, `package-portable.sh`, `compat-libs/`, `patches/gpui-runtime-shaders.patch`, `README.md`) |
-| A portable Windows copy checks Cordrust's releases and offers the download page ("Download" in Settings > Cordrust) | `portable_check` and `portable_offer` in `updater.rs`, `Status::portable_offer`, `UpdaterAction::OpenReleases` in `ui/settings/tester.rs` |
+| Windows: the portable copy updates itself from the button, from the zip and its signed `.manifest` | `Asset::Portable`, `portable_dir`, `replace_portable` in `updater.rs`, `start_successor_at` in `relaunch.rs`, `unzip` in `plugins/zip_preview.rs`, `cargo xtask sign-portable` in `xtask/src/package.rs` |
+| A ready update is announced in a notification, whose click is the button's | `announce_update` in `ui/update_button.rs`, `Action::InstallUpdate` in `plugin_hooks/plugin_notifications.rs` |
+| A Windows copy that is neither installed nor that portable package checks Cordrust's releases and offers the download page ("Download" in Settings > Cordrust) | `portable_check` and `portable_offer` in `updater.rs`, `Status::portable_offer`, `UpdaterAction::OpenReleases` in `ui/settings/tester.rs` |
 
 Release steps: see the build notes in `tools/cross/README.md`. Files go to `gh release create v<ver> -R
 FelipeMayerDev/cordrust --target fockytv`.
@@ -70,6 +72,18 @@ A port of the Vencord FockyTV plugin: Go Live goes to FockyTV's server, plus liv
 | Voice hooks: `StreamMirror` (a second consumer of a Go Live's encoded video and Opus audio), `share_locally` (Go Live with no Discord connection), external streams fed to the video hub | `crates/dc-voice/src/lib.rs`, `stream_conn.rs` (`mirror` through `start_capture` and `run`, the audio loop also encodes for the mirror), `video/external.rs`, `video/mod.rs`, `video/sender.rs` |
 | VP8 decoding for LiveKit lives: libvpx decoder, and `LiveDecoder` accepting `VideoCodec::Vp8` (rides the H.264 `Decoder` path) | `crates/dc-media/src/decode/vp8.rs`, `decode/mod.rs`, `crates/dc-media/build.rs`, `Decoders::codec` in `dc-voice/src/video/receive.rs` |
 
+## P2PShare plugin
+
+Screen and camera straight between the members of a call, with no server and apart from FockyTV.
+
+| Part | Where |
+|---|---|
+| Plugin definition and setting | `P2PShare` in `plugins/registry.rs` and `plugins/tags.rs`, `PLUGINS.md` |
+| Announcements, offers and answers, the WebRTC sessions of sharer and viewer | `app/src/net/p2p_share.rs`, `Request::PluginP2pShare` in `net.rs` |
+| Buttons, tiles, camera subscriptions, viewers | `app/src/ui/plugin_hooks/p2p_share.rs`, `Call::p2p` in `ui/voice.rs`, hooks in `voice_video.rs`, `voice_view.rs`, `overlay.rs` |
+| The call's side channel: messages in the padding of Opus packets | `crates/dc-voice/src/side_channel.rs`, `Step::Side` in `capture.rs`, the audio send and receive paths of `session.rs` |
+| Direct viewer with sound | `Subscriber::direct` in `crates/dc-livekit/src/lib.rs` |
+
 ## Shared controller (Go Live gamepad)
 
 Viewers of your Go Live can ask to play with a virtual gamepad, and the host grants or revokes it.
@@ -78,7 +92,8 @@ Viewers of your Go Live can ask to play with a virtual gamepad, and the host gra
 |---|---|
 | Pairing, protocol, virtual devices (Linux uinput, Windows ViGEm) | `crates/dc-shared-controller` |
 | UI: request button in the middle of the call bar, host panel, session synced across streams | `app/src/ui/shared_controller.rs`, `shared_controller_panel` in `voice_view.rs` and `dm_call_view.rs` |
-| Windows gamepad runtimes installer script | `packaging/windows-gamepad-runtimes.ps1` |
+| Transport: the live's LiveKit room, or the data channel of a P2P share | `crates/dc-livekit/src/control.rs`, `Hub::controller` in `app/src/net/p2p_share.rs`, `Event::Control` in `crates/dc-whip`, `DirectConfig::control` in `crates/dc-livekit` |
+| Windows gamepad libraries in the portable package | `tools/cross/package-portable.sh`, `fetch-tools.sh` (SDL2), `compat-libs/ViGEmClient.dll`, built by `packaging/windows-gamepad-runtimes.ps1` |
 
 ## Voice, camera and media
 

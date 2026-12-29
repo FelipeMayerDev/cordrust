@@ -39,6 +39,7 @@ pub(crate) struct Call {
     /// Our camera is on (`Event::VideoState`), reported as `self_video` in op 4.
     pub camera: bool,
     pub(super) fockytv_cameras: super::plugin_hooks::fockytv::Cameras,
+    pub(super) p2p: super::plugin_hooks::p2p_share::P2pCall,
     camera_sounds: super::voice_sounds::CameraSounds,
     /// Negotiated DAVE protocol version (`0` when unencrypted / Stage transport-only; `1` once DAVE is active).
     pub dave_version: u16,
@@ -67,7 +68,12 @@ pub(crate) struct Call {
 
 impl Call {
     pub(super) fn camera_wanted(&self) -> bool {
-        self.fockytv_cameras.publishing() || self.controls.camera_wanted()
+        self.camera_outside_discord() || self.controls.camera_wanted()
+    }
+
+    /// Our camera goes to FockyTV or to the P2P peers, and Discord is not told of it.
+    pub(super) fn camera_outside_discord(&self) -> bool {
+        self.fockytv_cameras.publishing() || self.p2p.publishing()
     }
 
     /// `getUserIds()` is more than this client (module 83942 `c`).
@@ -238,7 +244,7 @@ impl Root {
             self_mute: self.engine_mute(),
             self_deaf: self.self_deaf,
             self_video: self.call.as_ref().is_some_and(|call| {
-                call.camera && !call.fockytv_cameras.publishing()
+                call.camera && !call.camera_outside_discord()
             }),
             flags: self.voice_flags(),
         });
@@ -341,6 +347,7 @@ impl Root {
             stats: Default::default(),
             camera: false,
             fockytv_cameras: Default::default(),
+            p2p: Default::default(),
             camera_sounds: Default::default(),
             guild,
             channel,
@@ -382,6 +389,7 @@ impl Root {
         let ever_multi = call.ever_multi;
         let used_background = call.used_background;
         let camera = call.camera;
+        let p2p = call.p2p;
         let controls = call.controls.rejoin();
         call.controls.disconnect();
         self.speaking.clear();
@@ -397,6 +405,7 @@ impl Root {
             restarted.ever_multi = ever_multi;
             restarted.used_background = used_background;
             restarted.camera = camera;
+            restarted.p2p = p2p;
         }
         if !tell {
             self.stores.voice_server = server;
@@ -505,6 +514,7 @@ impl Root {
             stats: Default::default(),
             camera: false,
             fockytv_cameras: Default::default(),
+            p2p: Default::default(),
             camera_sounds: Default::default(),
             guild: 0,
             channel,
@@ -542,6 +552,7 @@ impl Root {
             stats: Default::default(),
             camera: false,
             fockytv_cameras: Default::default(),
+            p2p: Default::default(),
             camera_sounds: Default::default(),
             guild,
             channel,
@@ -1065,7 +1076,7 @@ impl Root {
                 }
             }
             other => {
-                if !self.call.as_ref().is_some_and(|call| call.fockytv_cameras.publishing()) {
+                if !self.call.as_ref().is_some_and(Call::camera_outside_discord) {
                     self.on_video_event(&other);
                 }
             }

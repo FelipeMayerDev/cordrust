@@ -444,6 +444,22 @@ The fork's FockyTV plugin publishes Go Live and camera feeds to its LiveKit serv
 calls, adds presence badges, and carries soundboard events through the insider watch room. The Server setting
 selects the deployment. The plugin also supports peer-to-peer screen sharing.
 
+## P2PShare
+
+Cordrust's own, off by default. While it is on, the call's screen and camera buttons share straight from your PC with
+everyone in the call who also has it on: no Go Live, no link and no server. It is separate from FockyTV, and takes the
+buttons over when both are on. The clients find each other through the call itself, in the padding of its voice
+packets, which other clients skip.
+
+- People on the official client, or without the plugin, do not see the share.
+- There is no relay: when neither network allows a direct connection (some CGNAT and company networks), the viewer gets
+  a notice instead of the picture.
+- Every viewer costs the share's whole bitrate in upload. Viewers (1 to 10, 4 by default) limits how many each share
+  takes.
+- The peers see each other's IP address.
+- Where you may not speak (server mute, a Stage's audience), you cannot start sharing or watching.
+- The shared controller works on these shares too, over the same direct connection.
+
 ## Settings of the ported plugins
 
 Every setting of each original (`definePluginSettings`), its type and default there, and what it does here.

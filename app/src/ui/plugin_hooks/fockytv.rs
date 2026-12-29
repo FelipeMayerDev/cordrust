@@ -86,7 +86,7 @@ impl Root {
     /// live, or our own Go Live, which with FockyTV on has no Discord stream to set `self_stream`.
     pub(in crate::ui) fn goes_live(&self, state: &dc_state::VoiceState) -> bool {
         state.self_stream
-            || self.fockytv_live(state.user_id).is_some()
+            || self.shares_outside_discord(state.user_id)
             || (self.stores.current_user.as_ref().map(|me| me.id) == Some(state.user_id) && self.own_stream_active())
     }
 

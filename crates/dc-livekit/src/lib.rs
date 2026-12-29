@@ -24,7 +24,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub use control::{ControlConfig, ControlEvent, ControlSession, Participant, TOPIC as CONTROL_TOPIC, start as start_control};
+pub use control::{
+    ControlConfig, ControlEvent, ControlSession, MAX_PAYLOAD as CONTROL_MAX, Outgoing, Participant,
+    TOPIC as CONTROL_TOPIC, start as start_control,
+};
 pub use dc_whip::{Failure, VideoFrame};
 use livekit_protocol::{
     JoinResponse, ParticipantInfo, SignalTarget, TrackInfo, UpdateParticipantMetadata,
@@ -152,6 +155,8 @@ pub enum SubEvent {
         /// 48 kHz ticks, extended past the RTP timestamp's 32 bits.
         rtp_time: u64,
     },
+    /// A message from a direct publisher, over the data channel ([`DirectConfig::control`]).
+    Control(Vec<u8>),
     /// The room's publisher left: the live is over.
     PublisherLeft,
     Failed(Failure),
@@ -228,6 +233,7 @@ impl Handle {
 /// A watching session's handle. The session ends when it is stopped or dropped.
 pub struct SubHandle {
     keyframe: mpsc::UnboundedSender<()>,
+    control: mpsc::Sender<Vec<u8>>,
     stop: Stop,
 }
 
@@ -235,6 +241,12 @@ impl SubHandle {
     /// Asks every video track's publisher for a keyframe (a PLI through the server).
     pub fn request_keyframe(&self) {
         let _ = self.keyframe.send(());
+    }
+
+    /// Queues one message for a direct publisher ([`DirectConfig::control`]). It is lost when there is no channel, or
+    /// no room in it.
+    pub fn control(&self, message: Vec<u8>) -> bool {
+        self.control.try_send(message).is_ok()
     }
 
     pub async fn stop(&self) {
@@ -322,17 +334,19 @@ impl Publisher {
 pub struct Subscriber;
 
 impl Subscriber {
-    /// Receives video directly from a WebRTC publisher. The caller exchanges complete SDP over its signaling channel.
+    /// Receives media directly from a WebRTC publisher. The caller exchanges complete SDP over its signaling channel.
     pub fn direct(
         on: tokio::runtime::Handle,
+        config: DirectConfig,
         offer: tokio::sync::oneshot::Sender<String>,
         answer: tokio::sync::oneshot::Receiver<String>,
         events: mpsc::UnboundedSender<SubEvent>,
     ) -> Arc<SubHandle> {
         let (keyframe, keyframes) = mpsc::unbounded_channel();
+        let (control, controls) = mpsc::channel(64);
         let (stop, mut state) = stop_pair();
         on.spawn(async move {
-            let direct = direct_video(offer, answer, &events, keyframes);
+            let direct = direct_media(config, offer, answer, &events, keyframes, controls);
             tokio::select! {
                 biased;
                 _ = until_stopped(&mut state.stopped) => {}
@@ -345,7 +359,7 @@ impl Subscriber {
             let _ = events.send(SubEvent::Ended);
             state.finished.send_replace(true);
         });
-        Arc::new(SubHandle { keyframe, stop })
+        Arc::new(SubHandle { keyframe, control, stop })
     }
 
     /// Joins `config.room` as a viewer, subscribed to everything in it. What arrives comes on `events`.
@@ -365,21 +379,52 @@ impl Subscriber {
             let _ = events.send(SubEvent::Ended);
             stopped.finished.send_replace(true);
         });
-        Arc::new(SubHandle { keyframe, stop })
+        // A room has its own controllers (`control`): nothing takes a message here.
+        Arc::new(SubHandle { keyframe, control: mpsc::channel(1).0, stop })
     }
 }
 
-async fn direct_video(
+/// How a [`Subscriber::direct`] session watches.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectConfig {
+    /// An Opus line beside the video.
+    pub audio: bool,
+    /// A data channel beside the media, for the shared controller.
+    pub control: bool,
+    /// How long the answer, the connection and the first media may take.
+    pub start: Duration,
+    /// How long the media may stay quiet after that; `None` leaves the end to ICE, for a picture that may stand still.
+    pub idle: Option<Duration>,
+}
+
+impl DirectConfig {
+    /// Video alone, given up after six seconds without a picture.
+    pub const CAMERA: Self = Self {
+        audio: false,
+        control: false,
+        start: Duration::from_secs(6),
+        idle: Some(Duration::from_secs(6)),
+    };
+}
+
+async fn direct_media(
+    config: DirectConfig,
     send_offer: tokio::sync::oneshot::Sender<String>,
     answer: tokio::sync::oneshot::Receiver<String>,
     events: &mpsc::UnboundedSender<SubEvent>,
     mut keyframes: mpsc::UnboundedReceiver<()>,
+    mut controls: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), Failure> {
-    const START_TIMEOUT: Duration = Duration::from_secs(6);
-    let deadline = Instant::now() + START_TIMEOUT;
+    let deadline = Instant::now() + config.start;
     let mut peer = Peer::open(viewer(), &JoinResponse::default()).await?;
     let mut sdp = peer.rtc.sdp_api();
+    if config.audio {
+        sdp.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    }
     sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    if config.control {
+        sdp.add_channel("control".to_owned());
+    }
     let (offer, pending) = sdp.apply().ok_or_else(|| Failure::Session("could not offer direct video".into()))?;
     send_offer.send(offer.to_sdp_string()).map_err(|_| Failure::Disconnected)?;
     let answer = tokio::time::timeout_at(deadline.into(), answer)
@@ -388,28 +433,49 @@ async fn direct_video(
     accept(&mut peer.rtc, pending, &answer)?;
     let mut room = Room::default();
     let mut out = Out::default();
-    let mut video_by = deadline;
+    let mut media_by = Some(deadline);
+    let mut channel = None;
     let mut rtc = Vec::new();
     peer.input(Input::Timeout(Instant::now()), &mut rtc).await?;
     loop {
         let was_connected = out.connected;
+        for event in &rtc {
+            match event {
+                RtcEvent::ChannelOpen(id, _) => channel = Some(*id),
+                RtcEvent::ChannelData(data) => {
+                    let _ = events.send(SubEvent::Control(data.data.clone()));
+                }
+                _ => {}
+            }
+        }
         out.take(std::mem::take(&mut rtc))?;
         if out.connected && !was_connected {
             let _ = events.send(SubEvent::Connected);
         }
         for data in std::mem::take(&mut out.media) {
-            video_by = Instant::now() + START_TIMEOUT;
+            media_by = config.idle.map(|idle| Instant::now() + idle);
             room.frame(&mut peer.rtc, data, events);
         }
         let wake = peer.wake(out.connected, deadline);
         tokio::select! {
-            _ = tokio::time::sleep_until(video_by.into()) => return Err(Failure::ConnectTimeout),
+            _ = tokio::time::sleep_until(media_by.unwrap_or(deadline).into()), if media_by.is_some() => {
+                return Err(Failure::ConnectTimeout);
+            }
             _ = peer.socket.readable() => peer.receive(&mut rtc).await?,
             _ = tokio::time::sleep_until(wake.into()) => {
                 peer.input(Input::Timeout(Instant::now()), &mut rtc).await?;
             }
             Some(()) = keyframes.recv() => {
                 room.request_keyframes(&mut peer.rtc);
+                peer.drain(&mut rtc).await?;
+            }
+            Some(message) = controls.recv() => {
+                let sent = channel
+                    .and_then(|id| peer.rtc.channel(id))
+                    .is_some_and(|mut channel| matches!(channel.write(true, &message), Ok(true)));
+                if !sent {
+                    debug!("livekit: a control message was dropped");
+                }
                 peer.drain(&mut rtc).await?;
             }
         }
@@ -1377,7 +1443,9 @@ mod tests {
         let (offer, offered) = oneshot::channel();
         let (answer, answered) = oneshot::channel();
         let (watching, mut watched) = mpsc::unbounded_channel();
-        let viewer = Subscriber::direct(tokio::runtime::Handle::current(), offer, answered, watching);
+        let viewer = Subscriber::direct(
+            tokio::runtime::Handle::current(), DirectConfig::CAMERA, offer, answered, watching,
+        );
         let offer = tokio::time::timeout(Duration::from_secs(5), offered).await.unwrap().unwrap();
         assert!(offer.contains("a=recvonly") && offer.contains("a=candidate:"));
         assert!(!offer.contains("m=audio"));

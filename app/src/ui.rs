@@ -4301,7 +4301,24 @@ impl Root {
                 cx.notify();
             }
             Update::PluginFockyTvViewers { channel, before, after } => {
-                self.fockytv_publisher_viewer_sound(channel, before, after);
+                self.local_viewer_sound(channel, before, after);
+                cx.notify();
+            }
+            Update::PluginP2pShare { started } => {
+                self.p2p_shares_changed(started, cx);
+                cx.notify();
+            }
+            Update::PluginP2pShareNotice(reason) => self.p2p_notify(reason, cx),
+            Update::PluginP2pShareViewers { channel, before, after } => {
+                self.local_viewer_sound(channel, before, after);
+                cx.notify();
+            }
+            Update::PluginP2pShareCamera { generation, result } => {
+                self.p2p_camera_result(generation, result);
+                cx.notify();
+            }
+            Update::PluginP2pShareCameraEnded { owner, generation } => {
+                self.p2p_camera_ended(owner, generation);
                 cx.notify();
             }
             Update::PluginFockyTvPresence => cx.notify(),
@@ -4956,6 +4973,7 @@ impl Root {
                 if name == "VOICE_STATE_UPDATE" {
                     let (others, streamers) = voice_before.unwrap_or_default();
                     self.after_voice_state(others, streamers, &data);
+                    self.p2p_sync(cx);
                     self.fockytv_sync_cameras();
                     self.dm_auto_watch(cx);
                     let vcl_guild = data["guild_id"]

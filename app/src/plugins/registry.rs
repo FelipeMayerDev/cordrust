@@ -9226,6 +9226,22 @@ pub(crate) const DEFS: &[Def] = &[
         ],
     },
     Def {
+        id: "P2PShare",
+        name: "P2PShare",
+        description: "The call's screen and camera buttons share straight from your PC with everyone in the call who has this plugin on: no Go Live, no server. Peers see each other's IP address, and some networks do not allow direct connections. While on, it takes the buttons over from FockyTV too.",
+        origin: Origin::Cordrust,
+        source: "app/src/net/p2p_share.rs",
+        authors: &["Felipe Mayer"],
+        // Off out of the box: watching gives the sharer your address, and the other way round.
+        default_on: false,
+        settings: &[Setting {
+            key: "maxViewers",
+            label: "Viewers",
+            description: "How many people each share of yours takes at once. Every viewer costs the share's whole bitrate in upload.",
+            kind: Kind::Number { default: 4., min: 1., max: 10., step: 1. },
+        }],
+    },
+    Def {
         id: "PartyMode",
         name: "PartyMode",
         description: "Combo shakes and confetti bursts while typing messages in chat.",

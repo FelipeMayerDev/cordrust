@@ -285,6 +285,7 @@ pub(crate) fn tags_for(id: &str) -> &'static [PluginTag] {
         "OpenInApp" => &[Utility],
         "OrbolayBridge" => &[Utility, Voice],
         "OverrideForumDefaults" => &[Servers, Organisation, Customisation],
+        "P2PShare" => &[Voice, Media],
         "PartyMode" => &[Fun],
         "PasscodeLock" => &[Privacy, Utility],
         "PauseInvitesForever" => &[Servers],

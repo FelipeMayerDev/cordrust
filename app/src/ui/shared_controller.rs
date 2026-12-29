@@ -30,8 +30,7 @@ struct Session {
     call_generation: u64,
     local_voice: String,
     channel: u64,
-    server: String,
-    room: String,
+    route: Route,
     identity: Option<String>,
     transport: ControlSession,
     participants: Vec<Participant>,
@@ -44,6 +43,22 @@ struct Session {
     capture: Option<PhysicalGamepad>,
     active: bool,
     sequence: u64,
+}
+
+/// What carries a session's messages. `room` is the same on both sides, and part of the code they compare.
+#[derive(Clone, PartialEq)]
+enum Route {
+    /// The LiveKit room of a FockyTV live.
+    FockyTv { server: String, room: String },
+    /// The connection of a P2P share itself.
+    P2p { room: String },
+}
+
+impl Route {
+    fn room(&self) -> &str {
+        let (Self::FockyTv { room, .. } | Self::P2p { room }) = self;
+        room
+    }
 }
 
 struct Offer {
@@ -124,12 +139,25 @@ impl Root {
         })
     }
 
-    fn controller_room(&self, host: u64, me: u64) -> Option<String> {
-        if host == me {
-            dc_fockytv::stream_key(&self.stores.current_user.as_ref()?.username).ok()
+    /// How `host`'s stream is reached: as the stream itself goes, P2P before FockyTV.
+    fn controller_route(&self, host: u64, me: u64) -> Option<Route> {
+        let p2p = if host != me {
+            self.p2p_screen(host)
+        } else if self.p2p_takes_shares() {
+            Some(self.p2p_open_hub()?.own_live()?)
         } else {
-            Some(self.fockytv_live(host)?.key)
+            None
+        };
+        if let Some(live) = p2p {
+            let room = format!("p2p-{}-{}", self.call.as_ref()?.channel, live.id);
+            return Some(Route::P2p { room });
         }
+        let room = if host == me {
+            dc_fockytv::stream_key(&self.stores.current_user.as_ref()?.username).ok()?
+        } else {
+            self.fockytv_live(host)?.key
+        };
+        Some(Route::FockyTv { server: self.controller_server()?, room })
     }
 
     fn controller_binding(
@@ -150,7 +178,7 @@ impl Root {
         if self.shared_controller.joining.is_some() || self.shared_controller.session.is_some() {
             return;
         }
-        let Some((me, generation, call_generation, local_voice, channel, server, room)) = (|| {
+        let Some((me, generation, call_generation, local_voice, channel, route)) = (|| {
             let me = self.stores.current_user.as_ref()?.id;
             let call = self.call.as_ref()?;
             let generation = self
@@ -163,8 +191,7 @@ impl Root {
                 call.generation,
                 self.controller_voice(me)?,
                 call.channel,
-                self.controller_server()?,
-                self.controller_room(host, me)?,
+                self.controller_route(host, me)?,
             ))
         })(
         ) else {
@@ -172,9 +199,8 @@ impl Root {
         };
         let id = Uuid::new_v4();
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        if self
-            .requests
-            .send(crate::net::Request::PluginFockyTvController {
+        let request = match &route {
+            Route::FockyTv { server, room } => crate::net::Request::PluginFockyTvController {
                 room: room.clone(),
                 server: server.clone(),
                 name: if host == me {
@@ -183,15 +209,22 @@ impl Root {
                     me.to_string()
                 },
                 reply,
-            })
-            .is_err()
-        {
+            },
+            Route::P2p { .. } => {
+                let Some(hub) = self.p2p_open_hub().cloned() else {
+                    return;
+                };
+                crate::net::Request::PluginP2pShare(crate::net::p2p_share::Command::Controller { hub, host, reply })
+            }
+        };
+        if self.requests.send(request).is_err() {
             return;
         }
         self.shared_controller.joining = Some((id, host));
         self.shared_controller.status = None;
         self.shared_controller.retry_after = None;
-        tracing::info!(host, hosting = (host == me), room = %room, server = %server, "shared controller: joining");
+        let p2p = matches!(route, Route::P2p { .. });
+        tracing::info!(host, hosting = (host == me), room = %route.room(), p2p, "shared controller: joining");
         cx.notify();
         cx.spawn(async move |root, cx| {
             let Ok((transport, mut events)) = receiver.await else {
@@ -215,8 +248,7 @@ impl Root {
                     call_generation,
                     local_voice,
                     channel,
-                    server,
-                    room,
+                    route,
                     identity: None,
                     transport,
                     participants: Vec::new(),
@@ -334,8 +366,7 @@ impl Root {
                 || call.generation != session.call_generation
         }) || self.stores.current_user.as_ref().map(|user| user.id) != Some(session.me)
             || self.controller_voice(session.me).as_ref() != Some(&session.local_voice)
-            || self.controller_server().as_ref() != Some(&session.server)
-            || self.controller_room(session.host, session.me).as_ref() != Some(&session.room)
+            || self.controller_route(session.host, session.me).as_ref() != Some(&session.route)
             || !self
                 .controller_streams()
                 .any(|stream| stream == (session.host, session.generation))
@@ -362,18 +393,6 @@ impl Root {
                 || ((pair.pending.is_some() || (!session.hosting() && !session.active))
                     && now >= pair.expires)
             {
-                return Err(ended());
-            }
-        }
-        if let Some(grant) = &mut session.grant {
-            grant.check(
-                now,
-                session
-                    .pairing
-                    .as_ref()
-                    .map(|pair| &pair.transcript.binding),
-            );
-            if grant.ended() {
                 return Err(ended());
             }
         }
@@ -421,6 +440,19 @@ impl Root {
             }
             cx.notify();
         }
+        // After the messages: those that waited while this window was busy are not the guest's silence.
+        if let Some(grant) = &mut session.grant {
+            grant.check(
+                now,
+                session
+                    .pairing
+                    .as_ref()
+                    .map(|pair| &pair.transcript.binding),
+            );
+            if grant.ended() {
+                return Err(ended());
+            }
+        }
         if session
             .request
             .as_ref()
@@ -451,13 +483,12 @@ impl Root {
                 .state()
                 .ok_or_else(|| "Controle físico desconectado.".to_owned())?;
             session.sequence += 1;
-            if !session.send_guest(GuestMessage::State {
+            // One that finds no room is made up for by the next, which is whole; a session that is over says so itself.
+            session.send_guest(GuestMessage::State {
                 invite: session.invitation.unwrap(),
                 sequence: session.sequence,
                 gamepad,
-            }) {
-                return Err(ended());
-            }
+            });
         }
         Ok(())
     }
@@ -510,7 +541,7 @@ impl Root {
                     == Some(&binding) =>
             {
                 let transcript = Transcript {
-                    room: session.room.clone(),
+                    room: session.route.room().to_owned(),
                     host_identity: from.to_owned(),
                     guest_identity: identity.clone(),
                     host_nonce,
@@ -543,7 +574,7 @@ impl Root {
                         == Some(&offer.binding)
                 {
                     let transcript = Transcript {
-                        room: session.room.clone(),
+                        room: session.route.room().to_owned(),
                         host_identity: identity.clone(),
                         guest_identity: from.to_owned(),
                         host_nonce,
@@ -865,8 +896,8 @@ impl Root {
     }
 
     pub(super) fn controller_host_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.controller_server()?;
         let me = self.stores.current_user.as_ref()?.id;
+        self.controller_route(me, me)?;
         self.controller_streams().find(|(owner, _)| *owner == me)?;
         let enabled = self
             .shared_controller
@@ -1096,8 +1127,7 @@ fn open_capture() -> std::io::Result<PhysicalGamepad> {
         .ok_or_else(|| std::io::Error::other("Configure the trusted SDL2 runtime path."))?;
     let index = std::env::var("FOCKYTV_CONTROLLER_GAMEPAD_INDEX")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
+        .and_then(|value| value.parse().ok());
     // Only a user-provided, trusted installed library can satisfy this configuration.
     unsafe { PhysicalGamepad::open(&path, index) }
 }

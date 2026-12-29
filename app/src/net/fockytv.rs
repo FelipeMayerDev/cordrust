@@ -543,7 +543,8 @@ impl P2pRoom {
                     self.send(jam::p2p("p2p-bye", nick));
                 }
             }
-            Event::Refused { .. } => {}
+            // Its viewers have no data channel: the shared controller goes through the live's room.
+            Event::Refused { .. } | Event::ControlOpen | Event::Control(_) => {}
         }
     }
 }
@@ -886,7 +887,7 @@ pub(crate) fn watch(
                         sequence = sequence.wrapping_add(1);
                         external.opus(&opus, sequence, rtp_time as u32);
                     }
-                    Some(SubEvent::Track { .. }) => {}
+                    Some(SubEvent::Track { .. } | SubEvent::Control(_)) => {}
                     // The owner stopped: the live is over, as a Discord stream that ends.
                     Some(SubEvent::PublisherLeft | SubEvent::Ended) | None => break DisconnectReason::Requested,
                     Some(SubEvent::Failed(failure)) => {

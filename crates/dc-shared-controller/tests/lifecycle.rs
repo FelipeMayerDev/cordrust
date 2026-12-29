@@ -169,7 +169,7 @@ fn both_revocations_disconnect_timeout_and_publication_change_clear_pressed_butt
                 assert_eq!(setup.input(1), Outcome::Ignored);
                 setup
                     .grant
-                    .check(setup.now + Duration::from_millis(750), Some(&setup.binding));
+                    .check(setup.now + Duration::from_secs(5), Some(&setup.binding));
             }
             "publication" => setup.binding.publication = Uuid::new_v4(),
             "voice_session" => setup.binding.guest_voice_session.push('2'),
@@ -178,6 +178,23 @@ fn both_revocations_disconnect_timeout_and_publication_change_clear_pressed_butt
         assert_eq!(setup.input(2), Outcome::Ignored);
         setup.assert_neutralized();
     }
+}
+
+#[test]
+fn a_hiccup_lets_the_buttons_go_and_the_session_goes_on() {
+    let mut setup = Setup::new();
+    setup.accept();
+    // Opening the virtual gamepad may take a while: the guest has said nothing yet, and is not gone.
+    setup.now += Duration::from_secs(2);
+    setup.grant.check(setup.now, Some(&setup.binding));
+    assert_eq!(setup.input(1), Outcome::Applied);
+    setup.now += Duration::from_millis(750);
+    setup.grant.check(setup.now, Some(&setup.binding));
+    setup.grant.check(setup.now, Some(&setup.binding));
+    // Let go once, not at every check.
+    setup.assert_neutralized();
+    assert_eq!(setup.input(2), Outcome::Applied);
+    assert_eq!(setup.reports.borrow().last().unwrap().buttons, 1);
 }
 
 #[test]

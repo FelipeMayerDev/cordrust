@@ -3928,6 +3928,7 @@ impl Root {
             .map(|info| info.viewer_ids)
             .unwrap_or_default();
         let (fockytv_names, fockytv_ids) = crate::net::fockytv::viewer_presence(channel);
+        let p2p_ids = self.p2p_viewers();
         let mut rows = Vec::new();
         for state in &states {
             let current = Some(state.user_id) == me;
@@ -3953,6 +3954,7 @@ impl Root {
             let watching = !current
                 && (viewers.contains(&state.user_id)
                     || fockytv_ids.contains(&state.user_id)
+                    || p2p_ids.contains(&state.user_id)
                     || fockytv_names
                         .iter()
                         .any(|name| name.eq_ignore_ascii_case(&user.username)));

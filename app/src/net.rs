@@ -1,6 +1,7 @@
 //! The network side. Runs on tokio and talks to the UI thread over channels, so gpui never blocks on I/O.
 
 pub(crate) mod fockytv;
+pub(crate) mod p2p_share;
 
 use dc_gateway::{Command, Config, Event, spawn};
 use dc_http::Client;
@@ -188,6 +189,16 @@ pub enum Update {
     PluginFockyTvCamera { generation: u64, result: Result<(), String> },
     /// A watched FockyTV camera stopped receiving video.
     PluginFockyTvCameraEnded { owner: u64, generation: u64 },
+    /// P2P Share: what the call's members share changed. `started` is who began to share a screen.
+    PluginP2pShare { started: Option<u64> },
+    /// P2P Share: why a share cannot be watched, to show as a notification.
+    PluginP2pShareNotice(&'static str),
+    /// P2P Share: the viewers of our screen changed.
+    PluginP2pShareViewers { channel: u64, before: usize, after: usize },
+    /// P2P Share: our camera opened or failed.
+    PluginP2pShareCamera { generation: u64, result: Result<(), String> },
+    /// P2P Share: a watched camera stopped arriving.
+    PluginP2pShareCameraEnded { owner: u64, generation: u64 },
     /// A soundboard sound the FockyTV watch room addressed to us, from the member `from`.
     PluginFockyTvSound {
         sound_id: String,
@@ -604,6 +615,8 @@ pub enum Request {
     /// Not in the pinned client: FockyTV's presence poll for the `[FTV]` tag, as this username (`fockytv`).
     PluginFockyTvPresence(String),
     PluginFockyTvCamera(fockytv::CameraRequest),
+    /// P2P Share's connections (`p2p_share`).
+    PluginP2pShare(p2p_share::Command),
     /// Not in the pinned client: ZipPreview's archive. `native` is the Discord attachment path its native helper
     /// fetches from `cdn.discordapp.com` (after the user agreed); else `url` is fetched as it is. At most 50 MB is read
     /// and the archive is parsed off the UI thread into `plugins::zip_preview`, then `Update::Fetched` under `key`.
@@ -1867,6 +1880,7 @@ impl Request {
             Request::PluginFockyTvWatch { .. } => "PluginFockyTvWatch",
             Request::PluginFockyTvPresence(_) => "PluginFockyTvPresence",
             Request::PluginFockyTvCamera(_) => "PluginFockyTvCamera",
+            Request::PluginP2pShare(_) => "PluginP2pShare",
             Request::PluginTranslate { .. } => "PluginTranslate",
             Request::PluginTranslateExt { .. } => "PluginTranslateExt",
             Request::PluginService { .. } => "PluginService",
@@ -2031,6 +2045,7 @@ impl Request {
             | Request::PluginFockyTvWatch { .. }
             | Request::PluginFockyTvPresence(_)
             | Request::PluginFockyTvCamera(_)
+            | Request::PluginP2pShare(_)
             | Request::PluginCloneSticker { .. }
             | Request::PluginRpcAssets { .. }
             | Request::PluginClipUpload { .. }
@@ -5647,6 +5662,11 @@ pub async fn run(token: Token, updates: mpsc::UnboundedSender<Update>, requests:
             Request::PluginFockyTvCamera(request) => {
                 if !crate::storage::is_capture_run() {
                     fockytv::camera(request, updates.clone());
+                }
+            }
+            Request::PluginP2pShare(command) => {
+                if !crate::storage::is_capture_run() {
+                    p2p_share::run(command, updates.clone());
                 }
             }
             Request::PluginFockyTvController { room, server, name, reply } => {

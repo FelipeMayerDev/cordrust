@@ -60,12 +60,20 @@ pub struct ControlSession {
     _stop: Stop,
 }
 
-struct Outgoing {
-    to: Vec<String>,
-    payload: Vec<u8>,
+/// A message on its way out: to the identities in `to`, or to everyone when that is empty.
+pub struct Outgoing {
+    pub to: Vec<String>,
+    pub payload: Vec<u8>,
 }
 
 impl ControlSession {
+    /// A session with no room behind it: the caller delivers what comes out of the receiver, which closes when the
+    /// session is dropped.
+    pub fn carried() -> (Self, mpsc::Receiver<Outgoing>) {
+        let (outgoing, messages) = mpsc::channel(64);
+        (Self { outgoing, _stop: stop_pair().0 }, messages)
+    }
+
     /// Sends `payload` to the identities in `to`, or to everyone in the room when `to` is empty.
     /// Fails once the session has ended or when the payload is too large.
     pub fn send(&self, to: Vec<String>, payload: Vec<u8>) -> Result<(), Failure> {

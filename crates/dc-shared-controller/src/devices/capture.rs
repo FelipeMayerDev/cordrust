@@ -19,7 +19,10 @@ impl PhysicalGamepad {
     /// # Safety
     /// The absolute path must refer to a trusted SDL2 library with the SDL2 C ABI.
     /// Loading the library executes its initialization code.
-    pub unsafe fn open(runtime: &Path, joystick_index: i32) -> io::Result<Self> {
+    ///
+    /// Without a `joystick_index`, the first device SDL2 knows as a gamepad is taken: a wheel or another joystick may
+    /// come before it.
+    pub unsafe fn open(runtime: &Path, joystick_index: Option<i32>) -> io::Result<Self> {
         if !runtime.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -38,6 +41,12 @@ impl PhysicalGamepad {
                 .map_err(io::Error::other)?;
             let open = *library
                 .get::<unsafe extern "C" fn(i32) -> *mut c_void>(b"SDL_GameControllerOpen")
+                .map_err(io::Error::other)?;
+            let count = *library
+                .get::<unsafe extern "C" fn() -> i32>(b"SDL_NumJoysticks")
+                .map_err(io::Error::other)?;
+            let is_gamepad = *library
+                .get::<unsafe extern "C" fn(i32) -> i32>(b"SDL_IsGameController")
                 .map_err(io::Error::other)?;
             let close = *library
                 .get(b"SDL_GameControllerClose")
@@ -59,11 +68,12 @@ impl PhysicalGamepad {
                     "SDL2 could not initialize gamepad capture",
                 ));
             }
-            let Some(controller) = NonNull::new(open(joystick_index)) else {
+            let index = joystick_index.or_else(|| (0..count()).find(|index| is_gamepad(*index) != 0));
+            let Some(controller) = index.and_then(|index| NonNull::new(open(index))) else {
                 quit(SDL_INIT_GAMECONTROLLER);
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "Selected SDL2 gamepad is unavailable",
+                    "nenhum controle conectado",
                 ));
             };
             Ok(Self {

@@ -303,8 +303,8 @@ struct Live {
     remote_quality: Option<(Option<u32>, u32)>,
     /// Module 773262: DAVE MLS stream epoch authenticator (`StreamEvent::Live { privacy_code }`).
     privacy_code: Option<String>,
-    /// A FockyTV live, with no Discord stream behind it: our Go Live with FockyTV on (sent only to its LiveKit), or a
-    /// FockyTV live we watch. Nothing about it goes to Discord's gateway (ops 18 to 21), and it never reconnects there.
+    /// A FockyTV live or a P2P share, ours or watched, with no Discord stream behind it. Nothing about it goes to
+    /// Discord's gateway (ops 18 to 21), and it never reconnects there.
     local: bool,
     /// The watched picture has a stream id (`StreamEvent::Video`, `RTC_CONNECTION_VIDEO`): the tile waits for its
     /// first frame behind the spinner rather than blank.
@@ -1066,6 +1066,7 @@ impl Root {
         state.self_video || self.call.as_ref().is_some_and(|call| {
             call.channel == state.channel_id
                 && (call.fockytv_cameras.viewing(state.user_id)
+                    || call.p2p.viewing(state.user_id)
                     || (call.camera && self.stores.current_user.as_ref().is_some_and(|me| me.id == state.user_id)))
         })
     }
@@ -1138,6 +1139,7 @@ impl Root {
                     call.camera
                 } else {
                     call.fockytv_cameras.viewing(user)
+                        || call.p2p.viewing(user)
                         || self.stores
                             .voice_members(call.guild, call.channel)
                             .iter()
@@ -2045,7 +2047,9 @@ impl Root {
             return;
         };
         let controls = &call.controls;
-        if call.fockytv_cameras.publishing() {
+        if call.p2p.publishing() {
+            self.p2p_camera_stop();
+        } else if call.fockytv_cameras.publishing() {
             self.fockytv_camera_stop();
         } else if controls.camera_wanted() {
             controls.set_camera(None);
@@ -2061,7 +2065,9 @@ impl Root {
                 cx.notify();
                 return;
             }
-            if self.fockytv_takes_go_live() {
+            if self.p2p_takes_shares() {
+                self.p2p_camera_start(device);
+            } else if self.fockytv_takes_go_live() {
                 self.fockytv_camera_start(device);
             } else {
                 match self.voice.camera.closing.take() {
@@ -2249,7 +2255,8 @@ impl Root {
         self.video.reclaim_generation = self.video.reclaim_generation.wrapping_add(1);
         self.video_forget_stream(me, cx);
         let controls = StreamControls::new();
-        let local = self.fockytv_takes_go_live();
+        let p2p = self.p2p_takes_shares();
+        let local = p2p || self.fockytv_takes_go_live();
         // Discord's thumbnail upload has no stream to go to on a local one; the mirror asks for its own.
         controls.set_previews(self.stream_previews_on() && !local);
         let initial_local_preview = should_read_own_stream_preview(
@@ -2265,8 +2272,12 @@ impl Root {
         );
         controls.set_local_preview(initial_local_preview);
         self.video.own_preview_paused = !initial_local_preview;
-        // FockyTV: the Go Live's live on its server starts with it, or goes on when this is the same Go Live.
-        self.fockytv_go_live(&controls, &started, source.clone(), carried);
+        if p2p {
+            self.p2p_share_screen(&controls, &started, carried);
+        } else {
+            // FockyTV: the Go Live's live on its server starts with it, or goes on when this is the same Go Live.
+            self.fockytv_go_live(&controls, &started, source.clone(), carried);
+        }
         let tracker = Tracker::new(key, Role::Send, me, session, Instant::now());
         let last = tracker.current();
         self.video.streams.insert(
@@ -2287,8 +2298,8 @@ impl Root {
             },
         );
         if local {
-            // FockyTV on: the Go Live is captured here and goes only to FockyTV (the mirror), never to Discord.
-            info!("stream: local (FockyTV)");
+            // P2P Share or FockyTV on: the Go Live is captured here and goes only to the mirror, never to Discord.
+            info!(p2p, "stream: local");
             if let Some(call) = &self.call {
                 let requested = self.requests.send(Request::StreamLocal {
                     key,
@@ -2820,7 +2831,7 @@ impl Root {
             .voice_members(key.guild().unwrap_or(0), key.channel())
             .iter()
             .find(|state| state.user_id == key.owner())
-            .map(|state| state.self_stream || self.fockytv_live(key.owner()).is_some());
+            .map(|state| state.self_stream || self.shares_outside_discord(key.owner()));
         // A failed stream stays until closed while its owner is in the channel (`FAILED` is not cleared by a voice
         // state); an ended one goes once its owner streams again or leaves.
         let keep = if self.video.ended_failed {
@@ -2884,6 +2895,14 @@ impl Root {
         }
     }
 
+    /// Stops the stream of `owner`, if one goes here.
+    pub(super) fn stream_stop_of(&mut self, owner: u64, cx: &mut Context<Self>) {
+        let key = self.video.streams.keys().copied().find(|key| key.owner() == owner);
+        if let Some(key) = key {
+            self.stream_stop_key(key, cx);
+        }
+    }
+
     pub(super) fn stream_stop_key(&mut self, key: StreamKey, cx: &mut Context<Self>) {
         self.video.watched_owners.remove(&key.owner());
         let Some(mut live) = self.video.streams.remove(&key) else {
@@ -2926,7 +2945,9 @@ impl Root {
         let tracker = Tracker::new(key, Role::Watch, me, session, Instant::now());
         let last = tracker.current();
         // Not in the pinned client: the owner's Go Live is a FockyTV live, watched through its LiveKit, not Discord.
-        let fockytv = self.fockytv_live(key.owner());
+        // A P2P share comes from the owner's own PC.
+        let p2p = self.p2p_screen(key.owner());
+        let fockytv = if p2p.is_none() { self.fockytv_live(key.owner()) } else { None };
         self.video.streams.insert(
             key,
             Live {
@@ -2940,12 +2961,18 @@ impl Root {
                 started: None,
                 remote_quality: None,
                 privacy_code: None,
-                local: fockytv.is_some(),
+                local: p2p.is_some() || fockytv.is_some(),
                 video_known: false,
             },
         );
         // The Stream Volume and Mute of this owner, as last chosen.
         self.apply_stream_volume(key.owner());
+        if let Some(live) = p2p {
+            info!("stream: watch (P2P)");
+            self.p2p_watch_screen(key, live, self.video.streams[&key].controls.clone(), generation);
+            cx.notify();
+            return;
+        }
         if let Some(live) = fockytv {
             info!("stream: watch (FockyTV)");
             if let Some(call) = &self.call {
@@ -3049,7 +3076,10 @@ impl Root {
             return;
         }
         if let Some(call) = &self.call {
-            if call.fockytv_cameras.publishing() {
+            if call.p2p.publishing() {
+                self.p2p_camera_stop();
+                self.p2p_camera_start(id);
+            } else if call.fockytv_cameras.publishing() {
                 self.fockytv_camera_stop();
                 self.fockytv_camera_start(id);
             } else if call.controls.camera_wanted() {
@@ -3249,7 +3279,7 @@ impl Root {
                 .voice_members(call.guild, call.channel)
                 .into_iter()
                 .any(|state| {
-                    state.user_id == owner && (state.self_stream || self.fockytv_live(owner).is_some())
+                    state.user_id == owner && (state.self_stream || self.shares_outside_discord(owner))
                 })
         })
     }
@@ -3410,7 +3440,8 @@ impl Root {
         }
     }
 
-    pub(super) fn fockytv_publisher_viewer_sound(&self, channel: u64, before: usize, after: usize) {
+    /// Someone started or stopped watching a share of ours that goes outside Discord.
+    pub(super) fn local_viewer_sound(&self, channel: u64, before: usize, after: usize) {
         if self.video.streams.iter().any(|(key, live)| {
             key.channel() == channel && live.local && live.last.role == Role::Send
         }) && let Some(sound) = super::voice_sounds::viewer_sound(before, after)

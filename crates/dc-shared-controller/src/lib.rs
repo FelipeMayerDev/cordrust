@@ -9,7 +9,11 @@ pub mod pairing;
 pub mod protocol;
 
 const INVITE_TTL: Duration = Duration::from_secs(30);
-const INPUT_TTL: Duration = Duration::from_millis(750);
+/// A guest quiet for this long holds nothing down any more.
+const QUIET: Duration = Duration::from_millis(750);
+/// A guest quiet for this long is gone. Until then a network hiccup, or either side's window hanging, costs only the
+/// buttons held.
+const INPUT_TTL: Duration = Duration::from_secs(5);
 
 /// Assigned by the authenticated transport, never decoded from an input message.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -80,6 +84,8 @@ enum Phase<D> {
     Active {
         output: D,
         last_sequence: Option<u64>,
+        /// When the buttons are let go; `None` while nothing is held.
+        release: Option<Instant>,
     },
     Ended,
 }
@@ -155,6 +161,18 @@ impl<D: VirtualGamepad> HostGrant<D> {
     /// Pass None when current membership, observation, or the host publication
     /// cannot be verified. Drive this on an independent timer and on lifecycle changes.
     pub fn check(&mut self, now: Instant, observed: Option<&CallBinding>) {
+        self.expire(now, observed);
+        if let Phase::Active { output, release, .. } = &mut self.phase
+            && release.is_some_and(|at| now >= at)
+        {
+            *release = None;
+            if output.submit(Gamepad::default()).is_err() {
+                self.revoke();
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant, observed: Option<&CallBinding>) {
         if now >= self.deadline || observed != Some(&self.binding) {
             self.revoke();
         }
@@ -168,7 +186,7 @@ impl<D: VirtualGamepad> HostGrant<D> {
         message: GuestMessage,
         open_output: impl FnOnce() -> Result<D, D::Error>,
     ) -> Result<Outcome, D::Error> {
-        self.check(now, observed);
+        self.expire(now, observed);
         if sender != self.guest || message.invite() != self.invite {
             return Ok(Outcome::Ignored);
         }
@@ -181,6 +199,7 @@ impl<D: VirtualGamepad> HostGrant<D> {
                 self.phase = Phase::Active {
                     output,
                     last_sequence: None,
+                    release: None,
                 };
                 self.deadline = now + INPUT_TTL;
                 Ok(Outcome::Accepted)
@@ -194,6 +213,7 @@ impl<D: VirtualGamepad> HostGrant<D> {
                 Phase::Active {
                     output,
                     last_sequence,
+                    release,
                 },
                 GuestMessage::State {
                     sequence, gamepad, ..
@@ -204,6 +224,7 @@ impl<D: VirtualGamepad> HostGrant<D> {
                     return Err(error);
                 }
                 *last_sequence = Some(sequence);
+                *release = Some(now + QUIET);
                 self.deadline = now + INPUT_TTL;
                 Ok(Outcome::Applied)
             }

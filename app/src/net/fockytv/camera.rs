@@ -236,7 +236,7 @@ async fn watch_camera(request: &CameraRequest, viewer: String) {
                     let (answer_send, answer_receive) = tokio::sync::oneshot::channel();
                     let (send, receive) = mpsc::unbounded_channel();
                     direct = Some(dc_livekit::Subscriber::direct(
-                        tokio::runtime::Handle::current(), offer_send, answer_receive, send,
+                        tokio::runtime::Handle::current(), dc_livekit::DirectConfig::CAMERA, offer_send, answer_receive, send,
                     ));
                     direct_events = Some(receive);
                     offer = Some(offer_receive);

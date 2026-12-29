@@ -84,6 +84,7 @@ pub mod recorder;
 pub mod rtc_stats;
 mod rtp;
 mod session;
+pub mod side_channel;
 mod signal;
 pub use signal::{
     DisabledCodecs, VideoCodec, disabled_encode_codecs, set_disabled_encode_codecs,
@@ -405,6 +406,10 @@ impl Controls {
             .unwrap_or_else(|e| e.into_inner())
             .get(&user)
             .copied()
+    }
+    /// Messages between the Cordrust clients of this call.
+    pub fn side_channel(&self) -> Arc<side_channel::SideChannel> {
+        self.shared.side.clone()
     }
     /// The hub that carries pictures and watched stream audio; pass it to [`connect_stream`].
     pub fn hub(&self) -> VideoHub {

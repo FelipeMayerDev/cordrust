@@ -54,6 +54,8 @@ pub(crate) enum Step {
     Voice { frame: Frame, timestamp: u32 },
     /// One of the Opus silence frames closing a spurt.
     Silence { timestamp: u32 },
+    /// A silence frame between spurts, for the side channel's next piece to ride in.
+    Side { timestamp: u32 },
 }
 
 pub(crate) struct SendPacer {
@@ -87,6 +89,11 @@ impl SendPacer {
             empty: 0,
             last_voice: None,
         }
+    }
+
+    /// The timestamp of the frame that just passed without a packet, between spurts.
+    pub(crate) fn passed(&self) -> u32 {
+        self.timestamp.wrapping_sub(FRAME_SAMPLES)
     }
 
     /// A spurt is open (op 5 said speaking), for the speaking state a resumed control socket repeats.
@@ -505,7 +512,7 @@ pub(crate) mod tests {
                     let _ = encoder.encode_float(&[0.0; 960], &mut out);
                     (*timestamp, vec![0xF8, 0xFF, 0xFE])
                 }
-                Step::Speaking(_) => continue,
+                Step::Speaking(_) | Step::Side { .. } => continue,
             };
             packets.push((at + 40.0, sequence, timestamp, payload));
             sequence = sequence.wrapping_add(1);
@@ -729,6 +736,7 @@ pub(crate) mod tests {
                         voices += 1;
                     }
                     Step::Speaking(on) => assert!(on && voices == 0, "speaking {on} at {voices}"),
+                    Step::Side { .. } => unreachable!("the pacer makes none"),
                 }
             }
         }

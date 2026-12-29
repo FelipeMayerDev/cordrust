@@ -1179,6 +1179,7 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let Ok(keep) = this.update(cx, |this, cx| {
                     let keep = this.call.is_some();
+                    this.p2p_sync(cx);
                     this.fockytv_sync_cameras();
                     this.controller_sync(cx);
                     if !keep {
@@ -1528,7 +1529,7 @@ impl Root {
             let video = self.camera_in_voice_state(state);
             let stream = self.video_stream_of(state.user_id);
             let going_live =
-                state.self_stream || stream.is_some() || self.fockytv_live(state.user_id).is_some();
+                state.self_stream || stream.is_some() || self.shares_outside_discord(state.user_id);
             let local_mute = self
                 .context
                 .mix
@@ -3642,7 +3643,7 @@ impl Root {
             .voice_members(guild, channel)
             .iter()
             .any(|state| {
-                (state.self_stream || self.fockytv_live(state.user_id).is_some()) && Some(state.user_id) != me
+                (state.self_stream || self.shares_outside_discord(state.user_id)) && Some(state.user_id) != me
             });
         let height = if small { 32. } else { 40. };
         let button = |id: &'static str| {
