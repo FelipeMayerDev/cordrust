@@ -218,6 +218,43 @@ pub(super) fn sidebar_channel_visible(
     me.is_none_or(|me| permissions::can_in_channel(guild, channel, me, permissions::VIEW_CHANNEL))
 }
 
+/// Where the servers whose voice section is open are kept (`ChannelListVoiceCategoryStore`, module 551851).
+const VOICE_SECTION: &str = "ChannelListVoiceCategoryStore";
+
+/// The voice channels a member does not follow, at the end of the channel list (`voiceChannelsCategory` of module
+/// 791513), above the button that opens and closes them.
+pub(super) struct VoiceSection<'a> {
+    pub expanded: bool,
+    /// Closed: the channels someone is in. Open: all of them, each category before its own.
+    pub rows: Vec<&'a Channel>,
+}
+
+/// The section of `guild`, whose channels are those `holds` picks; `None` when it has none.
+fn voice_section<'a>(
+    guild: &'a Guild,
+    expanded: bool,
+    holds: impl Fn(&Channel) -> bool,
+    occupied: impl Fn(Id) -> bool,
+) -> Option<VoiceSection<'a>> {
+    let mut any = false;
+    let mut category = None;
+    let mut rows = Vec::new();
+    for row in guild.sidebar_rows() {
+        if row.kind == ChannelKind::Category {
+            category = Some(row);
+        } else if holds(row) {
+            any = true;
+            if expanded {
+                rows.extend(category.take());
+                rows.push(row);
+            } else if occupied(row.id) {
+                rows.push(row);
+            }
+        }
+    }
+    any.then_some(VoiceSection { expanded, rows })
+}
+
 /// Whether a channel of a collapsed category keeps its row (`eA.computeState` of module 791513, render level 4 against
 /// 3). It stays when it is open, holds the call or has a mention (`attention`), or lists threads (its unread joined
 /// ones). Otherwise it leaves when it or its category is muted, when it is a voice, Stage or store channel, and when
@@ -496,15 +533,64 @@ impl Root {
         )
     }
 
+    /// The account's settings of a server that lists only the channels it follows; `None` for one that lists all.
+    fn opt_in_settings(&self, guild: &Guild) -> Option<&dc_state::guild_settings::GuildSettings> {
+        self.stores
+            .guild_settings
+            .guilds
+            .get(&guild.id)
+            .filter(|settings| settings.flags & OPT_IN_GUILD != 0)
+            .filter(|_| guild.features.iter().any(|feature| feature == "COMMUNITY"))
+    }
+
+    fn voice_section_expanded(&self, guild: Id) -> bool {
+        crate::storage::get(VOICE_SECTION)
+            .is_some_and(|stored| stored[guild.to_string()].as_bool() == Some(true))
+    }
+
+    pub(super) fn toggle_voice_section(&mut self, guild: Id) {
+        let mut stored = crate::storage::get(VOICE_SECTION).unwrap_or_else(|| json!({}));
+        if !self.voice_section_expanded(guild) {
+            stored[guild.to_string()] = json!(true);
+        } else if let Some(map) = stored.as_object_mut() {
+            map.remove(&guild.to_string());
+        }
+        crate::storage::set(VOICE_SECTION, stored);
+    }
+
+    /// Whether the voice section holds the channel (`eN` and `ep` of module 791513). A closed section leaves an empty
+    /// channel that is open or has a mention to the list above.
+    fn voice_section_holds(
+        &self,
+        guild: &Guild,
+        settings: &dc_state::guild_settings::GuildSettings,
+        channel: &Channel,
+    ) -> bool {
+        super::voice_drag::is_vocal_channel(channel.kind)
+            && !follows_channel(settings, channel)
+            && (!self.sidebar_channel_attention(guild, channel)
+                || self.voice_section_expanded(guild.id)
+                || !self.stores.voice_members(guild.id, channel.id).is_empty())
+    }
+
+    pub(super) fn voice_section<'a>(&self, guild: &'a Guild) -> Option<VoiceSection<'a>> {
+        let settings = self.opt_in_settings(guild)?;
+        voice_section(
+            guild,
+            self.voice_section_expanded(guild.id),
+            |channel| {
+                self.voice_section_holds(guild, settings, channel)
+                    && self.sidebar_can_view(guild, channel)
+                    && self.view_as_role_shows(guild, channel)
+            },
+            |channel| !self.stores.voice_members(guild.id, channel).is_empty(),
+        )
+    }
+
     pub(super) fn followed_sidebar_row(&self, guild: &Guild, channel: &Channel) -> bool {
-        let Some(settings) = self.stores.guild_settings.guilds.get(&guild.id) else {
+        let Some(settings) = self.opt_in_settings(guild) else {
             return true;
         };
-        if settings.flags & OPT_IN_GUILD == 0
-            || !guild.features.iter().any(|feature| feature == "COMMUNITY")
-        {
-            return true;
-        }
         if channel.kind == ChannelKind::Category {
             let children: Vec<_> = guild
                 .channels
@@ -530,7 +616,9 @@ impl Root {
             return self.channel == Some(channel.id);
         }
         // Keep selected/mentioned channels reachable until their separate Suggested section is rendered.
-        follows_channel(settings, channel) || self.sidebar_channel_attention(guild, channel)
+        follows_channel(settings, channel)
+            || (self.sidebar_channel_attention(guild, channel)
+                && !self.voice_section_holds(guild, settings, channel))
     }
 
     pub(super) fn has_channel_browser(&self) -> bool {
@@ -1629,6 +1717,34 @@ mod tests {
         );
         assert!(follows_channel(&settings, &channels[0]));
     }
+    #[test]
+    fn the_voice_section_lists_occupied_channels_closed_and_all_by_category_open() {
+        let mut stores = dc_state::Stores::default();
+        stores.dispatch(
+            "READY",
+            &json!({"guilds":[{"id":"100","name":"fixture","channels":[
+                {"id":"1","type":2,"name":"loose","position":0},
+                {"id":"10","type":4,"name":"games","position":1},
+                {"id":"11","type":0,"name":"text","parent_id":"10","position":2},
+                {"id":"12","type":2,"name":"empty","parent_id":"10","position":3},
+                {"id":"13","type":2,"name":"busy","parent_id":"10","position":4},
+                {"id":"20","type":4,"name":"followed only","position":5},
+                {"id":"21","type":2,"name":"followed","parent_id":"20","position":6}
+            ]}]}),
+        );
+        let guild = &stores.guilds[0];
+        let holds = |channel: &Channel| channel.kind == ChannelKind::Voice && channel.id != 21;
+        let ids = |expanded, occupied: Id| {
+            voice_section(guild, expanded, holds, |id| id == occupied)
+                .map(|section| section.rows.iter().map(|row| row.id).collect::<Vec<_>>())
+        };
+        assert_eq!(ids(false, 13), Some(vec![13]));
+        // Closed with nobody in voice: no rows, but the button still opens it.
+        assert_eq!(ids(false, 0), Some(vec![]));
+        assert_eq!(ids(true, 0), Some(vec![1, 10, 12, 13]));
+        assert!(voice_section(guild, true, |_| false, |_| true).is_none());
+    }
+
     #[test]
     fn name_search_is_a_subsequence_and_topic_search_is_contiguous() {
         let mut stores = dc_state::Stores::default();

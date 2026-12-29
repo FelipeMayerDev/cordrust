@@ -465,6 +465,12 @@ impl Root {
             .filter(|row| self.sidebar_can_view(known, row))
             .filter(|row| self.view_as_role_shows(known, row))
             .filter(|row| self.followed_sidebar_row(known, row))
+            .chain(
+                self.voice_section(known)
+                    .into_iter()
+                    .flat_map(|section| section.rows)
+                    .filter(|row| row.kind != ChannelKind::Category),
+            )
             .filter(|row| {
                 !self.hide_muted(guild)
                     || self.sidebar_pinned(guild, row.id)

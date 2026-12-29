@@ -152,6 +152,7 @@ Planned: per-server allow lists, a title bar indicator while an agent is connect
 | Ours | Where |
 |---|---|
 | Raw mention scan steps over a multibyte first character correctly | `app/src/editor_atoms.rs` |
+| Voice channels a member does not follow are listed at the end of the channel list, with the "Show All" / "Hide Voice Channels" button | `voice_section` in `ui/channel_browser.rs`, `voice_section_header` and `voice_section_button` in `ui.rs`, `navigable_channels` in `ui/keyboard/actions.rs` |
 
 ## gpui patch
 

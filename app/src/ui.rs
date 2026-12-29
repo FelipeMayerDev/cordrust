@@ -12288,6 +12288,77 @@ impl Root {
         self.ui_density().channel_name_line_extra()
     }
 
+    /// A header of the voice section: a category's name, or "Active Now". It neither folds nor opens a menu
+    /// (`wrapperStatic_yOdhm_`).
+    fn voice_section_header(&self, name: String) -> AnyElement {
+        let density = self.ui_density();
+        let label_style = theme_text_surfaces().category_label;
+        div()
+            .flex_none()
+            .mt(px(density.category_space_before()))
+            .h(px(24.))
+            .px(px(density.space_md()))
+            .flex()
+            .items_center()
+            .text_size(px(label_style.size.unwrap_or(14.)))
+            .line_height(px(18.))
+            .font_weight(FontWeight(label_style.weight.map_or(500., f32::from)))
+            .text_color(color("--channels-default"))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .child(crate::emoji_font::text(theme_label(name, label_style))),
+            )
+            .into_any_element()
+    }
+
+    /// The button under the voice section, 40px with its margins (`refreshVoiceChannelsButton_yOdhm_`).
+    fn voice_section_button(&self, guild: Id, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
+        self.group_stop_hollow(
+            div().id("voice-section-toggle"),
+            "channels",
+            keyboard::Nav::List,
+            "voice-section-toggle",
+            false,
+            4.,
+            cx,
+        )
+        .relative()
+        .child(self.anchor_probe("stop-voice-section-toggle"))
+        .flex_none()
+        .my(px(4.))
+        .ml(px(self.ui_density().space_md()))
+        .mr(px(8.))
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(theme_radii().sm_or(8.)))
+        .bg(color("--control-secondary-background-default"))
+        .hover(|style| style.bg(color("--control-secondary-background-hover")))
+        .border_1()
+        .border_color(color("--control-secondary-border-default"))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .text_size(px(14.))
+        .line_height(px(18.))
+        .font_weight(FontWeight(500.))
+        .text_color(color("--text-strong"))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_voice_section(guild);
+            cx.notify();
+        }))
+        .child(icon("voice_channel", 16., "--text-strong").flex_none())
+        .child(div().min_w(px(0.)).truncate().child(dc_intl::t(if expanded {
+            "Q2gPWl"
+        } else {
+            "/eB9Bg"
+        })))
+        .into_any_element()
+    }
+
     fn channel_row(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
         let density = self.ui_density();
         let space_xs = density.space_xs();
@@ -13484,7 +13555,9 @@ impl Root {
                 let mut rows = Vec::new();
                 // The height of the rows left out since the last one built.
                 let mut far_height = 0.;
-                for row in ordered
+                let section = self.voice_section(guild);
+                let mut section_begun = false;
+                for (row, in_section) in ordered
                     .into_iter()
                     .filter(|row| self.sidebar_can_view(guild, row))
                     .filter(|row| self.followed_sidebar_row(guild, row))
@@ -13510,7 +13583,13 @@ impl Root {
                             || (!plugin_hooks::cleaner_channel_groups_on()
                                 && !self.sidebar_collapse_hides(guild, row))
                     })
-                    .filter(|row| {
+                    .map(|row| (row, false))
+                    .chain(
+                        section
+                            .iter()
+                            .flat_map(|section| section.rows.iter().map(|row| (*row, true))),
+                    )
+                    .filter(|(row, _)| {
                         row.kind != ChannelKind::Voice
                             || !self.client_side_block_hides_vc(
                                 guild.id,
@@ -13523,6 +13602,35 @@ impl Root {
                             )
                     })
                 {
+                    if in_section && !section_begun {
+                        section_begun = true;
+                        if far_height > 0. {
+                            rows.push(div().flex_none().h(px(far_height)).into_any_element());
+                            far_height = 0.;
+                        }
+                        rows.push(
+                            div()
+                                .flex_none()
+                                .mt(px(section_divider_h - 1.))
+                                .mx(px(space_md))
+                                .h(px(1.))
+                                .bg(color("--border-subtle"))
+                                .into_any_element(),
+                        );
+                        y += section_divider_h;
+                        if section.as_ref().is_some_and(|section| !section.expanded) {
+                            rows.push(self.voice_section_header(dc_intl::t("V/u9Dy").to_owned()));
+                            y += density.category_space_before() + 24.;
+                        } else if row.kind != ChannelKind::Category {
+                            rows.push(div().flex_none().h(px(16.)).into_any_element());
+                            y += 16.;
+                        }
+                    }
+                    if in_section && row.kind == ChannelKind::Category {
+                        rows.push(self.voice_section_header(self.clean_channel_display_name(row)));
+                        y += density.category_space_before() + 24.;
+                        continue;
+                    }
                     row_tops.push((row.id, y));
                     let is_vocal = voice_drag::is_vocal_channel(row.kind);
                     let threaded = matches!(row.kind, ChannelKind::Text | ChannelKind::Other(5))
@@ -13674,6 +13782,10 @@ impl Root {
                 }
                 if far_height > 0. {
                     rows.push(div().flex_none().h(px(far_height)).into_any_element());
+                }
+                if let Some(section) = &section {
+                    rows.push(self.voice_section_button(guild.id, section.expanded, cx));
+                    y += 40.;
                 }
                 rows_height = y;
                 rows
