@@ -1155,9 +1155,13 @@ pub const SOCKET_COMPLAINT_PAUSE: Duration = Duration::from_millis(50);
 /// that was not there: an ICMP "port unreachable" comes back from `recvfrom` as `ConnectionReset`, and its kin.
 /// The socket is whole; one of the endpoint's candidates is not, which is what the checks are for. Linux reports
 /// none of these, so a session that worked there failed at once on Windows until this was told apart.
+///
+/// An ICMP "time exceeded" (a candidate whose private address a provider routes in circles) comes back as
+/// `WSAENETRESET`, which the standard library gives no kind of its own.
 pub fn nothing_arrived(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    matches!(
+    const WSAENETRESET: i32 = 10_052;
+    error.raw_os_error() == Some(WSAENETRESET) || matches!(
         error.kind(),
         ErrorKind::WouldBlock
             | ErrorKind::ConnectionReset
@@ -1645,6 +1649,7 @@ mod tests {
         assert!(!nothing_arrived(&std::io::Error::from(
             ErrorKind::PermissionDenied
         )));
+        assert!(nothing_arrived(&std::io::Error::from_raw_os_error(10_052)), "WSAENETRESET");
         assert!(!nothing_arrived(&std::io::Error::other("anything else")));
     }
 
