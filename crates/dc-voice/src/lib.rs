@@ -567,7 +567,8 @@ pub enum Event {
     InputDetected {
         detected: Option<bool>,
     },
-    /// A round trip of the voice control socket, ms (`_handleControlPing`, the official fallback without native pings).
+    /// A round trip of the media path, ms, or of the voice control socket while the media path answers no keepalive
+    /// (`_handleControlPing`, the official fallback without native pings).
     Ping {
         ms: f64,
     },

@@ -1600,7 +1600,7 @@ pub(crate) async fn run(
     let mut udp_peer: Option<SocketAddr> = None;
     let mut udp_failures = UdpFailures::default();
     let mut next_udp_ping = Instant::now();
-    let mut udp_ping_sequence = 0u32;
+    let mut udp_ping = rtp::UdpPing::new(Instant::now());
     let mut discovering = false;
     let mut discovery_started = Instant::now();
     let mut discovery_retry_at = Instant::now();
@@ -1963,8 +1963,7 @@ pub(crate) async fn run(
                     }
                 }
                 if !discovering && now >= next_udp_ping && let Some(socket) = &udp {
-                    udp_ping_sequence = udp_ping_sequence.wrapping_add(1);
-                    udp_failures.send_best_effort(socket, &rtp::keepalive(udp_ping_sequence));
+                    udp_failures.send_best_effort(socket, &udp_ping.next(Instant::now()));
                     next_udp_ping = now + UDP_KEEPALIVE;
                 }
                 // Quality of Service follows the setting while the stream runs.
@@ -2966,9 +2965,12 @@ pub(crate) async fn run(
                 inbound_packets += 1;
                 inbound_bytes += length as u64;
                 tally[0] += 1;
-                if rtp::is_keepalive(&packet[..length]) {
+                if let Some(sequence) = rtp::keepalive_echo(&packet[..length]) {
                     // The server echoes every keepalive: it still hears this socket.
                     keepalive_echoes += 1;
+                    if let Some(rtt) = udp_ping.echoed(sequence, Instant::now()) {
+                        ping_ms = Some(rtt.as_millis() as u64);
+                    }
                     continue;
                 }
                 let Some(crypto) = &transport else { continue };
@@ -3201,7 +3203,9 @@ pub(crate) async fn run(
                             }
                             Some(VoiceOp::HeartbeatAck) => {
                                 if signal::acknowledges(awaiting_ack, 0, data["t"].as_u64()) {
-                                    ping_ms = Some(heartbeat_sent.elapsed().as_millis() as u64);
+                                    if udp_ping.silent(Instant::now()) {
+                                        ping_ms = Some(heartbeat_sent.elapsed().as_millis() as u64);
+                                    }
                                     awaiting_ack = None;
                                     last_healthy_at = Instant::now();
                                     if !resuming {
@@ -3242,7 +3246,9 @@ pub(crate) async fn run(
                                     .connect(peer)
                                     .await
                                     .map_err(|_| "Could not connect stream UDP socket")?;
-                                let _ = socket.try_send(&rtp::discovery_request(ssrc));
+                                // Awaited: a socket this new has not been polled for writing yet, so `try_send` would refuse
+                                // and the request would only leave with the first retry.
+                                let _ = socket.send(&rtp::discovery_request(ssrc)).await;
                                 udp_peer = Some(peer);
                                 qos_flow = None;
                                 qos_wanted = None;

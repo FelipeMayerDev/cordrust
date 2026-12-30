@@ -111,6 +111,31 @@ fn start() -> (tokio::runtime::Runtime, Arc<VoiceServer>) {
     (runtime, server)
 }
 
+/// The first discovery request leaves at once (not with the 400 ms retry), and the ping comes from the media path's
+/// keepalive echoes, well before the control socket's heartbeat may stand in (10 s without an echo).
+#[test]
+fn discovery_is_answered_at_once_and_the_media_path_gives_the_ping() {
+    let (runtime, server) = start();
+    runtime.block_on(async {
+        let (_a, log) = join(&server, "a", 3001, false);
+        let limit = Duration::from_secs(20);
+        while !log.any(|event| *event == Event::State(RtcState::RtcConnecting)) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let asked = Instant::now();
+        while !log.any(|event| *event == Event::ProtocolSelected) {
+            assert!(asked.elapsed() < limit, "discovery is answered");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let discovery = asked.elapsed();
+        assert!(discovery < Duration::from_millis(350), "{discovery:?}");
+        wait("a ping from the media path", Duration::from_secs(4), || {
+            log.any(|event| matches!(event, Event::Ping { .. }))
+        })
+        .await;
+    });
+}
+
 #[test]
 fn a_dropped_control_socket_resumes_the_same_session() {
     let (runtime, server) = start();

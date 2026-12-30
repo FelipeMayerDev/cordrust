@@ -12,6 +12,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use std::net::IpAddr;
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// Largest datagram accepted or produced.
@@ -840,9 +841,55 @@ pub(crate) fn keepalive(sequence: u32) -> [u8; 8] {
     packet
 }
 
-/// The server's echo of a [`keepalive`]: it hands the eight bytes back unchanged.
-pub(crate) fn is_keepalive(packet: &[u8]) -> bool {
-    packet.len() == 8 && packet[..4] == [0x13, 0x37, 0xca, 0xfe]
+/// The sequence number in the server's answer to a [`keepalive`]: the same counter under a magic of its own
+/// (`0x1337f00d`, as captured from a live voice server).
+pub(crate) fn keepalive_echo(packet: &[u8]) -> Option<u32> {
+    let counter = packet.strip_prefix(&[0x13, 0x37, 0xf0, 0x0d])?;
+    Some(u32::from_le_bytes(counter.try_into().ok()?))
+}
+
+/// The round trip of the media path, timed on the keepalives. The control socket's heartbeat takes another route (its
+/// host can sit behind a proxy a continent away from the media server), so it only stands in while no echo comes.
+pub(crate) struct UdpPing {
+    sequence: u32,
+    sent: Option<Instant>,
+    /// When an echo last came, or the connection began.
+    heard: Instant,
+}
+
+impl UdpPing {
+    /// Two keepalives without an answer.
+    const SILENT: Duration = Duration::from_secs(10);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            sequence: 0,
+            sent: None,
+            heard: now,
+        }
+    }
+
+    /// The next keepalive to send.
+    pub fn next(&mut self, now: Instant) -> [u8; 8] {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.sent = Some(now);
+        keepalive(self.sequence)
+    }
+
+    /// The round trip an echo of the last keepalive completes; None for an older one or a duplicate.
+    pub fn echoed(&mut self, sequence: u32, now: Instant) -> Option<Duration> {
+        if sequence != self.sequence {
+            return None;
+        }
+        let sent = self.sent.take()?;
+        self.heard = now;
+        Some(now.saturating_duration_since(sent))
+    }
+
+    /// No echo comes on this path: the control socket's round trip is the one to show.
+    pub fn silent(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.heard) >= Self::SILENT
+    }
 }
 
 /// Voice servers advertise public addresses; anything else would point media at the LAN.
@@ -935,9 +982,26 @@ mod tests {
     #[test]
     fn keepalive_counter_is_little_endian() {
         assert_eq!(keepalive(0x0102_0304), [0x13, 0x37, 0xca, 0xfe, 4, 3, 2, 1]);
-        assert!(is_keepalive(&keepalive(7)));
-        assert!(!is_keepalive(&keepalive(7)[..7]));
-        assert!(!is_keepalive(&[0x80, 0xc8, 0, 1, 0, 0, 0, 0]));
+        // Captured from a live voice server, answering keepalive 0x2a.
+        let echo = [0x13, 0x37, 0xf0, 0x0d, 0x2a, 0, 0, 0];
+        assert_eq!(keepalive_echo(&echo), Some(0x2a));
+        assert_eq!(keepalive_echo(&echo[..7]), None);
+        assert_eq!(keepalive_echo(&[0x80, 0xc8, 0, 1, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn udp_ping_times_the_last_keepalive_once_and_falls_silent_without_echoes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut ping = UdpPing::new(start);
+        assert_eq!(ping.echoed(0, start), None, "nothing was sent");
+        ping.next(at(0));
+        ping.next(at(5_000));
+        assert_eq!(ping.echoed(1, at(5_005)), None, "an older keepalive");
+        assert_eq!(ping.echoed(2, at(5_009)), Some(Duration::from_millis(9)));
+        assert_eq!(ping.echoed(2, at(5_010)), None, "a duplicate");
+        assert!(!ping.silent(at(15_008)));
+        assert!(ping.silent(at(15_009)));
     }
 
     #[test]

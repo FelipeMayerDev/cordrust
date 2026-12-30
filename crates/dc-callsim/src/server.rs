@@ -1545,6 +1545,11 @@ fn media(shared: &Shared, from: SocketAddr, bytes: &[u8]) {
         return;
     }
     if wire::is_keepalive(bytes) {
+        let mut echo = bytes.to_vec();
+        echo[2..4].copy_from_slice(&[0xf0, 0x0d]);
+        shared
+            .network
+            .schedule(Instant::now(), Delivery::Out(from), echo);
         return;
     }
     // A client that rebound its socket (`fastUdpReconnect`) sends from a new port: the SFU follows the sender of
