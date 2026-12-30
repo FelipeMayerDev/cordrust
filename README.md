@@ -859,7 +859,10 @@ builds never replace themselves. See [Linux](#linux) for updates on each Linux p
 
 - **When it checks:** once when the app starts, then every hour. It also checks when you use the tray's update check
   or Check for Updates on Settings > Cordrust.
-- **Where it looks:** GitHub's REST API, without signing in.
+- **Where it looks:** the AppImage and the portable Windows copy follow
+  `https://github.com/FelipeMayerDev/cordrust/releases/latest` to the newest version and read the signed manifest beside
+  its file. That page has none of the API's limit of 60 requests an hour for each internet address. GitHub's REST API,
+  without signing in, gives the release notes, and is what the Windows installer and the Nightly channel use:
   - Stable channel: `https://api.github.com/repos/FelipeMayerDev/cordrust/releases/latest`. Pre-releases are ignored.
   - Nightly channel: the rolling `nightly` pre-release (`/releases/tags/nightly`), whose name carries the version.
 - **Windows installer.** The updater looks for `gravecord-setup.exe` by name and reads its SHA-256 digest from

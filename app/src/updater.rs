@@ -30,6 +30,10 @@
 //! carries `Cordrust-<version>-windows-x86_64.zip` and its signed `.manifest`. The button puts the new files in place of
 //! the old ones, which wait in `.cordrust-old` in case one cannot be replaced, and starts the new version.
 //!
+//! Those two do not need the API, which refuses an address after 60 requests in an hour: the version is the tag
+//! github.com's `/releases/latest` redirects to, and the `.manifest` beside the file gives the rest. The API is asked
+//! once per release for its notes, and for the release itself when that page does not answer.
+//!
 //! Safety rules, each with a test: HTTPS only; the setup URL and every redirect stay on the feed's host (a GitHub feed
 //! may also use GitHub's download host); the hash is mandatory; a version that is not newer is ignored (after a
 //! channel switch, any other version is taken, since a nightly sorts below its stable release); a missing feed
@@ -671,6 +675,20 @@ async fn fetch_release_within(
     kind: Asset,
     stall: Duration,
 ) -> Result<Option<Manifest>> {
+    // A setup has no manifest of its own beside it, so only the API gives its digest.
+    if kind != Asset::Setup
+        && let Some(page) = latest_page(feed)
+    {
+        match release_from_page(client, &page, policy, kind, stall).await {
+            Ok(mut release) => {
+                release.body = release_notes(client, feed, &release.version, stall).await;
+                return Ok(Some(release));
+            }
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "no release from its page; asking the API");
+            }
+        }
+    }
     let mut client = client.clone();
     let mut attempt = 0;
     let body = loop {
@@ -687,6 +705,92 @@ async fn fetch_release_within(
     };
     body.map(|body| Manifest::parse_for(&body, feed, policy, kind))
         .transpose()
+}
+
+/// The page of the latest release, for a feed that is GitHub's API answer about it. GitHub's site does not count
+/// requests against the 60 an hour the API allows an address, which people behind one address share.
+fn latest_page(feed: &Url) -> Option<Url> {
+    let path = feed.path().strip_prefix("/repos/")?;
+    (feed.host_str() == Some("api.github.com") && path.ends_with("/releases/latest"))
+        .then(|| Url::parse(&format!("https://github.com/{path}")).ok())?
+}
+
+/// The tag `page` (`/releases/latest`) redirects to, and its version.
+async fn latest_tag(client: &reqwest::Client, page: &Url, stall: Duration) -> Result<(String, Version)> {
+    let response = tokio::time::timeout(stall, client.head(page.clone()).send()).await??;
+    if !response.status().is_success() {
+        bail!("the releases page answered {}", response.status());
+    }
+    let (_, tag) = response
+        .url()
+        .path()
+        .rsplit_once("/releases/tag/")
+        .context("the repository has no latest release")?;
+    Ok((tag.to_owned(), Version::parse(tag)?))
+}
+
+/// The latest release put together without the API: the version from `page`'s redirect, the file from the manifest beside
+/// it. As with the API's answer, nothing here is trusted beyond choosing what to download: the manifest's signature is
+/// checked before that ([`verify_package_manifest`]).
+async fn release_from_page(
+    client: &reqwest::Client,
+    page: &Url,
+    policy: Policy,
+    kind: Asset,
+    stall: Duration,
+) -> Result<Manifest> {
+    let (tag, version) = latest_tag(client, page, stall).await?;
+    let name = match kind {
+        Asset::Setup => bail!("a setup has no manifest beside it"),
+        Asset::AppImage => format!("cordrust-{version}-{}.AppImage", std::env::consts::ARCH),
+        Asset::Portable => format!("Cordrust-{version}-windows-x86_64.zip"),
+    };
+    let address = |suffix: &str| format!("download/{tag}/{name}{suffix}");
+    let signed = tokio::time::timeout(stall, fetch_small(client, &page.join(&address(".manifest"))?)).await??;
+    let outer: serde_json::Value =
+        serde_json::from_slice(&signed).context("the update manifest is not valid")?;
+    let inner: serde_json::Value = serde_json::from_str(outer["manifest"].as_str().unwrap_or_default())
+        .context("the update manifest holds no manifest")?;
+    let package = &inner["package"];
+    let companion = |suffix: &str| {
+        serde_json::json!({"name": format!("{name}{suffix}"), "browser_download_url": address(suffix)})
+    };
+    let release = serde_json::json!({
+        "tag_name": tag,
+        "assets": [
+            {
+                "name": name,
+                "browser_download_url": address(""),
+                "size": package["size"],
+                "digest": format!("sha256:{}", package["sha256"].as_str().unwrap_or_default()),
+            },
+            companion(".zsync"),
+            companion(".manifest"),
+        ],
+    });
+    Manifest::parse_for(release.to_string().as_bytes(), page, policy, kind)
+}
+
+/// The notes of release `version`, which only the API has: asked for once, and done without when it refuses.
+async fn release_notes(
+    client: &reqwest::Client,
+    feed: &Url,
+    version: &Version,
+    stall: Duration,
+) -> Option<String> {
+    let notes = |bytes: &[u8]| {
+        let raw: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        (Version::parse(raw["tag_name"].as_str()?).ok()? == *version)
+            .then(|| raw["body"].as_str().unwrap_or_default().to_owned())
+    };
+    let held = LAST_FEED
+        .lock()
+        .ok()
+        .and_then(|last| last.as_ref().filter(|(url, _, _)| url == feed).and_then(|(_, _, body)| notes(body)));
+    match held {
+        Some(held) => Some(held),
+        None => notes(&fetch_feed(client, feed, stall).await.ok()??),
+    }
 }
 
 /// Whether the connection was made and then failed.
@@ -1726,6 +1830,18 @@ pub fn attach(sender: UnboundedSender<Update>) {
 async fn portable_check() -> Result<()> {
     let feed = configured_feed()?;
     let client = build_client(&feed, Policy::STRICT)?;
+    if let Some(page) = latest_page(&feed)
+        && let Ok((_, version)) = latest_tag(&client, &page, FEED_STALL).await
+    {
+        let offer = if is_offer(&current_version(), &version, channel()) {
+            let notes = release_notes(&client, &feed, &version, FEED_STALL).await;
+            Some((version, notes))
+        } else {
+            None
+        };
+        show_portable_offer(offer);
+        return Ok(());
+    }
     let response = client
         .get(feed.clone())
         .header("Accept", "application/vnd.github+json")
@@ -1740,7 +1856,15 @@ async fn portable_check() -> Result<()> {
     if !status.is_success() {
         bail!("the update feed answered {status}");
     }
-    let offer = portable_offer(&read_limited(response, MAX_FEED_BYTES, READ_TIMEOUT).await?, &current_version(), channel());
+    show_portable_offer(portable_offer(
+        &read_limited(response, MAX_FEED_BYTES, READ_TIMEOUT).await?,
+        &current_version(),
+        channel(),
+    ));
+    Ok(())
+}
+
+fn show_portable_offer(offer: Option<(Version, Option<String>)>) {
     set_status(|status| {
         if let Some((version, Some(body))) = &offer {
             status.release_notes = Some(ReleaseNotes {
@@ -1750,7 +1874,6 @@ async fn portable_check() -> Result<()> {
         }
         status.portable_offer = offer.map(|(version, _)| version.to_string());
     });
-    Ok(())
 }
 
 /// The release's version and notes when it is an offer for `current` on `channel`; any release answer will do, with or

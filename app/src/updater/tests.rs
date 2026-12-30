@@ -1783,6 +1783,48 @@ async fn an_appimage_update_is_assembled_from_the_running_file_and_verified() {
 
 const PORTABLE: &str = "Cordrust-0.6.0-windows-x86_64.zip";
 
+#[test]
+fn only_githubs_answer_about_the_latest_release_has_a_page() {
+    let page = |feed: &str| latest_page(&Url::parse(feed).unwrap()).map(String::from);
+    assert_eq!(page(DEFAULT_FEED).unwrap(), "https://github.com/FelipeMayerDev/cordrust/releases/latest");
+    assert_eq!(page("https://api.github.com/repos/o/r/releases/tags/nightly"), None);
+    assert_eq!(page("https://example.com/repos/o/r/releases/latest"), None);
+}
+
+/// Without the API: the redirect names the version, the signed manifest the file.
+#[tokio::test]
+async fn a_release_is_read_from_its_page_and_its_signed_manifest() {
+    let key = test_key();
+    let public = key.verifying_key().to_bytes();
+    let zip = b"the zip".to_vec();
+    let read = async |to: &str, manifest: Option<Vec<u8>>| {
+        let mut routes = HashMap::from([
+            ("/o/r/releases/latest", Route::Redirect(to.to_owned())),
+            ("/o/r/releases/tag/v0.6.0", Route::Body(Vec::new())),
+            ("/o/r/releases", Route::Body(Vec::new())),
+        ]);
+        if let Some(manifest) = manifest {
+            routes.insert(
+                "/o/r/releases/download/v0.6.0/Cordrust-0.6.0-windows-x86_64.zip.manifest",
+                Route::Body(manifest),
+            );
+        }
+        let server = Server::start(routes);
+        let page = server.url("/o/r/releases/latest");
+        let policy = Policy::loopback_for_tests();
+        release_from_page(&client_for(&page), &page, policy, Asset::Portable, FEED_STALL).await
+    };
+    let signed = appimage_manifest("0.6.0", PORTABLE, &zip, &key);
+    let release = read("/o/r/releases/tag/v0.6.0", Some(signed.clone())).await.unwrap();
+    assert_eq!((release.version.clone(), release.size), (version("0.6.0"), zip.len() as u64));
+    assert_eq!(release.url.path(), "/o/r/releases/download/v0.6.0/Cordrust-0.6.0-windows-x86_64.zip");
+    assert_eq!(verify_package_manifest(&signed, &release, &public).unwrap(), digest(&zip));
+    // No release, one without its manifest yet, and a manifest that is not one: left to the API.
+    assert!(read("/o/r/releases", None).await.is_err());
+    assert!(read("/o/r/releases/tag/v0.6.0", None).await.is_err());
+    assert!(read("/o/r/releases/tag/v0.6.0", Some(b"{}".to_vec())).await.is_err());
+}
+
 /// A stored zip of `files`, as `unzip` reads it (it checks no CRC).
 fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     let (mut out, mut central) = (Vec::new(), Vec::new());
